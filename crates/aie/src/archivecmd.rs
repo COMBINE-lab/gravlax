@@ -6,9 +6,11 @@ pub(crate) mod annotationcompare;
 pub(crate) mod transcriptec;
 
 use crate::rows::{
-    extract_rows, extract_rows_for_archive, extract_rows_with_identity, identity_of_consumed_file,
-    AssignmentStats, ConsumedFileIdentity, Extracted, ExtractedTerminalTails, MolChain, MolRec,
-    PatAlt, ReplayRowsAccumulator, SAME_SHAPE,
+    extract_rows, extract_rows_bam_tags, extract_rows_for_archive,
+    extract_rows_for_archive_bam_tags, extract_rows_with_identity,
+    extract_rows_with_identity_bam_tags, identity_of_consumed_file, AssignmentStats,
+    ConsumedFileIdentity, Extracted, ExtractedTerminalTails, MolChain, MolRec, PatAlt,
+    ReplayRowsAccumulator, SAME_SHAPE,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -70,12 +72,52 @@ pub struct UniformArchiveReportArgs {
     pub report_output: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum BarcodeSourceArg {
+    /// Perform 10x-style 16-bp whitelist matching and 1MM quality-weighted correction on CR/CY/UR.
+    Whitelist,
+    /// Read pre-resolved cell barcodes and raw/corrected UMIs directly from BAM tags (`--cb-tag`,
+    /// `--ub-tag`), supporting arbitrary-length or combinatorial cell barcodes without a 16-bp
+    /// whitelist.
+    BamTags,
+}
+
+fn barcode_source_name(value: BarcodeSourceArg) -> &'static str {
+    match value {
+        BarcodeSourceArg::Whitelist => "whitelist",
+        BarcodeSourceArg::BamTags => "bam-tags",
+    }
+}
+
+fn parse_sam_tag(value: &str, flag: &str) -> Result<[u8; 2]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphanumeric() {
+        bail!("{flag} must be a 2-character SAM tag name (e.g. CB, CR, UB, UR), got {value:?}");
+    }
+    Ok([bytes[0], bytes[1]])
+}
+
 #[derive(Parser)]
 pub struct IngestArgs {
-    /// Tagged, coordinate-sorted ingest BAM (CR/UR/CY, secondaries included).
+    /// Tagged, coordinate-sorted ingest BAM (CR/UR/CY for whitelist mode, or `--cb-tag`/`--ub-tag`
+    /// for `--barcode-source bam-tags`; secondaries included).
     pub bam: PathBuf,
+    /// 16-bp cell-barcode whitelist (required unless `--barcode-source bam-tags`).
     #[arg(long)]
-    pub whitelist: PathBuf,
+    pub whitelist: Option<PathBuf>,
+    /// How cell barcodes and UMIs are extracted from the ingest BAM.
+    #[arg(long, value_enum, default_value_t = BarcodeSourceArg::Whitelist)]
+    pub barcode_source: BarcodeSourceArg,
+    /// Cell-barcode SAM tag to read when `--barcode-source bam-tags` is set.
+    #[arg(long, default_value = "CB")]
+    pub cb_tag: String,
+    /// UMI SAM tag to read when `--barcode-source bam-tags` is set.
+    #[arg(long, default_value = "UR")]
+    pub ub_tag: String,
+    /// With `--barcode-source bam-tags`, skip records whose cell barcode contains `N`/`n`
+    /// (matches STARsolo `--soloCBwhitelist None` behavior for Drop-seq).
+    #[arg(long)]
+    pub reject_n_cb: bool,
     #[arg(long)]
     pub out: PathBuf,
     #[arg(long, default_value_t = 2_000)]
@@ -188,12 +230,28 @@ pub struct ReplayRowsArgs {
     /// and explicit 1MM edges; no whitelist or unavailable nucleotide UMI value is invented.
     #[arg(long, conflicts_with = "from_bam")]
     pub from_molecule_bam: bool,
-    /// Whitelist; required with --from-bam.
+    /// Whitelist; required with `--from-bam` when `--barcode-source whitelist` (the default).
     #[arg(long)]
     pub whitelist: Option<PathBuf>,
+    /// How cell barcodes and UMIs are extracted when `--from-bam` is set.
+    #[arg(long, value_enum, default_value_t = BarcodeSourceArg::Whitelist)]
+    pub barcode_source: BarcodeSourceArg,
+    /// Cell-barcode SAM tag to read with `--from-bam --barcode-source bam-tags`.
+    #[arg(long, default_value = "CB")]
+    pub cb_tag: String,
+    /// UMI SAM tag to read with `--from-bam --barcode-source bam-tags`.
+    #[arg(long, default_value = "UR")]
+    pub ub_tag: String,
+    /// With `--from-bam --barcode-source bam-tags`, skip records whose cell barcode contains `N`/`n`.
+    #[arg(long)]
+    pub reject_n_cb: bool,
     /// Barcode list defining output column order (for example, STARsolo raw barcodes.tsv).
     #[arg(long)]
     pub barcodes: PathBuf,
+    /// Skip archive/BAM cells absent from `--barcodes` instead of failing (useful for unwhitelisted
+    /// protocols such as Drop-seq or filtered barcode lists).
+    #[arg(long)]
+    pub ignore_unlisted_barcodes: bool,
     #[arg(long)]
     pub out_dir: PathBuf,
     #[arg(long, default_value_t = 2_000)]
@@ -494,6 +552,22 @@ fn write_archive_sections(
             serde_json::to_value(&prepared.metadata)?,
         );
     }
+    if let Some(names) = &x.cell_names {
+        if names.len() != x.cells.len() {
+            bail!(
+                "cell_names length ({}) disagrees with cells length ({})",
+                names.len(),
+                x.cells.len()
+            );
+        }
+        if names.iter().any(|n| n.is_empty() || n.contains('\n') || n.contains('\r')) {
+            bail!("cell_names entries must be non-empty single-line strings");
+        }
+        meta.insert(
+            "cell_barcode_encoding".into(),
+            serde_json::json!("names"),
+        );
+    }
     sections.push(("meta".into(), serde_json::to_string(&meta)?.into_bytes()));
     if let Some(manifest) = extensions.alignment_provenance {
         sections.push((
@@ -511,6 +585,9 @@ fn write_archive_sections(
         cells.extend_from_slice(&c.to_le_bytes());
     }
     sections.push(("cells".into(), cells));
+    if let Some(names) = &x.cell_names {
+        sections.push(("cell_names".into(), names.join("\n").into_bytes()));
+    }
 
     let mut shp = Vec::new();
     for sdef in &x.shapes {
@@ -1168,6 +1245,7 @@ fn required_meta_usize(meta: &serde_json::Value, key: &str) -> Result<usize> {
 /// Shared decode of the dictionary sections.
 pub struct Dicts {
     pub cells: Vec<u32>,
+    pub cell_names: Option<Vec<String>>,
     pub shapes: Vec<Shape>,
     pub patterns: Vec<Vec<PatAlt>>,
     pub chrom_names: Vec<String>,
@@ -1198,6 +1276,31 @@ pub fn read_dicts(r: &mut SectionReader) -> Result<Dicts> {
         .iter()
         .map(|&bytes| u32::from_le_bytes(bytes))
         .collect();
+    let cell_names = match meta
+        .get("cell_barcode_encoding")
+        .and_then(serde_json::Value::as_str)
+    {
+        None => None,
+        Some("names") => {
+            let raw = r.read("cell_names")?;
+            let text = std::str::from_utf8(&raw)
+                .context("archive cell_names dictionary is not UTF-8")?;
+            let names: Vec<String> = if text.is_empty() {
+                Vec::new()
+            } else {
+                text.split('\n').map(|s| s.to_string()).collect()
+            };
+            if names.len() != cells.len() {
+                bail!(
+                    "cell_names section has {} entries for {} cells",
+                    names.len(),
+                    cells.len()
+                );
+            }
+            Some(names)
+        }
+        Some(other) => bail!("unsupported cell_barcode_encoding {other:?}"),
+    };
     let shapes = read_shapes(r)?;
     let patterns = decode_patterns(&r.read("patterns")?)?;
     let rans_tables = read_rans_tables(r)?;
@@ -1220,6 +1323,7 @@ pub fn read_dicts(r: &mut SectionReader) -> Result<Dicts> {
     }
     Ok(Dicts {
         cells,
+        cell_names,
         shapes,
         patterns,
         chrom_names,
@@ -2166,6 +2270,7 @@ impl StreamingReplayArchive {
         let edges = read_edges(&mut reader)?;
         let Dicts {
             cells,
+            cell_names,
             shapes,
             patterns,
             chrom_names,
@@ -2185,6 +2290,7 @@ impl StreamingReplayArchive {
                 mols: Vec::new(),
                 edges,
                 cells,
+                cell_names,
                 shapes,
                 patterns,
                 n_classes,
@@ -2360,6 +2466,7 @@ fn read_archive_from_reader(r: &mut SectionReader) -> Result<Extracted> {
         mols,
         edges,
         cells: d.cells,
+        cell_names: d.cell_names,
         shapes: d.shapes,
         patterns: d.patterns,
         n_classes: d.n_classes,
@@ -2735,12 +2842,6 @@ pub fn run_em(args: EmArgs) -> Result<()> {
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect();
-        let mut bc_col: HbMap<u32, u32> = HbMap::new(); // get-only after build: order never observed
-        for (i, b) in out_barcodes.iter().enumerate() {
-            if let Some(p) = umi::pack(b.as_bytes()) {
-                bc_col.insert(p, i as u32);
-            }
-        }
         std::fs::create_dir_all(out_dir)?;
         let mut feat =
             std::io::BufWriter::new(std::fs::File::create(out_dir.join("features.tsv"))?);
@@ -2749,12 +2850,32 @@ pub fn run_em(args: EmArgs) -> Result<()> {
         }
         std::fs::write(out_dir.join("barcodes.tsv"), out_barcodes.join("\n") + "\n")?;
         let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(m.len());
-        for ((cell, gene), v) in m {
-            let packed = x.cells[cell as usize];
-            let Some(col) = bc_col.get(&packed) else {
-                bail!("barcode not in output list")
-            };
-            triplets.push((gene, *col, v));
+        if let Some(names) = &x.cell_names {
+            let mut name_col: HbMap<&str, u32> = HbMap::with_capacity(out_barcodes.len());
+            for (i, b) in out_barcodes.iter().enumerate() {
+                name_col.insert(*b, i as u32);
+            }
+            for ((cell, gene), v) in m {
+                let name = names[cell as usize].as_str();
+                let Some(col) = name_col.get(name) else {
+                    bail!("barcode {name} not in output list")
+                };
+                triplets.push((gene, *col, v));
+            }
+        } else {
+            let mut bc_col: HbMap<u32, u32> = HbMap::new(); // get-only after build: order never observed
+            for (i, b) in out_barcodes.iter().enumerate() {
+                if let Some(p) = umi::pack(b.as_bytes()) {
+                    bc_col.insert(p, i as u32);
+                }
+            }
+            for ((cell, gene), v) in m {
+                let packed = x.cells[cell as usize];
+                let Some(col) = bc_col.get(&packed) else {
+                    bail!("barcode not in output list")
+                };
+                triplets.push((gene, *col, v));
+            }
         }
         triplets.par_sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let mut mtx =
@@ -3227,6 +3348,7 @@ fn write_gene_matrix<W: Write>(
 
 /// STARsolo Velocyto layout: features/barcodes plus spliced/unspliced/ambiguous.mtx sharing one
 /// (gene, cell) entry set. Uniform reporting hashes bytes during the existing write pass.
+#[allow(clippy::too_many_arguments)]
 fn emit_velocity(
     counts: &FxHashMap<(u32, u32), ([u32; 3], bool)>,
     x: &Extracted,
@@ -3235,6 +3357,7 @@ fn emit_velocity(
     barcodes_text: Option<&str>,
     out_dir: &PathBuf,
     report: bool,
+    ignore_unlisted: bool,
 ) -> Result<Option<ReplayArtifactManifest>> {
     let owned_barcodes;
     let bc_text = if let Some(text) = barcodes_text {
@@ -3248,12 +3371,6 @@ fn emit_velocity(
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .collect();
-    let mut bc_col: HbMap<u32, u32> = HbMap::new();
-    for (index, barcode) in out_barcodes.iter().enumerate() {
-        if let Some(packed) = umi::pack(barcode.as_bytes()) {
-            bc_col.insert(packed, index as u32);
-        }
-    }
     std::fs::create_dir_all(out_dir)?;
     let mut files = Vec::new();
     if report {
@@ -3275,12 +3392,38 @@ fn emit_velocity(
     }
 
     let mut triplets: Vec<(u32, u32, [u32; 3], bool)> = Vec::with_capacity(counts.len());
-    for ((cell, gene), (counts, complete)) in counts {
-        let packed = x.cells[*cell as usize];
-        let Some(column) = bc_col.get(&packed) else {
-            bail!("barcode not in output list")
-        };
-        triplets.push((*gene, *column, *counts, *complete));
+    if let Some(names) = &x.cell_names {
+        let mut name_col: HbMap<&str, u32> = HbMap::with_capacity(out_barcodes.len());
+        for (index, barcode) in out_barcodes.iter().enumerate() {
+            name_col.insert(*barcode, index as u32);
+        }
+        for ((cell, gene), (counts, complete)) in counts {
+            let name = names[*cell as usize].as_str();
+            let Some(column) = name_col.get(name) else {
+                if ignore_unlisted {
+                    continue;
+                }
+                bail!("barcode {name} not in output list");
+            };
+            triplets.push((*gene, *column, *counts, *complete));
+        }
+    } else {
+        let mut bc_col: HbMap<u32, u32> = HbMap::new();
+        for (index, barcode) in out_barcodes.iter().enumerate() {
+            if let Some(packed) = umi::pack(barcode.as_bytes()) {
+                bc_col.insert(packed, index as u32);
+            }
+        }
+        for ((cell, gene), (counts, complete)) in counts {
+            let packed = x.cells[*cell as usize];
+            let Some(column) = bc_col.get(&packed) else {
+                if ignore_unlisted {
+                    continue;
+                }
+                bail!("barcode not in output list");
+            };
+            triplets.push((*gene, *column, *counts, *complete));
+        }
     }
     triplets.par_sort_unstable();
     let matrix_names = ["spliced.mtx", "unspliced.mtx", "ambiguous.mtx"];
@@ -3337,6 +3480,7 @@ fn emit_velocity(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_matrix(
     counts: &FxHashMap<(u32, u32), u32>,
     x: &Extracted,
@@ -3345,6 +3489,7 @@ fn emit_matrix(
     barcodes_text: Option<&str>,
     out_dir: &PathBuf,
     report: bool,
+    ignore_unlisted: bool,
 ) -> Result<Option<ReplayArtifactManifest>> {
     let owned_barcodes;
     let bc_text = if let Some(text) = barcodes_text {
@@ -3358,12 +3503,6 @@ fn emit_matrix(
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .collect();
-    let mut bc_col: HbMap<u32, u32> = HbMap::new();
-    for (index, barcode) in out_barcodes.iter().enumerate() {
-        if let Some(packed) = umi::pack(barcode.as_bytes()) {
-            bc_col.insert(packed, index as u32);
-        }
-    }
     std::fs::create_dir_all(out_dir)?;
     let mut files = Vec::new();
     if report {
@@ -3385,12 +3524,38 @@ fn emit_matrix(
     }
 
     let mut triplets: Vec<(u32, u32, u32)> = Vec::with_capacity(counts.len());
-    for ((cell, gene), count) in counts {
-        let packed = x.cells[*cell as usize];
-        let Some(column) = bc_col.get(&packed) else {
-            bail!("barcode not in output list")
-        };
-        triplets.push((*gene, *column, *count));
+    if let Some(names) = &x.cell_names {
+        let mut name_col: HbMap<&str, u32> = HbMap::with_capacity(out_barcodes.len());
+        for (index, barcode) in out_barcodes.iter().enumerate() {
+            name_col.insert(*barcode, index as u32);
+        }
+        for ((cell, gene), count) in counts {
+            let name = names[*cell as usize].as_str();
+            let Some(column) = name_col.get(name) else {
+                if ignore_unlisted {
+                    continue;
+                }
+                bail!("barcode {name} not in output list");
+            };
+            triplets.push((*gene, *column, *count));
+        }
+    } else {
+        let mut bc_col: HbMap<u32, u32> = HbMap::new();
+        for (index, barcode) in out_barcodes.iter().enumerate() {
+            if let Some(packed) = umi::pack(barcode.as_bytes()) {
+                bc_col.insert(packed, index as u32);
+            }
+        }
+        for ((cell, gene), count) in counts {
+            let packed = x.cells[*cell as usize];
+            let Some(column) = bc_col.get(&packed) else {
+                if ignore_unlisted {
+                    continue;
+                }
+                bail!("barcode not in output list");
+            };
+            triplets.push((*gene, *column, *count));
+        }
     }
     triplets.par_sort_unstable();
     let blocks: Vec<String> = triplets
@@ -3471,28 +3636,64 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         .chunk_mb
         .checked_mul(1_000_000)
         .context("--chunk-mb exceeds the supported coordinate range")?;
+    let bam_tag_spec = match args.barcode_source {
+        BarcodeSourceArg::Whitelist => {
+            if args.whitelist.is_none() {
+                bail!("--whitelist is required unless --barcode-source bam-tags");
+            }
+            None
+        }
+        BarcodeSourceArg::BamTags => {
+            if args.whitelist.is_some() {
+                bail!("--whitelist cannot be used with --barcode-source bam-tags");
+            }
+            let cb_tag = parse_sam_tag(&args.cb_tag, "--cb-tag")?;
+            let ub_tag = parse_sam_tag(&args.ub_tag, "--ub-tag")?;
+            Some((cb_tag, ub_tag))
+        }
+    };
     let reporting = preflight_artifact_report(&args.report, &[&args.out])?;
     if reporting {
         path_parameter(&args.bam)?;
-        path_parameter(&args.whitelist)?;
+        if let Some(whitelist) = &args.whitelist {
+            path_parameter(whitelist)?;
+        }
         if let Some(genome) = &args.genome {
             path_parameter(genome)?;
         }
     }
     let t0 = std::time::Instant::now();
-    // Every newly ingested archive is logical molecular-evidence v2. Snapshot the whitelist and
-    // derive the BAM identity from the same held file that supplies both extraction passes so the
-    // root-bound manifest never describes a path reopened after the evidence was produced.
-    let whitelist_snapshot = stable_utf8_file(&args.whitelist)?;
+    // Every newly ingested archive is logical molecular-evidence v2. Snapshot the whitelist (when
+    // using whitelist mode) and derive the BAM identity from the same held file that supplies
+    // extraction so the root-bound manifest never describes a path reopened after evidence creation.
+    let whitelist_snapshot = args
+        .whitelist
+        .as_deref()
+        .map(stable_utf8_file)
+        .transpose()?;
     let genome_input_thread = args.genome.as_deref().map(start_genome_input).transpose()?;
     // Genome hashing overlaps BAM extraction; joined (and validated) before the meta is written.
-    let archive_extraction = extract_rows_for_archive(
-        &args.bam,
-        &whitelist_snapshot.0,
-        args.locus_gap,
-        args.terminal_tails,
-        args.geometry_fidelity,
-    )?;
+    let archive_extraction = match bam_tag_spec {
+        None => extract_rows_for_archive(
+            &args.bam,
+            &whitelist_snapshot
+                .as_ref()
+                .expect("whitelist presence validated")
+                .0,
+            args.locus_gap,
+            args.terminal_tails,
+            args.geometry_fidelity,
+        )?,
+        Some((cb_tag, ub_tag)) => extract_rows_for_archive_bam_tags(
+            &args.bam,
+            cb_tag,
+            ub_tag,
+            args.reject_n_cb,
+            args.locus_gap,
+            args.terminal_tails,
+            args.geometry_fidelity,
+        )?,
+    };
     let x = archive_extraction.evidence;
     let terminal_tails = archive_extraction.terminal_tails;
     let bam_programs = archive_extraction.bam_programs;
@@ -3618,7 +3819,9 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         },
         inputs: AlignmentInputs {
             bam: verified_identity(&bam_identity),
-            whitelist: verified_identity(&whitelist_snapshot.1),
+            whitelist: whitelist_snapshot
+                .as_ref()
+                .map(|(_, id)| verified_identity(id)),
             genome_fasta: genome_file_identity.as_ref().map(verified_identity),
             genome_signature: genome_sig.clone(),
             genome_relationship_status: if genome_sig.is_some() {
@@ -3635,7 +3838,15 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             zstd_level: args.zstd_level,
             molecule_chunk_streams: 10,
             molecule_codec: "rans2".into(),
-            barcode_correction: "unique-hamming1-quality-pseudocount-v1".into(),
+            barcode_correction: match args.barcode_source {
+                BarcodeSourceArg::Whitelist => "unique-hamming1-quality-pseudocount-v1".into(),
+                BarcodeSourceArg::BamTags => format!(
+                    "bam-tags-v1:{}/{}{}",
+                    args.cb_tag,
+                    args.ub_tag,
+                    if args.reject_n_cb { ":reject-n-cb" } else { "" }
+                ),
+            },
             umi_classes: "global-cell-umi-equivalence-with-1mm-edges-v1".into(),
             unique_chain_reduction: if args.geometry_fidelity {
                 "distinct-unique-geometries-v1"
@@ -3747,7 +3958,9 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     let output_identity = output_identity.expect("reporting ingest captured held output identity");
     let mut inputs = BTreeMap::new();
     inputs.insert("bam", bam_identity);
-    inputs.insert("whitelist", whitelist_snapshot.1);
+    if let Some((_, identity)) = whitelist_snapshot {
+        inputs.insert("whitelist", identity);
+    }
     if let Some(identity) = genome_file_identity {
         inputs.insert("genome", identity);
     }
@@ -3802,7 +4015,18 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     };
     let mut parameters = BTreeMap::new();
     parameters.insert("bam".into(), path_parameter(&args.bam)?);
-    parameters.insert("whitelist".into(), path_parameter(&args.whitelist)?);
+    if let Some(whitelist) = &args.whitelist {
+        parameters.insert("whitelist".into(), path_parameter(whitelist)?);
+    }
+    if args.barcode_source == BarcodeSourceArg::BamTags {
+        parameters.insert(
+            "barcode_source".into(),
+            serde_json::json!(barcode_source_name(args.barcode_source)),
+        );
+        parameters.insert("cb_tag".into(), serde_json::json!(args.cb_tag));
+        parameters.insert("ub_tag".into(), serde_json::json!(args.ub_tag));
+        parameters.insert("reject_n_cb".into(), serde_json::json!(args.reject_n_cb));
+    }
     parameters.insert("output".into(), output_path_parameter(&args.out)?);
     parameters.insert("locus_gap".into(), serde_json::json!(args.locus_gap));
     parameters.insert("zstd_level".into(), serde_json::json!(args.zstd_level));
@@ -3902,7 +4126,18 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     } else {
         None
     };
-    let whitelist_snapshot = if reporting && args.from_bam {
+    let bam_tag_spec = if args.from_bam && args.barcode_source == BarcodeSourceArg::BamTags {
+        if args.whitelist.is_some() {
+            bail!("--whitelist cannot be used with --barcode-source bam-tags");
+        }
+        Some((
+            parse_sam_tag(&args.cb_tag, "--cb-tag")?,
+            parse_sam_tag(&args.ub_tag, "--ub-tag")?,
+        ))
+    } else {
+        None
+    };
+    let whitelist_snapshot = if reporting && args.from_bam && bam_tag_spec.is_none() {
         let whitelist = args
             .whitelist
             .as_ref()
@@ -3934,6 +4169,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
             &args.out_dir,
             reporting,
+            args.ignore_unlisted_barcodes,
         )?;
         if reporting {
             let source_identity = archive_identity(&archive.reader)?;
@@ -3982,23 +4218,47 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     let mut decoded_archive_identity = None;
     let mut raw_input_identity = None;
     let x = if args.from_bam {
-        let wl = args
-            .whitelist
-            .as_ref()
-            .context("--whitelist required with --from-bam")?;
-        if let Some((whitelist_text, _)) = &whitelist_snapshot {
-            let (extracted, identity) = extract_rows_with_identity(
-                &args.input,
-                whitelist_text,
-                args.locus_gap,
-                args.geometry_fidelity,
-            )?;
-            raw_input_identity = Some(report_file_identity(identity));
-            extracted
-        } else if args.geometry_fidelity {
-            crate::rows::extract_rows_fidelity(&args.input, wl, args.locus_gap)?
+        if let Some((cb_tag, ub_tag)) = bam_tag_spec {
+            if reporting {
+                let (extracted, identity) = extract_rows_with_identity_bam_tags(
+                    &args.input,
+                    cb_tag,
+                    ub_tag,
+                    args.reject_n_cb,
+                    args.locus_gap,
+                    args.geometry_fidelity,
+                )?;
+                raw_input_identity = Some(report_file_identity(identity));
+                extracted
+            } else {
+                extract_rows_bam_tags(
+                    &args.input,
+                    cb_tag,
+                    ub_tag,
+                    args.reject_n_cb,
+                    args.locus_gap,
+                    args.geometry_fidelity,
+                )?
+            }
         } else {
-            extract_rows(&args.input, wl, args.locus_gap)?
+            let wl = args
+                .whitelist
+                .as_ref()
+                .context("--whitelist required with --from-bam")?;
+            if let Some((whitelist_text, _)) = &whitelist_snapshot {
+                let (extracted, identity) = extract_rows_with_identity(
+                    &args.input,
+                    whitelist_text,
+                    args.locus_gap,
+                    args.geometry_fidelity,
+                )?;
+                raw_input_identity = Some(report_file_identity(identity));
+                extracted
+            } else if args.geometry_fidelity {
+                crate::rows::extract_rows_fidelity(&args.input, wl, args.locus_gap)?
+            } else {
+                extract_rows(&args.input, wl, args.locus_gap)?
+            }
         }
     } else if args.from_molecule_bam {
         if args.whitelist.is_some() {
@@ -4090,6 +4350,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
             &args.out_dir,
             reporting,
+            args.ignore_unlisted_barcodes,
         )?;
         if reporting {
             let source_archive_identity = decoded_archive_identity.as_ref();
@@ -4160,6 +4421,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
         &args.out_dir,
         reporting,
+        args.ignore_unlisted_barcodes,
     )?;
     if reporting {
         let source_archive_identity = decoded_archive_identity.as_ref();
@@ -6157,5 +6419,129 @@ mod archive_input_stability_tests {
         assert!(validate_archive_input(&reader, &before, &path).is_err());
 
         std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn cell_names_archive_roundtrips_and_replays_arbitrarily_formatted_barcodes() {
+        use super::{emit_matrix, read_archive, write_archive, SectionReader, StreamingReplayArchive};
+        use crate::rows::{MolChain, MolRec, PatAlt, SAME_SHAPE};
+        use evidence_io::archive::Shape;
+        use smallvec::smallvec;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gravlax-cell-names-roundtrip-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let names = vec![
+            "ACGTACGTACGT".to_string(),
+            "ACGTTGCA_TGCATGCA_GGCCAATT".to_string(),
+        ];
+        let x = crate::rows::Extracted {
+            mols: vec![
+                MolRec {
+                    cell: 0,
+                    umi_class: 0,
+                    chrom: 0,
+                    strand_rev: false,
+                    chains: smallvec![MolChain {
+                        weight: 2,
+                        reps: smallvec![(100, 0), (105, 0)],
+                    }],
+                    mms: smallvec![(100, 0, 0, 1)],
+                },
+                MolRec {
+                    cell: 1,
+                    umi_class: 1,
+                    chrom: 0,
+                    strand_rev: false,
+                    chains: smallvec![MolChain {
+                        weight: 1,
+                        reps: smallvec![(110, 0)],
+                    }],
+                    mms: smallvec![],
+                },
+            ],
+            edges: vec![],
+            cells: vec![0, 1],
+            cell_names: Some(names.clone()),
+            shapes: vec![Shape {
+                blocks: vec![(0, 50)],
+            }],
+            patterns: vec![vec![PatAlt {
+                chrom: 0,
+                offset: 0,
+                strand_flip: false,
+                shape: SAME_SHAPE,
+            }]],
+            n_classes: 2,
+            chrom_names: vec!["chr1".to_string()],
+        };
+        let archive_path = dir.join("multi.aie");
+        write_archive(&x, &archive_path, 1, 1_000_000, None).unwrap();
+
+        let reader = SectionReader::open(&archive_path).unwrap();
+        assert!(reader.has("cell_names"));
+        drop(reader);
+
+        let decoded = read_archive(&archive_path).unwrap();
+        assert_eq!(decoded.cell_names.as_deref(), Some(names.as_slice()));
+        assert_eq!(decoded.cell_barcode_string(0), "ACGTACGTACGT");
+        assert_eq!(decoded.cell_barcode_string(1), "ACGTTGCA_TGCATGCA_GGCCAATT");
+        let streaming = StreamingReplayArchive::open(&archive_path).unwrap();
+        assert_eq!(streaming.x.cell_names.as_deref(), Some(names.as_slice()));
+
+        let gtf = dir.join("tiny.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\ttest\texon\t50\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"G1\";\n",
+        )
+        .unwrap();
+        let anno = anno::Annotation::from_path(&gtf).unwrap();
+        let (counts_s, _, total_s) = streaming
+            .replay(&anno, anno::assign::SoloStrand::Forward, false)
+            .unwrap();
+        let (counts_e, _, total_e) =
+            crate::rows::replay_rows_model(&decoded, &anno, anno::assign::SoloStrand::Forward, false);
+        assert_eq!(counts_s, counts_e);
+        assert_eq!(total_s, 2);
+        assert_eq!(total_e, 2);
+
+        // Full barcode list succeeds; subset fails unless ignore_unlisted is true.
+        let bc_all = dir.join("barcodes_all.tsv");
+        std::fs::write(&bc_all, "ACGTTGCA_TGCATGCA_GGCCAATT\nACGTACGTACGT\n").unwrap();
+        let out_all = dir.join("out_all");
+        emit_matrix(&counts_s, &streaming.x, &anno, &bc_all, None, &out_all, false, false).unwrap();
+        let mtx = std::fs::read_to_string(out_all.join("matrix.mtx")).unwrap();
+        assert!(mtx.contains("1 1 1\n"));
+        assert!(mtx.contains("1 2 1\n"));
+
+        let bc_sub = dir.join("barcodes_sub.tsv");
+        std::fs::write(&bc_sub, "ACGTTGCA_TGCATGCA_GGCCAATT\n").unwrap();
+        let out_fail = dir.join("out_fail");
+        assert!(
+            emit_matrix(&counts_s, &streaming.x, &anno, &bc_sub, None, &out_fail, false, false)
+                .is_err()
+        );
+        let out_ok = dir.join("out_ok");
+        emit_matrix(&counts_s, &streaming.x, &anno, &bc_sub, None, &out_ok, false, true).unwrap();
+        let mtx_sub = std::fs::read_to_string(out_ok.join("matrix.mtx")).unwrap();
+        assert!(mtx_sub.contains("1 1 1\n"));
+        assert!(!mtx_sub.contains("1 2 1\n"));
+
+        // Standard 16-bp packed archive (cell_names: None) must NOT write cell_names section.
+        let mut x_packed = x;
+        x_packed.cell_names = None;
+        let packed_path = dir.join("packed.aie");
+        write_archive(&x_packed, &packed_path, 1, 1_000_000, None).unwrap();
+        let packed_reader = SectionReader::open(&packed_path).unwrap();
+        assert!(!packed_reader.has("cell_names"));
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

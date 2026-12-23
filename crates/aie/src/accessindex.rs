@@ -406,6 +406,7 @@ mod tests {
         Extracted {
             mols: vec![mol(0, 100), mol(0, 70000), mol(1, 140000), mm],
             cells: vec![0],
+            cell_names: None,
             edges: vec![],
             n_classes: 3,
             chrom_names: vec!["chr1".into(), "chr2".into()],

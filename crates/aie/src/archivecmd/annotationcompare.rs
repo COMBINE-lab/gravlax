@@ -1586,6 +1586,7 @@ mod tests {
             mols,
             edges,
             cells: vec![0x4141_4141],
+            cell_names: None,
             shapes: vec![Shape {
                 blocks: vec![(0, 20)],
             }],
@@ -1627,6 +1628,7 @@ mod tests {
             mols,
             edges: x.edges.clone(),
             cells: x.cells.clone(),
+            cell_names: x.cell_names.clone(),
             shapes: x.shapes.clone(),
             patterns,
             n_classes: x.n_classes + 1,

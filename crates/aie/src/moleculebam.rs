@@ -981,6 +981,7 @@ fn read_molecule_bam_inner(
         mols,
         edges,
         cells,
+        cell_names: None,
         shapes,
         patterns,
         n_classes: u32::try_from(class_cells.len()).context("more than u32::MAX classes")?,

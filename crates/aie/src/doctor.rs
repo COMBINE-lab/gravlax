@@ -1211,6 +1211,7 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.0.join("writer.aie");
         let extracted = Extracted {
+            cell_names: None,
             mols: vec![MolRec {
                 cell: 0,
                 umi_class: 0,

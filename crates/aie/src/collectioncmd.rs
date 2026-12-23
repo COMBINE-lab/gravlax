@@ -6633,6 +6633,7 @@ mod tests {
         // Shape 0 exposes the same 10-base intron at donor offsets 10 and 25. This lets the
         // fixture exercise both span-extreme representatives without making either one special.
         let extracted = Extracted {
+            cell_names: None,
             mols: vec![
                 molecule(0, 0, false, smallvec![chain(1, smallvec![(85, 0)])], smallvec![]),
                 molecule(

@@ -230,12 +230,40 @@ pub struct Extracted {
     pub mols: Vec<MolRec>,
     /// Undirected 1MM edges between UMI classes (`a < b`), scoped to one cell.
     pub edges: Vec<(u32, u32)>,
-    /// Dense cell id → packed 16 bp barcode.
+    /// Dense cell id → packed 16 bp barcode (or sequential index when `cell_names` is `Some`).
     pub cells: Vec<u32>,
+    /// Optional explicit UTF-8 cell barcodes for non-16-bp / combinatorial / BAM-tag chemistries.
+    /// `None` preserves the legacy 16-bp 2-bit packed `cells` encoding byte-for-byte.
+    pub cell_names: Option<Vec<String>>,
     pub shapes: Vec<Shape>,
     pub patterns: Vec<Vec<PatAlt>>,
     pub n_classes: u32,
     pub chrom_names: Vec<String>,
+}
+
+impl Extracted {
+    /// Resolve a dense cell id to its string barcode, whether stored as explicit names or 16-bp packed u32.
+    pub fn cell_barcode_string(&self, cell: usize) -> String {
+        if let Some(names) = &self.cell_names {
+            names[cell].clone()
+        } else {
+            String::from_utf8(umi::unpack(self.cells[cell], 16)).unwrap_or_default()
+        }
+    }
+}
+
+/// Source of cell barcodes and UMIs during BAM row extraction.
+#[derive(Clone, Debug)]
+pub enum BarcodeMode {
+    /// 10x-style annotation-free 1MM pseudocount whitelist correction on raw `CR`/`CY`/`UR` tags.
+    Whitelist(FxHashSet<u32>),
+    /// Upstream-assigned cell barcode and UMI BAM tags (for any UMI chemistry: Drop-seq, Parse
+    /// Evercode / SPLiT-seq, BD Rhapsody, PIP-seq, Slide-seq, etc.).
+    BamTags {
+        cb_tag: [u8; 2],
+        ub_tag: [u8; 2],
+        reject_n_cb: bool,
+    },
 }
 
 /// All selected terminal-tail events attached to one stable serialized molecule ordinal.
@@ -3573,12 +3601,32 @@ fn bam_reader_mt(
 
 pub fn extract_rows(bam_path: &PathBuf, whitelist: &PathBuf, locus_gap: u32) -> Result<Extracted> {
     let wl = load_whitelist(whitelist)?;
-    Ok(extract_rows_inner(bam_path, wl, locus_gap, false, false, false, false)?.0)
+    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, false, false, false, false)?.0)
 }
 
 pub fn extract_rows_fidelity(bam_path: &PathBuf, whitelist: &PathBuf, locus_gap: u32) -> Result<Extracted> {
     let wl = load_whitelist(whitelist)?;
-    Ok(extract_rows_inner(bam_path, wl, locus_gap, false, false, false, true)?.0)
+    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, false, false, false, true)?.0)
+}
+
+pub fn extract_rows_bam_tags(
+    bam_path: &PathBuf,
+    cb_tag: [u8; 2],
+    ub_tag: [u8; 2],
+    reject_n_cb: bool,
+    locus_gap: u32,
+    geometry_fidelity: bool,
+) -> Result<Extracted> {
+    Ok(extract_rows_inner(
+        bam_path,
+        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
+        locus_gap,
+        false,
+        false,
+        false,
+        geometry_fidelity,
+    )?
+    .0)
 }
 
 /// Reporting path: parse the exact whitelist snapshot supplied by the caller and derive the BAM
@@ -3591,7 +3639,30 @@ pub(crate) fn extract_rows_with_identity(
 ) -> Result<(Extracted, ConsumedFileIdentity)> {
     let wl = parse_whitelist_text_strict(whitelist_text)?;
     let (extracted, identity, _, _) =
-        extract_rows_inner(bam_path, wl, locus_gap, true, false, false, geometry_fidelity)?;
+        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, true, false, false, geometry_fidelity)?;
+    Ok((
+        extracted,
+        identity.expect("reporting extraction requested a BAM identity"),
+    ))
+}
+
+pub(crate) fn extract_rows_with_identity_bam_tags(
+    bam_path: &PathBuf,
+    cb_tag: [u8; 2],
+    ub_tag: [u8; 2],
+    reject_n_cb: bool,
+    locus_gap: u32,
+    geometry_fidelity: bool,
+) -> Result<(Extracted, ConsumedFileIdentity)> {
+    let (extracted, identity, _, _) = extract_rows_inner(
+        bam_path,
+        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
+        locus_gap,
+        true,
+        false,
+        false,
+        geometry_fidelity,
+    )?;
     Ok((
         extracted,
         identity.expect("reporting extraction requested a BAM identity"),
@@ -3609,7 +3680,33 @@ pub(crate) fn extract_rows_for_archive(
 ) -> Result<ArchiveExtraction> {
     let wl = parse_whitelist_text_strict(whitelist_text)?;
     let (evidence, identity, tails, programs) =
-        extract_rows_inner(bam_path, wl, locus_gap, true, terminal_tails, true, geometry_fidelity)?;
+        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, true, terminal_tails, true, geometry_fidelity)?;
+    Ok(ArchiveExtraction {
+        evidence,
+        terminal_tails: tails,
+        bam_identity: identity.expect("archive extraction requested a BAM identity"),
+        bam_programs: programs,
+    })
+}
+
+pub(crate) fn extract_rows_for_archive_bam_tags(
+    bam_path: &PathBuf,
+    cb_tag: [u8; 2],
+    ub_tag: [u8; 2],
+    reject_n_cb: bool,
+    locus_gap: u32,
+    terminal_tails: bool,
+    geometry_fidelity: bool,
+) -> Result<ArchiveExtraction> {
+    let (evidence, identity, tails, programs) = extract_rows_inner(
+        bam_path,
+        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
+        locus_gap,
+        true,
+        terminal_tails,
+        true,
+        geometry_fidelity,
+    )?;
     Ok(ArchiveExtraction {
         evidence,
         terminal_tails: tails,
@@ -3661,9 +3758,22 @@ mod strict_whitelist_tests {
     }
 }
 
+fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
+    if s.is_empty() || s == b"-" {
+        return false;
+    }
+    if s.split(|&c| c == b'_').any(|seg| seg.is_empty() || seg == b"-") {
+        return false;
+    }
+    if reject_n_cb && s.iter().any(|&c| c == b'N' || c == b'n') {
+        return false;
+    }
+    std::str::from_utf8(s).is_ok()
+}
+
 fn extract_rows_inner(
     bam_path: &PathBuf,
-    wl: FxHashSet<u32>,
+    barcode_mode: BarcodeMode,
     locus_gap: u32,
     capture_identity: bool,
     capture_terminal_tails: bool,
@@ -3682,47 +3792,54 @@ fn extract_rows_inner(
         None
     };
 
-    // Pass 1: exact-whitelist frequencies for the pseudocount corrector (annotation-free).
-    let mut freq: FxHashMap<u32, u32> = FxHashMap::default();
-    let source = {
-        let (mut r0, before) = match source {
-            Some((file, before)) => (bam_reader_mt(file), Some(before)),
-            None => (open_bam_mt(bam_path)?, None),
-        };
-        r0.read_header()?;
-        let mut rec = bam::Record::default();
-        while r0.read_record(&mut rec)? != 0 {
-            let f = Flags::from(rec.flags().bits());
-            if f.is_secondary() || f.is_supplementary() {
-                continue;
-            }
-            for field in rec.data().iter() {
-                let (tag, value) = field?;
-                if <[u8; 2]>::from(tag) == *b"CR" {
-                    if let Value::String(s) = value {
-                        if let Some(pk) = umi::pack(s.as_ref()) {
-                            if wl.contains(&pk) {
-                                *freq.entry(pk).or_insert(0) += 1;
+    // Pass 1 (whitelist mode only): exact-whitelist frequencies for the pseudocount corrector.
+    let (corrector, bam_tag_cfg, source) = match barcode_mode {
+        BarcodeMode::Whitelist(wl) => {
+            let mut freq: FxHashMap<u32, u32> = FxHashMap::default();
+            let source = {
+                let (mut r0, before) = match source {
+                    Some((file, before)) => (bam_reader_mt(file), Some(before)),
+                    None => (open_bam_mt(bam_path)?, None),
+                };
+                r0.read_header()?;
+                let mut rec = bam::Record::default();
+                while r0.read_record(&mut rec)? != 0 {
+                    let f = Flags::from(rec.flags().bits());
+                    if f.is_secondary() || f.is_supplementary() {
+                        continue;
+                    }
+                    for field in rec.data().iter() {
+                        let (tag, value) = field?;
+                        if <[u8; 2]>::from(tag) == *b"CR" {
+                            if let Value::String(s) = value {
+                                if let Some(pk) = umi::pack(s.as_ref()) {
+                                    if wl.contains(&pk) {
+                                        *freq.entry(pk).or_insert(0) += 1;
+                                    }
+                                }
                             }
+                            break;
                         }
                     }
-                    break;
                 }
-            }
+                match before {
+                    Some(before) => {
+                        let mut bgzf = r0.into_inner();
+                        let mut file = bgzf.finish()?;
+                        file.rewind().with_context(|| {
+                            format!("rewinding {} for extraction pass 2", bam_path.display())
+                        })?;
+                        Some((file, before))
+                    }
+                    None => None,
+                }
+            };
+            (Some(BcCorrector::new(wl, freq)), None, source)
         }
-        match before {
-            Some(before) => {
-                let mut bgzf = r0.into_inner();
-                let mut file = bgzf.finish()?;
-                file.rewind().with_context(|| {
-                    format!("rewinding {} for extraction pass 2", bam_path.display())
-                })?;
-                Some((file, before))
-            }
-            None => None,
+        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb } => {
+            (None, Some((cb_tag, ub_tag, reject_n_cb)), source)
         }
     };
-    let corrector = BcCorrector::new(wl, freq);
 
     // Pass 2: all alignment records.
     let (mut reader, source_before) = match source {
@@ -3743,6 +3860,8 @@ fn extract_rows_inner(
 
     let mut cell_intern: FxHashMap<u32, u32> = FxHashMap::default();
     let mut cells: Vec<u32> = Vec::new();
+    let mut cell_name_intern: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+    let mut cell_names_vec: Vec<String> = Vec::new();
     let mut shape_intern: FxHashMap<Shape, u32> = FxHashMap::default();
     let mut shapes: Vec<Shape> = Vec::new();
     let mut bc_cache: FxHashMap<u64, Option<u32>> = FxHashMap::default();
@@ -3770,12 +3889,25 @@ fn extract_rows_inner(
             let (tag, value) = field?;
             let key = <[u8; 2]>::from(tag);
             match value {
-                Value::String(s) => match &key {
-                    b"CR" => cr_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
-                    b"CY" => cy_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
-                    b"UR" => ur = umi::pack(s.as_ref()),
-                    _ => {}
-                },
+                Value::String(s) => {
+                    if let Some((cb_tag, ub_tag, _)) = bam_tag_cfg {
+                        if key == cb_tag {
+                            cr_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref()));
+                        } else if key == ub_tag {
+                            let bytes = s.as_ref();
+                            if bytes != b"-" {
+                                ur = umi::pack(bytes);
+                            }
+                        }
+                    } else {
+                        match &key {
+                            b"CR" => cr_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
+                            b"CY" => cy_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
+                            b"UR" => ur = umi::pack(s.as_ref()),
+                            _ => {}
+                        }
+                    }
+                }
                 v => {
                     if key == *b"NH" {
                         let (value, is_one) = match v {
@@ -3815,14 +3947,29 @@ fn extract_rows_inner(
             }
         };
 
-        let mut correct = |crb: &Vec<u8>, cyb: &Option<Vec<u8>>| -> Option<u32> {
-            use std::hash::{Hash, Hasher};
-            let mut h = rustc_hash::FxHasher::default();
-            crb.hash(&mut h);
-            cyb.hash(&mut h);
-            *bc_cache
-                .entry(h.finish())
-                .or_insert_with(|| corrector.correct(crb, cyb.as_deref()))
+        let mut resolve_bc = |crb: &Vec<u8>, cyb: &Option<Vec<u8>>| -> Option<u32> {
+            if let Some((_, _, reject_n_cb)) = bam_tag_cfg {
+                if !is_valid_bam_tag_cb(crb.as_slice(), reject_n_cb) {
+                    return None;
+                }
+                if let Some(&id) = cell_name_intern.get(crb.as_slice()) {
+                    return Some(id);
+                }
+                let id = cell_names_vec.len() as u32;
+                let s = String::from_utf8(crb.clone()).ok()?;
+                cell_name_intern.insert(crb.clone(), id);
+                cell_names_vec.push(s);
+                cells.push(id);
+                Some(id)
+            } else {
+                use std::hash::{Hash, Hasher};
+                let mut h = rustc_hash::FxHasher::default();
+                crb.hash(&mut h);
+                cyb.hash(&mut h);
+                *bc_cache
+                    .entry(h.finish())
+                    .or_insert_with(|| corrector.as_ref().unwrap().correct(crb, cyb.as_deref()))
+            }
         };
 
         if nh > 1 {
@@ -3844,7 +3991,7 @@ fn extract_rows_inner(
             let e = mm.entry(key).or_insert((None, None, Vec::new()));
             if !flags.is_secondary() {
                 e.0 = match (&cr_b, ur) {
-                    (Some(crb), Some(u)) => correct(crb, &cy_b).map(|c| (c, u)),
+                    (Some(crb), Some(u)) => resolve_bc(crb, &cy_b).map(|c| (c, u)),
                     _ => None,
                 };
                 e.1 = Some(e.2.len());
@@ -3858,14 +4005,18 @@ fn extract_rows_inner(
         let (Some(crb), Some(u)) = (&cr_b, ur) else {
             continue;
         };
-        let Some(packed) = correct(crb, &cy_b) else {
+        let Some(resolved) = resolve_bc(crb, &cy_b) else {
             continue;
         };
-        let next = cell_intern.len() as u32;
-        let cell = *cell_intern.entry(packed).or_insert_with(|| {
-            cells.push(packed);
-            next
-        });
+        let cell = if bam_tag_cfg.is_some() {
+            resolved
+        } else {
+            let next = cell_intern.len() as u32;
+            *cell_intern.entry(resolved).or_insert_with(|| {
+                cells.push(resolved);
+                next
+            })
+        };
         if capture_terminal_tails && nh_is_explicit_one {
             let clip_len = terminal_soft_clip(&ops, flags.is_reverse_complemented());
             if let Some(signal) =
@@ -3923,14 +4074,18 @@ fn extract_rows_inner(
     }
     let mut mreads: Vec<MRead> = Vec::new();
     for (_read_name_key, (cb, prim_idx, mut alternatives)) in mm.drain() {
-        let (Some((packed_cell, u)), Some(pi)) = (cb, prim_idx) else {
+        let (Some((resolved_cell, u)), Some(pi)) = (cb, prim_idx) else {
             continue;
         };
-        let next = cell_intern.len() as u32;
-        let cell = *cell_intern.entry(packed_cell).or_insert_with(|| {
-            cells.push(packed_cell);
-            next
-        });
+        let cell = if bam_tag_cfg.is_some() {
+            resolved_cell
+        } else {
+            let next = cell_intern.len() as u32;
+            *cell_intern.entry(resolved_cell).or_insert_with(|| {
+                cells.push(resolved_cell);
+                next
+            })
+        };
         let (a_chrom, a_pos, a_rev, a_shape) = alternatives[pi];
         alternatives.sort_unstable_by_key(|&(c, p, _, _)| (c, p));
         let pat: Vec<PatAlt> = alternatives
@@ -4184,14 +4339,25 @@ fn extract_rows_inner(
         order.sort_unstable_by_key(|&c| (std::cmp::Reverse(freq[c as usize]), c));
         let mut remap: Vec<u32> = vec![0; cells.len()];
         let mut new_cells: Vec<u32> = Vec::with_capacity(cells.len());
+        let mut new_cell_names: Vec<String> = if bam_tag_cfg.is_some() {
+            Vec::with_capacity(cell_names_vec.len())
+        } else {
+            Vec::new()
+        };
         for (new_id, &old) in order.iter().enumerate() {
             remap[old as usize] = new_id as u32;
             new_cells.push(cells[old as usize]);
+            if bam_tag_cfg.is_some() {
+                new_cell_names.push(std::mem::take(&mut cell_names_vec[old as usize]));
+            }
         }
         for m in mols.iter_mut() {
             m.cell = remap[m.cell as usize];
         }
         cells = new_cells;
+        if bam_tag_cfg.is_some() {
+            cell_names_vec = new_cell_names;
+        }
     }
 
     // Serialized molecule order: genome-major by anchor. Class ids are then renumbered by first
@@ -4293,6 +4459,7 @@ fn extract_rows_inner(
         mols,
         edges,
         cells,
+        cell_names: bam_tag_cfg.map(|_| cell_names_vec),
         shapes,
         patterns,
         n_classes,
@@ -4702,6 +4869,7 @@ mod genefull_replay_tests {
                 .collect(),
             edges: vec![],
             cells: vec![0],
+            cell_names: None,
             shapes: vec![Shape {
                 blocks: vec![(0, 20)],
             }],
@@ -4833,6 +5001,7 @@ mod genefull_replay_tests {
             mols,
             edges: vec![],
             cells: vec![0, 1],
+            cell_names: None,
             shapes: vec![Shape {
                 blocks: vec![(0, 20)],
             }],
@@ -4965,6 +5134,7 @@ mod genefull_replay_tests {
             mols,
             edges: vec![(0, 1)],
             cells: vec![0],
+            cell_names: None,
             shapes: vec![Shape {
                 blocks: vec![(0, 20)],
             }],

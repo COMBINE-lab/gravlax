@@ -53,6 +53,7 @@ fn fixture(path: &std::path::Path, chunk_bp: u32) {
         mols: vec![compact, record(1, 1, 150, 1), record(0, 0, 500, 1), mm],
         edges: vec![],
         cells: vec![0, 1, 2],
+        cell_names: None,
         shapes: vec![
             Shape {
                 blocks: vec![(0, 20)],
@@ -137,6 +138,7 @@ fn export_release_scale_fixture() {
         mols,
         edges: vec![],
         cells: (0..60_000).collect(),
+        cell_names: None,
         shapes: vec![
             Shape {
                 blocks: vec![(0, 20)],

@@ -1352,6 +1352,7 @@ mod tests {
             mols,
             edges: Vec::new(),
             cells: packed_cells(n_cells),
+            cell_names: None,
             shapes,
             patterns,
             n_classes,

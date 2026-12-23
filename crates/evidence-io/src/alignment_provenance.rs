@@ -141,7 +141,7 @@ pub struct AlignmentDeclaration {
 #[serde(deny_unknown_fields)]
 pub struct AlignmentInputs {
     pub bam: VerifiedFileIdentity,
-    pub whitelist: VerifiedFileIdentity,
+    pub whitelist: Option<VerifiedFileIdentity>,
     pub genome_fasta: Option<VerifiedFileIdentity>,
     pub genome_signature: Option<GenomeSig>,
     /// The genome-to-alignment relationship is supplied by the caller; hashing the FASTA proves
@@ -232,7 +232,9 @@ impl AlignmentProvenanceManifest {
             bail!("unsupported alignment-provenance schema");
         }
         self.inputs.bam.validate()?;
-        self.inputs.whitelist.validate()?;
+        if let Some(whitelist) = &self.inputs.whitelist {
+            whitelist.validate()?;
+        }
         if let Some(identity) = &self.inputs.genome_fasta {
             identity.validate()?;
         }
@@ -306,12 +308,19 @@ impl AlignmentProvenanceManifest {
             (None, ProvenanceStatus::Unspecified) => {}
             _ => bail!("alignment-index identity has inconsistent declaration status"),
         }
+        let valid_barcode_mode = match self.ingest.barcode_correction.as_str() {
+            "unique-hamming1-quality-pseudocount-v1" => self.inputs.whitelist.is_some(),
+            s if s.starts_with("bam-tags-v1:") && s.len() > "bam-tags-v1:".len() => {
+                self.inputs.whitelist.is_none()
+            }
+            _ => false,
+        };
         if self.ingest.program != "aie"
             || self.ingest.version.is_empty()
             || self.ingest.chunk_bp == 0
             || self.ingest.molecule_chunk_streams != 10
             || self.ingest.molecule_codec != "rans2"
-            || self.ingest.barcode_correction != "unique-hamming1-quality-pseudocount-v1"
+            || !valid_barcode_mode
             || self.ingest.umi_classes != "global-cell-umi-equivalence-with-1mm-edges-v1"
             || !matches!(self.ingest.unique_chain_reduction.as_str(),
                 "junction-chain-span-extremes-v1" | "distinct-unique-geometries-v1")
@@ -386,7 +395,7 @@ mod tests {
             },
             inputs: AlignmentInputs {
                 bam: file(0xcd),
-                whitelist: file(0xef),
+                whitelist: Some(file(0xef)),
                 genome_fasta: None,
                 genome_signature: None,
                 genome_relationship_status: ProvenanceStatus::Unspecified,
@@ -437,5 +446,18 @@ mod tests {
         assert!(value.validate().is_err());
         value.ingest.terminal_tail_rule = Some(TERMINAL_TAIL_RULE.into());
         assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn bam_tags_barcode_mode_validates_without_whitelist() {
+        let mut value = manifest();
+        value.inputs.whitelist = None;
+        assert!(value.validate().is_err());
+        value.ingest.barcode_correction = "bam-tags-v1:CB/UR".into();
+        let bytes = value.to_canonical_json().unwrap();
+        assert_eq!(
+            AlignmentProvenanceManifest::from_json(&bytes).unwrap(),
+            value
+        );
     }
 }
