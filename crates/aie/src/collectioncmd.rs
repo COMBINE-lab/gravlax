@@ -6634,6 +6634,7 @@ mod tests {
         // fixture exercise both span-extreme representatives without making either one special.
         let extracted = Extracted {
             cell_names: None,
+            umi_hybrid: None,
             mols: vec![
                 molecule(0, 0, false, smallvec![chain(1, smallvec![(85, 0)])], smallvec![]),
                 molecule(

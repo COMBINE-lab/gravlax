@@ -35,6 +35,7 @@ mod sigstats;
 mod sparsebench;
 mod sparseout;
 mod structuralbench;
+mod umicodec;
 mod viz;
 
 use anyhow::{bail, Context, Result};

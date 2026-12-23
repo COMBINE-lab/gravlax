@@ -1351,6 +1351,7 @@ mod tests {
         Extracted {
             mols,
             edges: Vec::new(),
+            umi_hybrid: None,
             cells: packed_cells(n_cells),
             cell_names: None,
             shapes,

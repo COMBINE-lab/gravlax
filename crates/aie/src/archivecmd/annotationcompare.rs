@@ -1585,6 +1585,7 @@ mod tests {
         Extracted {
             mols,
             edges,
+            umi_hybrid: None,
             cells: vec![0x4141_4141],
             cell_names: None,
             shapes: vec![Shape {
@@ -1627,6 +1628,7 @@ mod tests {
         let padded = Extracted {
             mols,
             edges: x.edges.clone(),
+            umi_hybrid: x.umi_hybrid.clone(),
             cells: x.cells.clone(),
             cell_names: x.cell_names.clone(),
             shapes: x.shapes.clone(),

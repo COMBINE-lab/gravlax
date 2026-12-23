@@ -228,8 +228,11 @@ impl MolRec {
 
 pub struct Extracted {
     pub mols: Vec<MolRec>,
-    /// Undirected 1MM edges between UMI classes (`a < b`), scoped to one cell.
+    /// Undirected 1MM edges between UMI classes (`a < b`), scoped to one cell (`global-edges`).
     pub edges: Vec<(u32, u32)>,
+    /// Optional density-adaptive per-cell UMI adjacency / concrete-UMI store (`cell-hybrid-v1`).
+    /// `None` preserves the legacy global-edges representation byte-for-byte.
+    pub umi_hybrid: Option<crate::umicodec::HybridUmiStore>,
     /// Dense cell id → packed 16 bp barcode (or sequential index when `cell_names` is `Some`).
     pub cells: Vec<u32>,
     /// Optional explicit UTF-8 cell barcodes for non-16-bp / combinatorial / BAM-tag chemistries.
@@ -243,6 +246,7 @@ pub struct Extracted {
 
 impl Extracted {
     /// Resolve a dense cell id to its string barcode, whether stored as explicit names or 16-bp packed u32.
+    #[allow(dead_code)]
     pub fn cell_barcode_string(&self, cell: usize) -> String {
         if let Some(names) = &self.cell_names {
             names[cell].clone()
@@ -250,6 +254,18 @@ impl Extracted {
             String::from_utf8(umi::unpack(self.cells[cell], 16)).unwrap_or_default()
         }
     }
+}
+
+/// How UMI adjacency / deduplication evidence is built during extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UmiExtractConfig {
+    /// Global-class-ID 1MM edge list (exact historical `.aie` encoding).
+    GlobalEdges,
+    /// Per-cell density-adaptive hybrid encoding (`cell-hybrid-v1`).
+    CellHybrid {
+        hamming_d: u8,
+        edge_scope: crate::umicodec::UmiEdgeScope,
+    },
 }
 
 /// Source of cell barcodes and UMIs during BAM row extraction.
@@ -3079,10 +3095,13 @@ pub fn gene_canon_map_stranded(
         shards[a.0 as usize % NSH].push(a);
     }
     let mut adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for (a, b) in &x.edges {
-        adj.entry(*a).or_default().push(*b);
-        adj.entry(*b).or_default().push(*a);
+    if x.umi_hybrid.is_none() {
+        for (a, b) in &x.edges {
+            adj.entry(*a).or_default().push(*b);
+            adj.entry(*b).or_default().push(*a);
+        }
     }
+    let umi_hybrid = x.umi_hybrid.as_ref();
 
     shards
         .into_par_iter()
@@ -3099,6 +3118,7 @@ pub fn gene_canon_map_stranded(
                 best.insert((*cell, *cls), b);
             }
             let mut out: Vec<((u32, u32), u32)> = Vec::new();
+            let mut hyb_scratch = crate::umicodec::HybridCollapseScratch::default();
             for ((cell, gene), cnts) in per_cg {
                 let kept: Vec<(u32, u32)> = cnts
                     .into_iter()
@@ -3109,6 +3129,16 @@ pub fn gene_canon_map_stranded(
                 }
                 let mut order = kept;
                 order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if let Some(hyb) = umi_hybrid {
+                    hyb.collapse_gene_group(cell, &order, &mut hyb_scratch);
+                    for (idx, &(c, _)) in order.iter().enumerate() {
+                        let r = hyb_scratch.canon[idx] as usize;
+                        if r != idx {
+                            out.push(((cell, c), order[r].0));
+                        }
+                    }
+                    continue;
+                }
                 let rank: FxHashMap<u32, usize> =
                     order.iter().enumerate().map(|(i, (c, _))| (*c, i)).collect();
                 let mut canon: FxHashMap<u32, u32> = FxHashMap::default();
@@ -3599,14 +3629,21 @@ fn bam_reader_mt(
     )
 }
 
+#[allow(dead_code)]
 pub fn extract_rows(bam_path: &PathBuf, whitelist: &PathBuf, locus_gap: u32) -> Result<Extracted> {
     let wl = load_whitelist(whitelist)?;
-    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, false, false, false, false)?.0)
+    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), UmiExtractConfig::GlobalEdges, locus_gap, false, false, false, false)?.0)
 }
 
-pub fn extract_rows_fidelity(bam_path: &PathBuf, whitelist: &PathBuf, locus_gap: u32) -> Result<Extracted> {
+pub fn extract_rows_configured(
+    bam_path: &PathBuf,
+    whitelist: &PathBuf,
+    umi_cfg: UmiExtractConfig,
+    locus_gap: u32,
+    geometry_fidelity: bool,
+) -> Result<Extracted> {
     let wl = load_whitelist(whitelist)?;
-    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, false, false, false, true)?.0)
+    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), umi_cfg, locus_gap, false, false, false, geometry_fidelity)?.0)
 }
 
 pub fn extract_rows_bam_tags(
@@ -3614,12 +3651,14 @@ pub fn extract_rows_bam_tags(
     cb_tag: [u8; 2],
     ub_tag: [u8; 2],
     reject_n_cb: bool,
+    umi_cfg: UmiExtractConfig,
     locus_gap: u32,
     geometry_fidelity: bool,
 ) -> Result<Extracted> {
     Ok(extract_rows_inner(
         bam_path,
         BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
+        umi_cfg,
         locus_gap,
         false,
         false,
@@ -3634,12 +3673,13 @@ pub fn extract_rows_bam_tags(
 pub(crate) fn extract_rows_with_identity(
     bam_path: &PathBuf,
     whitelist_text: &str,
+    umi_cfg: UmiExtractConfig,
     locus_gap: u32,
     geometry_fidelity: bool,
 ) -> Result<(Extracted, ConsumedFileIdentity)> {
     let wl = parse_whitelist_text_strict(whitelist_text)?;
     let (extracted, identity, _, _) =
-        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, true, false, false, geometry_fidelity)?;
+        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), umi_cfg, locus_gap, true, false, false, geometry_fidelity)?;
     Ok((
         extracted,
         identity.expect("reporting extraction requested a BAM identity"),
@@ -3651,12 +3691,14 @@ pub(crate) fn extract_rows_with_identity_bam_tags(
     cb_tag: [u8; 2],
     ub_tag: [u8; 2],
     reject_n_cb: bool,
+    umi_cfg: UmiExtractConfig,
     locus_gap: u32,
     geometry_fidelity: bool,
 ) -> Result<(Extracted, ConsumedFileIdentity)> {
     let (extracted, identity, _, _) = extract_rows_inner(
         bam_path,
         BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
+        umi_cfg,
         locus_gap,
         true,
         false,
@@ -3674,13 +3716,14 @@ pub(crate) fn extract_rows_with_identity_bam_tags(
 pub(crate) fn extract_rows_for_archive(
     bam_path: &PathBuf,
     whitelist_text: &str,
+    umi_cfg: UmiExtractConfig,
     locus_gap: u32,
     terminal_tails: bool,
     geometry_fidelity: bool,
 ) -> Result<ArchiveExtraction> {
     let wl = parse_whitelist_text_strict(whitelist_text)?;
     let (evidence, identity, tails, programs) =
-        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), locus_gap, true, terminal_tails, true, geometry_fidelity)?;
+        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), umi_cfg, locus_gap, true, terminal_tails, true, geometry_fidelity)?;
     Ok(ArchiveExtraction {
         evidence,
         terminal_tails: tails,
@@ -3694,6 +3737,7 @@ pub(crate) fn extract_rows_for_archive_bam_tags(
     cb_tag: [u8; 2],
     ub_tag: [u8; 2],
     reject_n_cb: bool,
+    umi_cfg: UmiExtractConfig,
     locus_gap: u32,
     terminal_tails: bool,
     geometry_fidelity: bool,
@@ -3701,6 +3745,7 @@ pub(crate) fn extract_rows_for_archive_bam_tags(
     let (evidence, identity, tails, programs) = extract_rows_inner(
         bam_path,
         BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
+        umi_cfg,
         locus_gap,
         true,
         terminal_tails,
@@ -3774,6 +3819,7 @@ fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
 fn extract_rows_inner(
     bam_path: &PathBuf,
     barcode_mode: BarcodeMode,
+    umi_cfg: UmiExtractConfig,
     locus_gap: u32,
     capture_identity: bool,
     capture_terminal_tails: bool,
@@ -3877,6 +3923,7 @@ fn extract_rows_inner(
     let mut unique_tail_events: FxHashMap<UniqueTailKey, Vec<(u32, RawTerminalTailSignal)>> =
         FxHashMap::default();
 
+    let mut observed_umi_len: u8 = 0;
     let mut rec = bam::Record::default();
     while reader.read_record(&mut rec)? != 0 {
         let flags = Flags::from(rec.flags().bits());
@@ -3897,13 +3944,22 @@ fn extract_rows_inner(
                             let bytes = s.as_ref();
                             if bytes != b"-" {
                                 ur = umi::pack(bytes);
+                                if ur.is_some() {
+                                    observed_umi_len = observed_umi_len.max(bytes.len() as u8);
+                                }
                             }
                         }
                     } else {
                         match &key {
                             b"CR" => cr_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
                             b"CY" => cy_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
-                            b"UR" => ur = umi::pack(s.as_ref()),
+                            b"UR" => {
+                                let bytes = s.as_ref();
+                                ur = umi::pack(bytes);
+                                if ur.is_some() {
+                                    observed_umi_len = observed_umi_len.max(bytes.len() as u8);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -4307,26 +4363,38 @@ fn extract_rows_inner(
 
     }
 
-    // 1MM edges, cell-scoped over values — mirroring the value-based collapse, which enumerates a
-    // value's neighbours within the (cell, gene) group with no positional cutoff. A cell-wide edge
-    // that never co-occurs in one gene is simply never consulted at replay.
-    for (cell, values) in &cell_values {
-        let lookup: FxHashMap<u32, u32> = values
-            .iter()
-            .map(|v| (*v, *global_classes.get(&(*cell, *v)).unwrap()))
-            .collect();
-        for v in values {
-            let ca = lookup[v];
-            for nb in crate::graph::neighbors_1mm_pub(*v) {
-                if nb <= *v {
-                    continue;
-                }
-                if let Some(&cb2) = lookup.get(&nb) {
-                    edges.push((ca.min(cb2), ca.max(cb2)));
+    // 1MM edges (legacy global-edges mode only; cell-hybrid builds per-cell structures after
+    // final genome-major class renumbering below).
+    let mut old_umi_of_class: Vec<u32> = Vec::new();
+    match umi_cfg {
+        UmiExtractConfig::GlobalEdges => {
+            for (cell, values) in &cell_values {
+                let lookup: FxHashMap<u32, u32> = values
+                    .iter()
+                    .map(|v| (*v, *global_classes.get(&(*cell, *v)).unwrap()))
+                    .collect();
+                for v in values {
+                    let ca = lookup[v];
+                    for nb in crate::graph::neighbors_1mm_pub(*v) {
+                        if nb <= *v {
+                            continue;
+                        }
+                        if let Some(&cb2) = lookup.get(&nb) {
+                            edges.push((ca.min(cb2), ca.max(cb2)));
+                        }
+                    }
                 }
             }
         }
+        UmiExtractConfig::CellHybrid { .. } => {
+            old_umi_of_class.resize(n_classes as usize, 0);
+            for (&(_cell, u), &old_cls) in &global_classes {
+                old_umi_of_class[old_cls as usize] = u;
+            }
+        }
     }
+    drop(global_classes);
+    drop(cell_values);
 
     // Cell ids renumbered by molecule frequency (#2): common cells get small ids, shrinking the
     // per-molecule cell delta stream. The dictionary records the new order.
@@ -4389,21 +4457,72 @@ fn extract_rows_inner(
                 .expect("selected molecule survived serialized-order sort");
         }
     }
-    {
+    let umi_hybrid = {
         let mut remap: FxHashMap<u32, u32> = FxHashMap::default();
         for m in mols.iter_mut() {
             let next = remap.len() as u32;
             m.umi_class = *remap.entry(m.umi_class).or_insert(next);
         }
-        for (a, b) in edges.iter_mut() {
-            let na = *remap.get(a).expect("edge references class with no molecule");
-            let nb = *remap.get(b).expect("edge references class with no molecule");
-            (*a, *b) = (na.min(nb), na.max(nb));
-        }
         n_classes = remap.len() as u32;
-    }
-    edges.sort_unstable();
-    edges.dedup();
+        match umi_cfg {
+            UmiExtractConfig::GlobalEdges => {
+                for (a, b) in edges.iter_mut() {
+                    let na = *remap.get(a).expect("edge references class with no molecule");
+                    let nb = *remap.get(b).expect("edge references class with no molecule");
+                    (*a, *b) = (na.min(nb), na.max(nb));
+                }
+                edges.sort_unstable();
+                edges.dedup();
+                None
+            }
+            UmiExtractConfig::CellHybrid {
+                hamming_d,
+                edge_scope,
+            } => {
+                let nc = n_classes as usize;
+                let mut cell_of_class = vec![0u32; nc];
+                let mut umi_of_class = vec![0u32; nc];
+                for (&old_cls, &new_cls) in &remap {
+                    umi_of_class[new_cls as usize] = old_umi_of_class[old_cls as usize];
+                }
+                let mut all_chroms: Option<Vec<SmallVec<[u32; 4]>>> =
+                    (edge_scope == crate::umicodec::UmiEdgeScope::SameChrom)
+                        .then(|| vec![SmallVec::new(); nc]);
+                for m in &mols {
+                    let cls = m.umi_class as usize;
+                    cell_of_class[cls] = m.cell;
+                    if let Some(chroms) = all_chroms.as_mut() {
+                        let entry = &mut chroms[cls];
+                        if !entry.contains(&m.chrom) {
+                            entry.push(m.chrom);
+                        }
+                        for &(_pos, _shape, pat, _w) in &m.mms {
+                            for alt in &patterns[pat as usize] {
+                                if !entry.contains(&alt.chrom) {
+                                    entry.push(alt.chrom);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(chroms) = all_chroms.as_mut() {
+                    for v in chroms.iter_mut() {
+                        v.sort_unstable();
+                    }
+                }
+                let store = crate::umicodec::HybridUmiStore::build(
+                    cells.len(),
+                    observed_umi_len.max(1),
+                    hamming_d,
+                    edge_scope,
+                    &cell_of_class,
+                    &umi_of_class,
+                    all_chroms.as_deref(),
+                )?;
+                Some(store)
+            }
+        }
+    };
 
     let terminal_tails = capture_terminal_tails.then(|| {
         // The frozen witness key is `(chrom, cleavage anchor, strand, corrected cell, UMI)`.
@@ -4458,6 +4577,7 @@ fn extract_rows_inner(
     let extracted = Extracted {
         mols,
         edges,
+        umi_hybrid,
         cells,
         cell_names: bam_tag_cfg.map(|_| cell_names_vec),
         shapes,
@@ -4680,29 +4800,34 @@ impl<'a> ReplayRowsAccumulator<'a> {
             ..
         } = self;
 
-        // Adjacency over classes as CSR arrays: deterministic, index-addressed, zero hashing. The
-        // hash-map version of this stage (nested maps keyed by (cell, gene)/(cell, class)) was 50%+
-        // of the replay profile — sorting the shard makes every group a contiguous run instead.
-        let nc = x.n_classes as usize;
-        let mut off = vec![0u32; nc + 1];
-        for (a, b) in &x.edges {
-            off[*a as usize + 1] += 1;
-            off[*b as usize + 1] += 1;
-        }
-        for i in 0..nc {
-            off[i + 1] += off[i];
-        }
-        let mut cur: Vec<u32> = off[..nc].to_vec();
-        let mut nbrs = vec![0u32; *off.last().unwrap() as usize];
-        for (a, b) in &x.edges {
-            // Same per-node neighbour order as the old push-per-edge map build; only the min rank of
-            // the neighbours is consumed, so order is immaterial anyway.
-            nbrs[cur[*a as usize] as usize] = *b;
-            cur[*a as usize] += 1;
-            nbrs[cur[*b as usize] as usize] = *a;
-            cur[*b as usize] += 1;
-        }
-        drop(cur);
+        // Adjacency over classes as CSR arrays (global-edges mode only; cell-hybrid mode avoids
+        // building a global CSR over all cells and resolves each (cell, gene) directly via
+        // `HybridUmiStore`).
+        let umi_hybrid = x.umi_hybrid.as_ref();
+        let (off, nbrs) = if umi_hybrid.is_none() {
+            let nc = x.n_classes as usize;
+            let mut off = vec![0u32; nc + 1];
+            for (a, b) in &x.edges {
+                off[*a as usize + 1] += 1;
+                off[*b as usize + 1] += 1;
+            }
+            for i in 0..nc {
+                off[i + 1] += off[i];
+            }
+            let mut cur: Vec<u32> = off[..nc].to_vec();
+            let mut nbrs = vec![0u32; *off.last().unwrap() as usize];
+            for (a, b) in &x.edges {
+                // Same per-node neighbour order as the old push-per-edge map build; only the min rank of
+                // the neighbours is consumed, so order is immaterial anyway.
+                nbrs[cur[*a as usize] as usize] = *b;
+                cur[*a as usize] += 1;
+                nbrs[cur[*b as usize] as usize] = *a;
+                cur[*b as usize] += 1;
+            }
+            (off, nbrs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let counted_shards: Vec<_> = shards
             .into_par_iter()
@@ -4743,6 +4868,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
                 let mut order: Vec<(u32, u32)> = Vec::new(); // (cls, n), reused
                 let mut byclass: Vec<(u32, u32)> = Vec::new(); // (cls, rank), reused
                 let mut canon: Vec<u32> = Vec::new(); // canonical rank per rank, reused
+                let mut hyb_scratch = crate::umicodec::HybridCollapseScratch::default();
                 let mut g0 = 0usize;
                 while g0 < kept.len() {
                     let (cell, gene) = (kept[g0].0, kept[g0].1);
@@ -4753,30 +4879,36 @@ impl<'a> ReplayRowsAccumulator<'a> {
                     order.clear();
                     order.extend(kept[g0..g1].iter().map(|k| (k.2, k.3)));
                     order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    byclass.clear();
-                    byclass.extend(order.iter().enumerate().map(|(r, (c, _))| (*c, r as u32)));
-                    byclass.sort_unstable();
-                    canon.clear();
-                    canon.resize(order.len(), 0);
-                    let mut roots = 0u32;
-                    for (idx, (c, _n)) in order.iter().enumerate() {
-                        let mut tgt: Option<u32> = None;
-                        for nb in &nbrs[off[*c as usize] as usize..off[*c as usize + 1] as usize] {
-                            if let Ok(p) = byclass.binary_search_by_key(nb, |(c2, _)| *c2) {
-                                let r = byclass[p].1;
-                                if (r as usize) < idx {
-                                    tgt = Some(tgt.map_or(r, |t| t.min(r)));
+                    let roots = if let Some(hyb) = umi_hybrid {
+                        hyb.collapse_gene_group(cell, &order, &mut hyb_scratch)
+                    } else {
+                        byclass.clear();
+                        byclass.extend(order.iter().enumerate().map(|(r, (c, _))| (*c, r as u32)));
+                        byclass.sort_unstable();
+                        canon.clear();
+                        canon.resize(order.len(), 0);
+                        let mut roots = 0u32;
+                        for (idx, (c, _n)) in order.iter().enumerate() {
+                            let mut tgt: Option<u32> = None;
+                            for nb in &nbrs[off[*c as usize] as usize..off[*c as usize + 1] as usize]
+                            {
+                                if let Ok(p) = byclass.binary_search_by_key(nb, |(c2, _)| *c2) {
+                                    let r = byclass[p].1;
+                                    if (r as usize) < idx {
+                                        tgt = Some(tgt.map_or(r, |t| t.min(r)));
+                                    }
+                                }
+                            }
+                            match tgt {
+                                Some(r) => canon[idx] = canon[r as usize],
+                                None => {
+                                    canon[idx] = idx as u32;
+                                    roots += 1;
                                 }
                             }
                         }
-                        match tgt {
-                            Some(r) => canon[idx] = canon[r as usize],
-                            None => {
-                                canon[idx] = idx as u32;
-                                roots += 1;
-                            }
-                        }
-                    }
+                        roots
+                    };
                     out.push(((cell, gene), roots));
                     g0 = g1;
                 }
@@ -4868,6 +5000,7 @@ mod genefull_replay_tests {
                 })
                 .collect(),
             edges: vec![],
+            umi_hybrid: None,
             cells: vec![0],
             cell_names: None,
             shapes: vec![Shape {
@@ -5000,6 +5133,7 @@ mod genefull_replay_tests {
         let x = Extracted {
             mols,
             edges: vec![],
+            umi_hybrid: None,
             cells: vec![0, 1],
             cell_names: None,
             shapes: vec![Shape {
@@ -5133,6 +5267,7 @@ mod genefull_replay_tests {
         let x = Extracted {
             mols,
             edges: vec![(0, 1)],
+            umi_hybrid: None,
             cells: vec![0],
             cell_names: None,
             shapes: vec![Shape {

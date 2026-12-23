@@ -315,13 +315,18 @@ impl AlignmentProvenanceManifest {
             }
             _ => false,
         };
+        let valid_umi_classes = match self.ingest.umi_classes.as_str() {
+            "global-cell-umi-equivalence-with-1mm-edges-v1" => true,
+            s if s.starts_with("cell-hybrid-v1:") && s.len() > "cell-hybrid-v1:".len() => true,
+            _ => false,
+        };
         if self.ingest.program != "aie"
             || self.ingest.version.is_empty()
             || self.ingest.chunk_bp == 0
             || self.ingest.molecule_chunk_streams != 10
             || self.ingest.molecule_codec != "rans2"
             || !valid_barcode_mode
-            || self.ingest.umi_classes != "global-cell-umi-equivalence-with-1mm-edges-v1"
+            || !valid_umi_classes
             || !matches!(self.ingest.unique_chain_reduction.as_str(),
                 "junction-chain-span-extremes-v1" | "distinct-unique-geometries-v1")
             || self.ingest.multimapper_reduction != "primary-relative-placement-pattern-v1"

@@ -980,6 +980,7 @@ fn read_molecule_bam_inner(
     let extracted = Extracted {
         mols,
         edges,
+        umi_hybrid: None,
         cells,
         cell_names: None,
         shapes,

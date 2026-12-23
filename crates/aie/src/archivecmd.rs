@@ -6,11 +6,11 @@ pub(crate) mod annotationcompare;
 pub(crate) mod transcriptec;
 
 use crate::rows::{
-    extract_rows, extract_rows_bam_tags, extract_rows_for_archive,
+    extract_rows_bam_tags, extract_rows_configured, extract_rows_for_archive,
     extract_rows_for_archive_bam_tags, extract_rows_with_identity,
     extract_rows_with_identity_bam_tags, identity_of_consumed_file, AssignmentStats,
     ConsumedFileIdentity, Extracted, ExtractedTerminalTails, MolChain, MolRec, PatAlt,
-    ReplayRowsAccumulator, SAME_SHAPE,
+    ReplayRowsAccumulator, UmiExtractConfig, SAME_SHAPE,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -73,6 +73,55 @@ pub struct UniformArchiveReportArgs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum UmiCodecArg {
+    /// Global-class-ID 1MM edge list (`edges` section; exact historical `.aie` encoding).
+    GlobalEdges,
+    /// Per-cell density-adaptive hybrid UMI codec (`umi.hybrid` section: per-cell local edge
+    /// lists below the per-cell phase transition and packed concrete `2L`-bit UMIs above it).
+    CellHybrid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum UmiEdgesArg {
+    /// Retain every Hamming-`<=d` UMI pair within a cell regardless of chromosome.
+    All,
+    /// Retain a Hamming-`<=d` pair iff the full placement chromosome sets (including all
+    /// multimapper alternatives) of the two UMI classes intersect.
+    SameChrom,
+}
+
+fn resolve_umi_extract_config(
+    codec: UmiCodecArg,
+    edges: Option<UmiEdgesArg>,
+    hamming: u8,
+) -> Result<UmiExtractConfig> {
+    if hamming != 1 && hamming != 2 {
+        bail!("--umi-hamming must be 1 or 2, got {hamming}");
+    }
+    match codec {
+        UmiCodecArg::GlobalEdges => {
+            if hamming != 1 {
+                bail!("--umi-hamming {hamming} requires --umi-codec cell-hybrid");
+            }
+            if matches!(edges, Some(UmiEdgesArg::SameChrom)) {
+                bail!("--umi-edges same-chrom requires --umi-codec cell-hybrid");
+            }
+            Ok(UmiExtractConfig::GlobalEdges)
+        }
+        UmiCodecArg::CellHybrid => {
+            let scope = match edges.unwrap_or(UmiEdgesArg::SameChrom) {
+                UmiEdgesArg::All => crate::umicodec::UmiEdgeScope::All,
+                UmiEdgesArg::SameChrom => crate::umicodec::UmiEdgeScope::SameChrom,
+            };
+            Ok(UmiExtractConfig::CellHybrid {
+                hamming_d: hamming,
+                edge_scope: scope,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum BarcodeSourceArg {
     /// Perform 10x-style 16-bp whitelist matching and 1MM quality-weighted correction on CR/CY/UR.
     Whitelist,
@@ -118,6 +167,16 @@ pub struct IngestArgs {
     /// (matches STARsolo `--soloCBwhitelist None` behavior for Drop-seq).
     #[arg(long)]
     pub reject_n_cb: bool,
+    /// UMI adjacency / deduplication encoding stored in the archive.
+    #[arg(long, value_enum, default_value_t = UmiCodecArg::GlobalEdges)]
+    pub umi_codec: UmiCodecArg,
+    /// Which cell-local Hamming-`<=d` UMI edges to retain (defaults to `all` for `global-edges`,
+    /// `same-chrom` for `cell-hybrid`).
+    #[arg(long, value_enum)]
+    pub umi_edges: Option<UmiEdgesArg>,
+    /// Maximum Hamming distance for UMI deduplication (`1` or `2`; `2` requires `--umi-codec cell-hybrid`).
+    #[arg(long, default_value_t = 1)]
+    pub umi_hamming: u8,
     #[arg(long)]
     pub out: PathBuf,
     #[arg(long, default_value_t = 2_000)]
@@ -245,6 +304,15 @@ pub struct ReplayRowsArgs {
     /// With `--from-bam --barcode-source bam-tags`, skip records whose cell barcode contains `N`/`n`.
     #[arg(long)]
     pub reject_n_cb: bool,
+    /// UMI adjacency encoding to use with `--from-bam`.
+    #[arg(long, value_enum, default_value_t = UmiCodecArg::GlobalEdges)]
+    pub umi_codec: UmiCodecArg,
+    /// Edge scope to use with `--from-bam --umi-codec cell-hybrid`.
+    #[arg(long, value_enum)]
+    pub umi_edges: Option<UmiEdgesArg>,
+    /// Maximum Hamming distance to use with `--from-bam --umi-codec cell-hybrid` (`1` or `2`).
+    #[arg(long, default_value_t = 1)]
+    pub umi_hamming: u8,
     /// Barcode list defining output column order (for example, STARsolo raw barcodes.tsv).
     #[arg(long)]
     pub barcodes: PathBuf,
@@ -567,6 +635,13 @@ fn write_archive_sections(
             "cell_barcode_encoding".into(),
             serde_json::json!("names"),
         );
+    }
+    if let Some(hybrid) = &x.umi_hybrid {
+        meta.insert(
+            "umi_encoding".into(),
+            serde_json::json!(crate::umicodec::ENCODING_ID),
+        );
+        meta.insert("umi_hybrid".into(), serde_json::to_value(&hybrid.stats)?);
     }
     sections.push(("meta".into(), serde_json::to_string(&meta)?.into_bytes()));
     if let Some(manifest) = extensions.alignment_provenance {
@@ -929,11 +1004,19 @@ fn write_archive_sections(
     }
 
     let mut edg = Vec::new();
-    let mut la = 0i64;
-    for (a, b) in &x.edges {
-        put_svarint(&mut edg, *a as i64 - la);
-        la = *a as i64;
-        put_varint(&mut edg, (*b - *a) as u64);
+    if let Some(hybrid) = &x.umi_hybrid {
+        let raw = hybrid
+            .encoded_bytes
+            .as_ref()
+            .context("cell-hybrid archive writer requires encoded umi.hybrid bytes")?;
+        sections.push((crate::umicodec::SECTION.into(), raw.clone()));
+    } else {
+        let mut la = 0i64;
+        for (a, b) in &x.edges {
+            put_svarint(&mut edg, *a as i64 - la);
+            la = *a as i64;
+            put_varint(&mut edg, (*b - *a) as u64);
+        }
     }
     sections.push(("edges".into(), edg));
 
@@ -1246,6 +1329,7 @@ fn required_meta_usize(meta: &serde_json::Value, key: &str) -> Result<usize> {
 pub struct Dicts {
     pub cells: Vec<u32>,
     pub cell_names: Option<Vec<String>>,
+    pub umi_hybrid: Option<crate::umicodec::HybridUmiStore>,
     pub shapes: Vec<Shape>,
     pub patterns: Vec<Vec<PatAlt>>,
     pub chrom_names: Vec<String>,
@@ -1321,9 +1405,25 @@ pub fn read_dicts(r: &mut SectionReader) -> Result<Dicts> {
             n_classes
         );
     }
+    let umi_hybrid = match meta
+        .get("umi_encoding")
+        .and_then(serde_json::Value::as_str)
+    {
+        None => None,
+        Some(enc) if enc == crate::umicodec::ENCODING_ID => {
+            let raw = r.read(crate::umicodec::SECTION)?;
+            Some(crate::umicodec::HybridUmiStore::decode(
+                &raw,
+                cells.len(),
+                &cell_of_class,
+            )?)
+        }
+        Some(other) => bail!("unsupported umi_encoding {other:?}"),
+    };
     Ok(Dicts {
         cells,
         cell_names,
+        umi_hybrid,
         shapes,
         patterns,
         chrom_names,
@@ -2271,6 +2371,7 @@ impl StreamingReplayArchive {
         let Dicts {
             cells,
             cell_names,
+            umi_hybrid,
             shapes,
             patterns,
             chrom_names,
@@ -2289,6 +2390,7 @@ impl StreamingReplayArchive {
             x: Extracted {
                 mols: Vec::new(),
                 edges,
+                umi_hybrid,
                 cells,
                 cell_names,
                 shapes,
@@ -2465,6 +2567,7 @@ fn read_archive_from_reader(r: &mut SectionReader) -> Result<Extracted> {
     Ok(Extracted {
         mols,
         edges,
+        umi_hybrid: d.umi_hybrid,
         cells: d.cells,
         cell_names: d.cell_names,
         shapes: d.shapes,
@@ -3632,6 +3735,7 @@ fn push_u32(s: &mut String, mut v: u32) {
 
 pub fn run_ingest(args: IngestArgs) -> Result<()> {
     validate_alignment_args(&args)?;
+    let umi_cfg = resolve_umi_extract_config(args.umi_codec, args.umi_edges, args.umi_hamming)?;
     let chunk_bp = args
         .chunk_mb
         .checked_mul(1_000_000)
@@ -3680,6 +3784,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
                 .as_ref()
                 .expect("whitelist presence validated")
                 .0,
+            umi_cfg,
             args.locus_gap,
             args.terminal_tails,
             args.geometry_fidelity,
@@ -3689,6 +3794,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             cb_tag,
             ub_tag,
             args.reject_n_cb,
+            umi_cfg,
             args.locus_gap,
             args.terminal_tails,
             args.geometry_fidelity,
@@ -3712,6 +3818,22 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         x.n_classes,
         t0.elapsed().as_secs_f32()
     );
+    if let Some(hyb) = &x.umi_hybrid {
+        let s = &hyb.stats;
+        eprintln!(
+            "umi hybrid (L={}, d={}, scope={}): empty={} cells, local_edges={} cells ({} edges), concrete_raw={} cells, concrete_delta={} cells ({} classes), short_circuited={}",
+            s.umi_len,
+            s.hamming_d,
+            s.edge_scope,
+            s.cells_empty,
+            s.cells_local_edges,
+            s.stored_local_edges,
+            s.cells_concrete_raw,
+            s.cells_concrete_delta,
+            s.classes_concrete_umis,
+            s.short_circuited_cells
+        );
+    }
     if !reporting {
         pattern_stats(&x);
     }
@@ -3847,7 +3969,20 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
                     if args.reject_n_cb { ":reject-n-cb" } else { "" }
                 ),
             },
-            umi_classes: "global-cell-umi-equivalence-with-1mm-edges-v1".into(),
+            umi_classes: match umi_cfg {
+                UmiExtractConfig::GlobalEdges => {
+                    "global-cell-umi-equivalence-with-1mm-edges-v1".into()
+                }
+                UmiExtractConfig::CellHybrid {
+                    hamming_d,
+                    edge_scope,
+                } => format!(
+                    "{}:d{}:{}",
+                    crate::umicodec::ENCODING_ID,
+                    hamming_d,
+                    edge_scope.as_str()
+                ),
+            },
             unique_chain_reduction: if args.geometry_fidelity {
                 "distinct-unique-geometries-v1"
             } else {
@@ -4126,6 +4261,11 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     } else {
         None
     };
+    let umi_cfg = if args.from_bam {
+        resolve_umi_extract_config(args.umi_codec, args.umi_edges, args.umi_hamming)?
+    } else {
+        UmiExtractConfig::GlobalEdges
+    };
     let bam_tag_spec = if args.from_bam && args.barcode_source == BarcodeSourceArg::BamTags {
         if args.whitelist.is_some() {
             bail!("--whitelist cannot be used with --barcode-source bam-tags");
@@ -4225,6 +4365,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
                     cb_tag,
                     ub_tag,
                     args.reject_n_cb,
+                    umi_cfg,
                     args.locus_gap,
                     args.geometry_fidelity,
                 )?;
@@ -4236,6 +4377,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
                     cb_tag,
                     ub_tag,
                     args.reject_n_cb,
+                    umi_cfg,
                     args.locus_gap,
                     args.geometry_fidelity,
                 )?
@@ -4249,15 +4391,20 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
                 let (extracted, identity) = extract_rows_with_identity(
                     &args.input,
                     whitelist_text,
+                    umi_cfg,
                     args.locus_gap,
                     args.geometry_fidelity,
                 )?;
                 raw_input_identity = Some(report_file_identity(identity));
                 extracted
-            } else if args.geometry_fidelity {
-                crate::rows::extract_rows_fidelity(&args.input, wl, args.locus_gap)?
             } else {
-                extract_rows(&args.input, wl, args.locus_gap)?
+                extract_rows_configured(
+                    &args.input,
+                    wl,
+                    umi_cfg,
+                    args.locus_gap,
+                    args.geometry_fidelity,
+                )?
             }
         }
     } else if args.from_molecule_bam {
@@ -6468,6 +6615,7 @@ mod archive_input_stability_tests {
                 },
             ],
             edges: vec![],
+            umi_hybrid: None,
             cells: vec![0, 1],
             cell_names: Some(names.clone()),
             shapes: vec![Shape {
@@ -6541,6 +6689,161 @@ mod archive_input_stability_tests {
         write_archive(&x_packed, &packed_path, 1, 1_000_000, None).unwrap();
         let packed_reader = SectionReader::open(&packed_path).unwrap();
         assert!(!packed_reader.has("cell_names"));
+        assert!(!packed_reader.has(crate::umicodec::SECTION));
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cell_hybrid_archive_roundtrips_and_replays_identically_to_global_edges() {
+        use super::{read_archive, write_archive, SectionReader, StreamingReplayArchive};
+        use crate::rows::{MolChain, MolRec, PatAlt, SAME_SHAPE};
+        use crate::umicodec::{HybridUmiStore, UmiEdgeScope};
+        use evidence_io::archive::Shape;
+        use smallvec::smallvec;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gravlax-cell-hybrid-roundtrip-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        // 3 classes in cell 0: AAAAAAAA (weight 4), AAAAAAAT (weight 2), AAAAAATT (weight 4)
+        // Hamming-1 edges: (0,1) and (1,2) -> (4,2,4) collapses to 2 molecules!
+        let u0 = evidence_io::umi::pack(b"AAAAAAAA").unwrap();
+        let u1 = evidence_io::umi::pack(b"AAAAAAAT").unwrap();
+        let u2 = evidence_io::umi::pack(b"AAAAAATT").unwrap();
+        let mols = vec![
+            MolRec {
+                cell: 0,
+                umi_class: 0,
+                chrom: 0,
+                strand_rev: false,
+                chains: smallvec![MolChain {
+                    weight: 4,
+                    reps: smallvec![(100, 0), (105, 0)],
+                }],
+                mms: smallvec![(100, 0, 0, 1)],
+            },
+            MolRec {
+                cell: 0,
+                umi_class: 1,
+                chrom: 0,
+                strand_rev: false,
+                chains: smallvec![MolChain {
+                    weight: 2,
+                    reps: smallvec![(110, 0)],
+                }],
+                mms: smallvec![],
+            },
+            MolRec {
+                cell: 0,
+                umi_class: 2,
+                chrom: 0,
+                strand_rev: false,
+                chains: smallvec![MolChain {
+                    weight: 4,
+                    reps: smallvec![(120, 0)],
+                }],
+                mms: smallvec![],
+            },
+        ];
+        let shapes = vec![Shape {
+            blocks: vec![(0, 50)],
+        }];
+        let patterns = vec![vec![PatAlt {
+            chrom: 0,
+            offset: 0,
+            strand_flip: false,
+            shape: SAME_SHAPE,
+        }]];
+
+        let gtf = dir.join("tiny.gtf");
+        std::fs::write(
+            &gtf,
+            "chr1\ttest\texon\t50\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"G1\";\n",
+        )
+        .unwrap();
+        let anno = anno::Annotation::from_path(&gtf).unwrap();
+
+        let x_global = crate::rows::Extracted {
+            mols: mols.clone(),
+            edges: vec![(0, 1), (1, 2)],
+            umi_hybrid: None,
+            cells: vec![0],
+            cell_names: None,
+            shapes: shapes.clone(),
+            patterns: patterns.clone(),
+            n_classes: 3,
+            chrom_names: vec!["chr1".to_string()],
+        };
+        let hyb = HybridUmiStore::build(
+            1,
+            8,
+            1,
+            UmiEdgeScope::All,
+            &[0, 0, 0],
+            &[u0, u1, u2],
+            None,
+        )
+        .unwrap();
+        let x_hyb = crate::rows::Extracted {
+            mols,
+            edges: vec![],
+            umi_hybrid: Some(hyb),
+            cells: vec![0],
+            cell_names: None,
+            shapes,
+            patterns,
+            n_classes: 3,
+            chrom_names: vec!["chr1".to_string()],
+        };
+        let p_global = dir.join("global.aie");
+        let p_hyb = dir.join("hybrid.aie");
+        write_archive(&x_global, &p_global, 1, 1_000_000, None).unwrap();
+        write_archive(&x_hyb, &p_hyb, 1, 1_000_000, None).unwrap();
+
+        let r_hyb = SectionReader::open(&p_hyb).unwrap();
+        assert!(r_hyb.has(crate::umicodec::SECTION));
+        drop(r_hyb);
+
+        let s_global = StreamingReplayArchive::open(&p_global).unwrap();
+        let s_hyb = StreamingReplayArchive::open(&p_hyb).unwrap();
+        let (cg, _, tg) = s_global
+            .replay(&anno, anno::assign::SoloStrand::Forward, false)
+            .unwrap();
+        let (ch, _, th) = s_hyb
+            .replay(&anno, anno::assign::SoloStrand::Forward, false)
+            .unwrap();
+        let decoded_hyb = read_archive(&p_hyb).unwrap();
+        let (ce, _, te) = crate::rows::replay_rows_model(
+            &decoded_hyb,
+            &anno,
+            anno::assign::SoloStrand::Forward,
+            false,
+        );
+        assert_eq!(tg, 2);
+        assert_eq!(th, 2);
+        assert_eq!(te, 2);
+        assert_eq!(cg, ch);
+        assert_eq!(ch, ce);
+
+        // Velocity canon map also matches identically.
+        let vg = crate::rows::gene_canon_map_stranded(
+            &read_archive(&p_global).unwrap(),
+            &anno,
+            anno::assign::SoloStrand::Forward,
+        );
+        let vh = crate::rows::gene_canon_map_stranded(
+            &decoded_hyb,
+            &anno,
+            anno::assign::SoloStrand::Forward,
+        );
+        assert_eq!(vg, vh);
 
         std::fs::remove_dir_all(dir).ok();
     }

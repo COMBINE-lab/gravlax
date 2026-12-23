@@ -408,6 +408,7 @@ mod tests {
             cells: vec![0],
             cell_names: None,
             edges: vec![],
+            umi_hybrid: None,
             n_classes: 3,
             chrom_names: vec!["chr1".into(), "chr2".into()],
             shapes: vec![Shape {
