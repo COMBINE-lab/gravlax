@@ -8,7 +8,8 @@ results they gave then, and that new archives of the same reads agree with them.
 - `global.aie`, `hybrid.aie`, `text.aie`, `fidelity.aie`: archives of these reads in the layout with
   codec `rans2`, written by the code of commit 6d092e8. The test lists their options.
 - `*.expected.txt`: all matrices that the same code counted from its archives. `global.aie` and
-  `hybrid.aie` share `whitelist.expected.txt`.
+  `hybrid.aie` share `whitelist.expected.txt`. That code counted UMIs by the rule that is now
+  `--umi-filter best-gene`.
 
 Do not regenerate the archives or the expected results with newer code; that would defeat their
 purpose.

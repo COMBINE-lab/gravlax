@@ -419,7 +419,7 @@ fn result_data(args: &Args, comparison: &AnnotationComparison) -> Result<Compare
             molecule_witnesses_omitted: comparison.molecule_witnesses_omitted,
         },
         semantics: CompareSemantics {
-            final_count_deltas: "Exact signed B-minus-A counts obtained after two independent final gene/UMI collapses.",
+            final_count_deltas: "Exact signed B-minus-A counts obtained after two independent final gene/UMI collapses. UMIs count as with replay-rows --umi-filter best-gene.",
             class_transition_ledger: "Complete changed-class state ledger; class rows are not additive count-delta contributions.",
             contributing_causes: "Non-exclusive observed state changes, not unique or additive counterfactual attributions.",
             annotation_order_tie_break: "An annotation_order_tie_break_changed cause identifies equal maximum comparison-key support resolved differently only because annotation-local gene order changed; it preserves exact replay parity and is not a biological structural change.",

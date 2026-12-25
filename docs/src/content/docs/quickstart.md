@@ -136,7 +136,7 @@ Two comparisons have different meanings. Archive-sourced replay and
 `replay-rows --from-bam` are byte-identical because they consume the same
 Gravlax row abstraction. A fresh annotation-aware STARsolo run may alter the
 alignments themselves; across the four evaluated datasets, that end-to-end
-comparison differs by 0.22–0.45% of UMI mass.
+comparison differs by 0.15–0.40% of UMI mass.
 
 Replaying a different annotation is just another invocation — seconds, not a
 pipeline:

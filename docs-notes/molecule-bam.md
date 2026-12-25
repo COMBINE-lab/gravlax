@@ -28,6 +28,7 @@ grouped by increasing `XM`; chain and multimapper group ids are independently de
 | `XG` | integer | group id within the record kind |
 | `XA` | integer | alternative/representative index within the group |
 | `XP` | integer | anchor flag; exactly one multimapper alternative has value 1 |
+| `XH` | integer | 1 if the UMI repeats a single base, which STARsolo ignores; absent otherwise |
 | `NH` | integer | 1 for a chain, number of alternatives for a multimapper group |
 
 Non-anchor multimapper alternatives have the SAM secondary flag. All records for a molecule agree
@@ -40,6 +41,19 @@ After all placements, every retained undirected 1-mismatch edge is an unmapped r
 cell-scoped. This explicit suffix is necessary because class ids deliberately carry no nucleotide
 sequence semantics.
 
+STARsolo's rule for counting UMIs breaks ties between neighbouring UMIs by their sequences. If the
+archive knows how they are ordered, every edge record also has the ranks of its two endpoints: `XO`
+for `XI` and `XQ` for `XJ`. Ranks count from zero within a group of UMIs that edges connect, directly
+or through others, and only compare within it. A header comment then gives the settings of the UMI
+relation:
+
+```text
+@CO	gravlax-umi length=12 mismatches=1 scope=same-chrom
+```
+
+Files without this comment, from earlier versions or from archives that do not know the order, are
+read as before; `replay-rows` prints a note if the rule in use needs the order.
+
 ## Round trip and validation
 
 ```sh
@@ -49,8 +63,8 @@ aie replay-rows molecules.bam --from-molecule-bam --gtf genes.gtf \
 ```
 
 The importer rejects missing or inconsistent tags, nondense molecule/cell/class/group ids,
-cross-cell or unsorted edges, nonempty sequence/qualities, unsupported CIGAR operations, and
-invalid anchor/secondary/NH relationships. The CLI golden test exercises chain reduction,
+cross-cell or unsorted edges, missing, contradictory, or tied ranks, nonempty sequence/qualities,
+unsupported CIGAR operations, and invalid anchor/secondary/NH relationships. The CLI golden test exercises chain reduction,
 multimapping, and a one-mismatch UMI edge and requires byte-identical replay matrices before and
 after this interchange round trip.
 

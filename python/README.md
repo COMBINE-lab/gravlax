@@ -276,5 +276,6 @@ report = client.replay(
 The barcode list orders columns and must cover all counted barcodes; it does
 not call nuclei. Gene is the
 default model. `gene_full=True` includes intronic gene-span overlaps and
-conflicts with `velocity=True`. Assignment statistics cover all input and distinguish records, representatives, and UMI
+conflicts with `velocity=True`. `umi_filter="best-gene"` counts UMIs by the rule
+of Gravlax 0.2 instead of STARsolo's. Assignment statistics cover all input and distinguish records, representatives, and UMI
 classes from collapsed UMI counts.

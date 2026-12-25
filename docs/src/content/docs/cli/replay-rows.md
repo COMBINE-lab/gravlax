@@ -36,7 +36,7 @@ aie replay-rows sample.aie \
 | `--gene-full` | off | Count aligned-block overlaps with full gene spans, including introns; incompatible with `--velocity` and `--audit-multigene` |
 | `--velocity` | off | Emit STARsolo Velocyto semantics (spliced/unspliced/ambiguous matrices) instead of Gene |
 | `--audit-multigene` | off | Print the multi-gene ambiguity audit (the EM upside bound) instead of emitting a matrix |
-| `--umi-filter <RULE>` | `best-gene` | How to count UMIs that a cell has in several genes, and in which order UMIs are corrected: `best-gene` or `starsolo`. See [UMIs in several genes](#umis-in-several-genes) |
+| `--umi-filter <RULE>` | `starsolo` | How to count UMIs that a cell has in several genes, and in which order UMIs are corrected: `starsolo`, or `best-gene` for the rule of Gravlax 0.2. See [UMIs in several genes](#umis-in-several-genes) |
 | `--solo-strand <STRAND>` | `forward` | STARsolo-compatible assignment strand: `forward`, `reverse`, or `unstranded`; 10x 5′ Gene expression uses `reverse` |
 | `--from-bam` | off | Interpret `input` as an ingest BAM and extract rows on the fly |
 | `--from-molecule-bam` | off | Read a sequence-free BAM produced by `export-molecule-bam`, including its opaque UMI-class IDs and one-mismatch edges |
@@ -63,16 +63,17 @@ misplaced reads, or two molecules that share a UMI by chance. `--umi-filter`
 selects how such UMIs count. Both rules merge UMIs that differ by one mismatch,
 and both apply to Gene, GeneFull, and velocity counts.
 
-- `best-gene`, the default, first gives every UMI to the gene with the most
-  reads, or to the first gene of the annotation if there is a tie. It then
-  merges neighbouring UMIs of a gene, along whole chains of neighbours.
-- `starsolo` counts as STARsolo does with
+- `starsolo`, the default, counts as STARsolo does with
   `--soloUMIfiltering MultiGeneUMI_CR --soloUMIdedup 1MM_CR`, the rule of Cell
   Ranger. It first corrects UMIs within every gene, by one step to the
   neighbour with the most reads, and then discards UMIs with equally many reads
   in two genes. UMIs that repeat a single base are ignored. For velocity, reads
   without a gene keep their original UMI, and reads of a gene that lost its UMI
   are dropped.
+- `best-gene` is the rule of Gravlax 0.2 and earlier. It first gives every UMI to
+  the gene with the most reads, or to the first gene of the annotation if there
+  is a tie. It then merges neighbouring UMIs of a gene, along whole chains of
+  neighbours. Use it to reproduce earlier counts.
 
 Given the same alignments and corrected barcodes, with every read kept,
 `starsolo` reproduces STARsolo exactly. This was checked on the BAM files that
@@ -83,7 +84,7 @@ spliced counts differ in called cells. To repeat the check on your own data:
 
 ```sh
 aie replay-rows Aligned.sortedByCoord.out.bam --from-bam --geometry-fidelity \
-  --barcode-source bam-tags --cb-tag CB --ub-tag UR --umi-filter starsolo \
+  --barcode-source bam-tags --cb-tag CB --ub-tag UR \
   --gtf v49.gtf --barcodes Solo.out/Gene/raw/barcodes.tsv \
   --ignore-unlisted-barcodes --out-dir check/
 ```
@@ -93,16 +94,16 @@ default options, these are the deviations from fresh STARsolo runs, as moved UMI
 mass (half of the summed absolute differences) in percent of all UMIs in called
 cells:
 
-| Library | Gene, `best-gene` | Gene, `starsolo` | GeneFull, `best-gene` | GeneFull, `starsolo` |
+| Library | Gene, `starsolo` | Gene, `best-gene` | GeneFull, `starsolo` | GeneFull, `best-gene` |
 |---|---|---|---|---|
-| 10x 3′ PBMC 1k | 0.24 | 0.15 | 0.68 | 0.50 |
-| 10x 3′ PBMC 5k | 0.31 | 0.22 | 0.72 | 0.56 |
-| 10x 3′ glioblastoma | 0.43 | 0.38 | 0.38 | 0.29 |
-| 10x 3′ brain nuclei | 0.45 | 0.40 | 0.75 | 0.57 |
-| 10x 5′ mouse splenocytes | 0.75 | 0.62 | 0.93 | 0.79 |
-| 10x 5′ PBMC 1k | 0.40 | 0.24 | 0.68 | 0.52 |
-| Drop-seq | 2.56 | 0.37 | 2.55 | 0.33 |
-| Parse Evercode | 0.86 | 0.55 | 1.31 | 0.40 |
+| 10x 3′ PBMC 1k | 0.15 | 0.24 | 0.50 | 0.68 |
+| 10x 3′ PBMC 5k | 0.22 | 0.31 | 0.56 | 0.72 |
+| 10x 3′ glioblastoma | 0.38 | 0.43 | 0.29 | 0.38 |
+| 10x 3′ brain nuclei | 0.40 | 0.45 | 0.57 | 0.75 |
+| 10x 5′ mouse splenocytes | 0.62 | 0.75 | 0.79 | 0.93 |
+| 10x 5′ PBMC 1k | 0.24 | 0.40 | 0.52 | 0.68 |
+| Drop-seq | 0.37 | 2.56 | 0.33 | 2.55 |
+| Parse Evercode | 0.55 | 0.86 | 0.40 | 1.31 |
 
 The rule matters most for short UMIs, which more often coincide by chance: on
 Drop-seq, `best-gene` counts 4.3% more UMIs than STARsolo and `starsolo` 0.2%
@@ -110,10 +111,12 @@ more.
 
 `starsolo` relies on information that Gravlax records since archives use
 `cell-hybrid-v2`: how the sequences of neighbouring UMIs are ordered, and which
-UMIs repeat a single base. For older archives, `--umi-codec global-edges`, and
-molecule BAMs it still applies, but prints a note, because a few ties are then
-broken differently. It expects neighbours with one mismatch, the default of
-`--umi-hamming`.
+UMIs repeat a single base. Archives of Gravlax 0.2, archives written with
+`--umi-codec global-edges`, and molecule BAMs exported from either do not have
+it. The rule still applies to them, but `replay-rows` prints a note, because a
+few ties are then broken differently: the deviation of Gene counts is 0.16
+instead of 0.15% for 10x PBMC 1k, and 0.49 instead of 0.37% for Drop-seq. It
+expects neighbours with one mismatch, the default of `--umi-hamming`.
 
 ### Intron-inclusive GeneFull
 
@@ -157,8 +160,8 @@ byte-identical matrices after the same molecule reduction.
 
 This input equivalence is not a claim of byte identity with a fresh
 STARsolo run. Fresh annotation-aware processing can change genome alignments;
-the evaluated end-to-end deviation is 0.22–0.45% of UMI mass for the human
-3′ datasets and 0.75% in one mouse 5′ v2 dataset for Gene replay, with separate,
+the evaluated end-to-end deviation is 0.15–0.40% of UMI mass for the human
+3′ datasets and 0.62% in one mouse 5′ v2 dataset for Gene replay, with separate,
 larger component-wise values reported for velocity.
 
 ```sh

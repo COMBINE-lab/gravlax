@@ -16,7 +16,9 @@ aie export-molecule-bam sample.aie \
 The FASTA index supplies standards-compliant reference lengths. Placements use
 ordinary BAM alignment fields; Gravlax-local tags retain the cell, global UMI
 class, representative group, alternative, weight, and anchor state. Separate
-unmapped records preserve one-mismatch UMI-class edges. Generic BAM tools do
+unmapped records preserve one-mismatch UMI-class edges and how the sequences of
+such UMIs are ordered, so that `replay-rows` gives the same counts as from the
+archive. Generic BAM tools do
 not interpret this molecule model automatically, so this is an interchange and
 capability-matched storage form rather than an ordinary read-level alignment.
 
@@ -39,10 +41,14 @@ Mapped records use these local tags:
 | `XK` | Record kind: `C` for a chain representative, `M` for a multimapper alternative |
 | `XG` / `XA` | Group ID and representative/alternative index within that group |
 | `XP` | Multimapper anchor flag |
+| `XH` | 1 if the UMI repeats a single base; absent otherwise |
 | `NH` | One for a chain, or the number of multimapper alternatives |
 
 After mapped placements, unmapped `XK:E` records store each one-mismatch UMI
-edge using its smaller `XI` endpoint and larger `XJ` endpoint. Import these
+edge using its smaller `XI` endpoint and larger `XJ` endpoint. `XO` and `XQ` rank
+the sequences of `XI` and `XJ` among all UMIs that edges connect, directly or
+through others. Archives that do not know the order, such as those of Gravlax
+0.2, export neither these two tags nor `XH`. Import these
 records with `replay-rows --from-molecule-bam`; ordinary read-level tools do not
 reconstruct the molecule graph.
 

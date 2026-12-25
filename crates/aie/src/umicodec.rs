@@ -51,6 +51,10 @@ impl UmiEdgeScope {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::All, Self::SameChrom].into_iter().find(|scope| scope.as_str() == name)
+    }
+
     fn from_byte(b: u8) -> Result<Self> {
         match b {
             0 => Ok(Self::All),
@@ -715,6 +719,70 @@ impl HybridUmiStore {
             bail!("order of neighbouring UMIs has trailing bytes");
         }
         Ok(Some(SequenceOrder { store: self, ranks }))
+    }
+
+    /// For every class in one of the pairs of [`Self::edges`], the rank of its UMI among all that
+    /// the pairs connect it with, by sequence. `None` if the archive does not have it.
+    pub fn sequence_ranks(
+        &self,
+        cell_of_class: &[u32],
+        edges: &[(u32, u32)],
+    ) -> Result<Option<Vec<u32>>> {
+        let Some(order) = self.sequence_order()? else { return Ok(None) };
+        let mut ranks = vec![0; cell_of_class.len()];
+        let mut groups = groups(ranks.len(), edges.iter().copied());
+        for group in groups.chunk_by_mut(|a, b| a.0 == b.0) {
+            group.sort_unstable_by_key(|&(_, class)| order.key(cell_of_class[class as usize], class));
+            for (rank, &(_, class)) in (0..).zip(&*group) {
+                ranks[class as usize] = rank;
+            }
+        }
+        Ok(Some(ranks))
+    }
+
+    /// Build a store from what [`Self::edges`] and [`Self::sequence_ranks`] return, in which every
+    /// cell lists its pairs.
+    pub fn from_edges(
+        encoder: HybridEncoder,
+        n_cells: usize,
+        cell_of_class: &[u32],
+        edges: &[(u32, u32)],
+        ranks: &[u32],
+        homopolymers: Vec<u32>,
+    ) -> Result<Self> {
+        let mut cell_ranks = vec![Vec::new(); n_cells];
+        let mut cell_edges = vec![Vec::new(); n_cells];
+        let mut local = Vec::with_capacity(cell_of_class.len());
+        for (&cell, &rank) in cell_of_class.iter().zip(ranks) {
+            let ranks: &mut Vec<u32> = &mut cell_ranks[cell as usize];
+            local.push(ranks.len() as u32);
+            ranks.push(rank);
+        }
+        for &(a, b) in edges {
+            let [a_local, b_local] = [a, b].map(|class| local[class as usize]);
+            cell_edges[cell_of_class[a as usize] as usize].push((a_local, b_local));
+        }
+        let mut out = CellBlocks::default();
+        for (ranks, edges) in cell_ranks.iter().zip(&cell_edges) {
+            if edges.is_empty() {
+                out.bytes.push(0);
+                out.close(ranks.len(), 0, false);
+                continue;
+            }
+            let groups = groups(ranks.len(), edges.iter().copied());
+            for group in groups.chunk_by(|a, b| a.0 == b.0) {
+                let mut ranks: Vec<u32> = group.iter().map(|m| ranks[m.1 as usize]).collect();
+                ranks.sort_unstable();
+                if ranks.windows(2).any(|pair| pair[0] == pair[1]) {
+                    bail!("neighbouring UMIs have equal ranks");
+                }
+            }
+            encode_local_edges(edges, &mut out.bytes);
+            out.order.extend_from_slice(&encode_order(ranks, &groups));
+            out.close(ranks.len(), edges.len(), false);
+        }
+        let section = encoder.assemble(out.iter(), homopolymers);
+        Self::decode(&section.bytes, n_cells, cell_of_class)
     }
 
     /// Whether the UMI of a class repeats a single base. False if the archive does not tell.

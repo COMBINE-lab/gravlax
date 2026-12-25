@@ -197,13 +197,12 @@ evidence before applying confidence thresholds. Calibration differs between
 Gene and GeneFull and between datasets. Use `--star` to request the
 STARsolo update scheme. Synthetic GeneFull matrices agree with STARsolo 2.7.11b
 within text-output rounding for all three strand policies, including nested,
-antisense, and multiple-placement evidence. General byte identity is not claimed:
-the archive retains representative geometry, and unique-count replay has its
-own UMI filtering and tie rules. In particular, a Gene fixture with tied unique
-support retains the lowest gene id in replay while STARsolo removes that UMI;
-the EM increment agrees separately. The STAR-style matrix combines unique
-replay UMIs after one-mismatch collapse with fractional counts for multi-only
-raw UMI classes. Its metadata records this counting unit, model and strand.
+antisense, and multiple-placement evidence, and so do Gene matrices, including a
+UMI with equally many reads in two genes. General byte identity is not claimed,
+because the archive retains representative geometry. The STAR-style matrix
+combines unique UMIs, counted by the
+[`starsolo` rule](/gravlax/cli/replay-rows/#umis-in-several-genes) of
+`replay-rows`, with fractional counts for multi-only raw UMI classes. Its metadata records this counting unit, model and strand.
 
 The built-in masked analysis is useful but does not prove that pooled or
 group-aware sharing is unbiased: it defines truth using mixed classes whose

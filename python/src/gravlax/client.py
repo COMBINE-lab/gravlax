@@ -1291,11 +1291,14 @@ class Client:
         gene_full: bool = False,
         velocity: bool = False,
         solo_strand: str = "forward",
+        umi_filter: Optional[str] = None,
         eager: bool = False,
     ) -> UniformResultBundle:
         """Write a MEX matrix and return its operation report.
 
         GeneFull counts overlaps with exon-derived gene spans, including introns.
+        ``umi_filter`` selects how UMIs in several genes count: ``"starsolo"``, the
+        default of ``aie``, or ``"best-gene"``, the rule of Gravlax 0.2.
         The barcode file orders output columns and must cover all counted barcodes.
         This does not call nuclei. Assignment statistics cover all input.
         """
@@ -1315,6 +1318,9 @@ class Client:
             args.append("--gene-full")
         if velocity:
             args.append("--velocity")
+        if umi_filter is not None:
+            umi_filter = _choice(umi_filter, {"best-gene", "starsolo"}, "umi_filter")
+            args.append(_option("umi-filter", umi_filter))
         if eager:
             args.append("--eager")
         args.extend(["--", _token(archive, "archive")])

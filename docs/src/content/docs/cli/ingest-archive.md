@@ -138,8 +138,8 @@ different chromosomes one identifier, for example the two copies of a
 pseudoautosomal gene.
 
 The archive also keeps how the sequences of neighbouring UMIs are ordered, and
-which UMIs repeat a single base. `aie replay-rows --umi-filter starsolo` uses
-both to count exactly as STARsolo does. This takes 0.1–0.2% of the archive for
+which UMIs repeat a single base. `aie replay-rows` uses both to count exactly as
+STARsolo does. This takes 0.1–0.2% of the archive for
 10x libraries and about 2% for Drop-seq and Parse, whose shorter UMIs have more
 neighbours.
 
@@ -154,16 +154,16 @@ component of RNA velocity, or per-read geometry queries — and the storage
 premium is acceptable.
 
 Measured on 10x PBMC 5k (383.9M reads, GENCODE v49, 5,038 called cells) with the
-two rules of [`--umi-filter`](/gravlax/cli/replay-rows/#umis-in-several-genes);
+rules `starsolo` and `best-gene` of [`--umi-filter`](/gravlax/cli/replay-rows/#umis-in-several-genes);
 ingest took 21 and 22 s at 24 threads:
 
 | Quantity | Default | `--geometry-fidelity` |
 |---|---|---|
 | Archive size | 385.5 MB (8.0 bits/read) | 491.9 MB (10.2 bits/read) |
-| Gene deviation from STARsolo, `best-gene` / `starsolo` | 0.307% / 0.222% | 0.253% / 0.168% |
-| RNA-velocity spliced deviation | 2.67% / 1.91% | 2.35% / 1.58% |
-| RNA-velocity unspliced deviation | 0.86% / 0.84% | 0.85% / 0.82% |
-| RNA-velocity ambiguous deviation | 6.13% / 5.81% | 4.67% / 4.30% |
+| Gene deviation from STARsolo, `starsolo` / `best-gene` | 0.222% / 0.307% | 0.168% / 0.253% |
+| RNA-velocity spliced deviation | 1.91% / 2.67% | 1.58% / 2.35% |
+| RNA-velocity unspliced deviation | 0.84% / 0.86% | 0.82% / 0.85% |
+| RNA-velocity ambiguous deviation | 5.81% / 6.13% | 4.30% / 4.67% |
 
 Gene deviations are moved UMI mass, half of the summed absolute differences.
 Velocity deviations are the full sum, relative to the UMIs of the component.
@@ -171,7 +171,7 @@ Velocity deviations are the full sum, relative to the UMIs of the component.
 The archive grows by 28%. Gene counts barely move, so a workflow that only
 replays Gene or GeneFull matrices gains little for that cost. The largest
 change is the ambiguous velocity component, and even there representative
-reduction accounts for only about a quarter of the 6.13% deviation; the rest
+reduction accounts for only about a quarter of the 5.81% deviation; the rest
 comes from alignment differences and no archive setting recovers it.
 
 Older readers reject the `distinct-unique-geometries-v1` provenance rule, so an

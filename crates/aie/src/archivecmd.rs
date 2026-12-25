@@ -12,7 +12,7 @@ use crate::barcodes::{Barcodes, CellLookup};
 use crate::extract::{self, ExtractOptions, UmiEvidence};
 use crate::rows::{
     identity_of_consumed_file, parse_whitelist_text_strict, AssignmentStats, BarcodeMode,
-    ConsumedFileIdentity, Extracted, UmiExtractConfig,
+    ConsumedFileIdentity, Extracted, UmiExtractConfig, UmiFilter,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -345,9 +345,8 @@ pub struct ReplayRowsArgs {
     #[arg(long, value_enum, default_value_t = SoloStrandArg::Forward)]
     pub solo_strand: SoloStrandArg,
     /// How to count UMIs that a cell has in several genes.
-    #[arg(long, value_enum, default_value_t = crate::rows::UmiFilter::BestGene,
-          conflicts_with = "audit_multigene")]
-    pub umi_filter: crate::rows::UmiFilter,
+    #[arg(long, value_enum, default_value_t, conflicts_with = "audit_multigene")]
+    pub umi_filter: UmiFilter,
     /// Print the multi-gene ambiguity audit (the EM upside bound) instead of emitting a matrix.
     #[arg(long)]
     pub audit_multigene: bool,
@@ -1027,7 +1026,10 @@ pub fn run_em(args: EmArgs) -> Result<()> {
     let anno = anno::Annotation::from_path(&args.gtf)?;
     if args.star {
         let x = read_archive(&args.archive)?;
-        let m = crate::rows::em_star_matrix(&x, &anno, args.gene_full, args.solo_strand.into());
+        if let Some(note) = umi_filter_note(UmiFilter::Starsolo, &x) {
+            eprintln!("note: {note}");
+        }
+        let m = crate::rows::em_star_matrix(&x, &anno, args.gene_full, args.solo_strand.into())?;
         let out_dir = args.emit.as_ref().context("--star requires --emit")?;
         let barcodes = args
             .barcodes
@@ -1093,6 +1095,7 @@ pub fn run_em(args: EmArgs) -> Result<()> {
                 "strand_policy": replay_strand_name(args.solo_strand),
                 "algorithm": "STAR-style per-cell EM",
                 "layer": "unique plus fractional multi-only counts",
+                "umi_filter": UmiFilter::Starsolo.name(),
                 "counting_unit": "unique replay UMIs after one-mismatch collapse plus fractional multi-only raw UMI classes",
                 "archive": args.archive,
                 "annotation": args.gtf,
@@ -2322,7 +2325,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         let ((archive, t_open), annotation) =
             rayon::join(open, || load_replay_annotation(&args.gtf, reporting));
         let archive = archive?;
-        if let Some(note) = umi_filter_note(&args, &archive.x) {
+        if let Some(note) = umi_filter_note(args.umi_filter, &archive.x) {
             eprintln!("note: {note}");
         }
         let (anno, annotation_identity) = annotation?;
@@ -2506,7 +2509,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         emit_replay_report(&args, &summary, &context, None)?;
         return Ok(());
     }
-    if let Some(note) = umi_filter_note(&args, &x) {
+    if let Some(note) = umi_filter_note(args.umi_filter, &x) {
         eprintln!("note: {note}");
     }
     if args.velocity {
@@ -3417,16 +3420,16 @@ fn load_replay_annotation(
 }
 
 /// Counting like STARsolo takes knowledge that older archives do not have.
-fn umi_filter_note(args: &ReplayRowsArgs, x: &Extracted) -> Option<&'static str> {
+fn umi_filter_note(umi_filter: UmiFilter, x: &Extracted) -> Option<&'static str> {
     let known = x.umi_hybrid.as_ref().is_some_and(|umis| umis.sequences.is_some());
-    (args.umi_filter == crate::rows::UmiFilter::Starsolo && !known).then_some(
-        "This input does not tell which of two neighbouring UMIs has the greater sequence and which UMIs repeat a single base, so a few counts differ from those of STARsolo.",
+    (umi_filter == UmiFilter::Starsolo && !known).then_some(
+        "This input does not tell which of two neighbouring UMIs has the greater sequence and which UMIs repeat a single base, so a few counts differ from those of STARsolo. An archive ingested again with this version has both.",
     )
 }
 
 fn replay_warnings(args: &ReplayRowsArgs, x: &Extracted) -> Vec<String> {
     let mex = "MEX component files retain the legacy in-place directory behavior; metadata.json is written last as a completion marker, but the directory is not atomically published.";
-    [Some(mex), umi_filter_note(args, x)].into_iter().flatten().map(Into::into).collect()
+    [Some(mex), umi_filter_note(args.umi_filter, x)].into_iter().flatten().map(Into::into).collect()
 }
 
 fn replay_report_context(

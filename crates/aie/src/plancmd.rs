@@ -8,6 +8,7 @@ use crate::projectcmd::{
     ensure_project_directory, find_project, find_project_from, resolve_project_output,
     validate_resource_id, ProjectAnnotationIdentity, ProjectContext, ResourceKind,
 };
+use crate::rows::UmiFilter;
 use anno::intent::{
     AnnotationIdentity, FeatureKind, IdentifierQuery, IntentResolver, MatchBasis, Strand,
 };
@@ -643,6 +644,8 @@ pub enum PlanStep {
         velocity: bool,
         #[serde(default)]
         solo_strand: SoloStrand,
+        #[serde(default)]
+        umi_filter: UmiFilter,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uniform_report: Option<UniformOutput>,
     },
@@ -3437,6 +3440,7 @@ fn compile_step(step: &PlanStep, resolver: &mut Resolver<'_>) -> Result<Resolved
             locus_gap,
             velocity,
             solo_strand,
+            umi_filter,
             uniform_report,
             ..
         } => {
@@ -3466,6 +3470,8 @@ fn compile_step(step: &PlanStep, resolver: &mut Resolver<'_>) -> Result<Resolved
                 locus_gap.to_string(),
                 "--solo-strand".to_owned(),
                 solo_strand_arg(*solo_strand).to_owned(),
+                "--umi-filter".to_owned(),
+                umi_filter.name().to_owned(),
             ]);
             if *velocity {
                 args.push("--velocity".to_owned());

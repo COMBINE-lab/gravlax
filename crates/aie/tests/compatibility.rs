@@ -84,6 +84,9 @@ impl Drop for Scratch {
     }
 }
 
+/// How versions up to 0.2.3 counted UMIs.
+const EARLIER_RULE: [&str; 2] = ["--umi-filter", "best-gene"];
+
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data/compat")
@@ -181,7 +184,7 @@ fn counts_do_not_depend_on_the_version_that_wrote_the_archive() {
         ingest(options, 4, &new);
         for archive in [&old, &new] {
             assert!(
-                matrices(&[], archive, &scratch) == expected(results),
+                matrices(&EARLIER_RULE, archive, &scratch) == expected(results),
                 "{archive:?}"
             );
             assert!(doctor(archive), "{archive:?}");
@@ -199,12 +202,14 @@ fn counting_from_the_reads_themselves_gives_the_same_matrices() {
             .copied()
             .filter(|o| !["--terminal-tails", "--access-index"].contains(o))
             .chain(["--from-bam"])
+            .chain(EARLIER_RULE)
             .collect();
         assert!(matrices(&options, &data("reads.bam"), &scratch) == expected(results));
     }
 }
 
-/// New archives know all that the rule of STARsolo needs, whichever way they are read.
+/// New archives know all that the rule of STARsolo needs, whichever way they are read. It is the
+/// default.
 #[test]
 fn counts_like_starsolo_agree_between_archives_and_reads() {
     let scratch = Scratch::new("starsolo");
@@ -214,6 +219,7 @@ fn counts_like_starsolo_agree_between_archives_and_reads() {
         ingest(options, 4, &new);
         let counted = matrices(&rule, &new, &scratch);
         assert!(counted != expected(results), "{name}: the rules make no difference");
+        assert!(matrices(&[], &new, &scratch) == counted, "{name}: not the default");
         let eager = [&rule[..], &["--eager"]].concat();
         assert!(matrices(&eager, &new, &scratch) == counted, "{name}");
         let from_reads: Vec<&str> = (options.iter().copied())
@@ -225,7 +231,7 @@ fn counts_like_starsolo_agree_between_archives_and_reads() {
         // Archives without this knowledge are counted as well as possible, with a note.
         for (archive, note) in [(&new, false), (&data(&format!("{name}.aie")), true)] {
             let mut command = aie(2);
-            command.arg("replay-rows").arg(archive).args(rule);
+            command.arg("replay-rows").arg(archive);
             command.args(["--gtf", "genes.gtf", "--barcodes", "barcodes.tsv"]);
             let output = run(command.arg("--out-dir").arg(scratch.0.join("note")));
             let error = String::from_utf8(output.stderr).unwrap();
@@ -342,8 +348,11 @@ fn molecule_bam_carries_all_that_counting_needs() {
                 .arg(&index)
                 .arg("--out")
                 .arg(&bam));
-            let counted = matrices(&["--from-molecule-bam"], &bam, &scratch);
+            let earlier = [&["--from-molecule-bam"][..], &EARLIER_RULE].concat();
+            let counted = matrices(&earlier, &bam, &scratch);
             assert!(counted == expected(results), "{archive:?}");
+            let counted = matrices(&["--from-molecule-bam"], &bam, &scratch);
+            assert!(counted == matrices(&[], archive, &scratch), "{archive:?}");
         }
     }
 }

@@ -142,13 +142,13 @@ fn one_read_bam(path: &Path) {
     let mut writer = bam::io::Writer::new(std::fs::File::create(path).unwrap());
     writer.write_header(&header).unwrap();
     for record in [
-        record("read-1a", 101, "AAAAAAAAAAAA", Flags::empty(), 1),
-        record("read-1b", 121, "AAAAAAAAAAAA", Flags::empty(), 1),
+        record("read-1a", 101, "AAAAAAAAAAAG", Flags::empty(), 1),
+        record("read-1b", 121, "AAAAAAAAAAAG", Flags::empty(), 1),
         record("read-edge", 101, "AAAAAAAAAAAC", Flags::empty(), 1),
-        record("read-2", 151, "TTTTTTTTTTTT", Flags::empty(), 1),
-        record("multi", 201, "CCCCCCCCCCCC", Flags::empty(), 2),
-        record("multi", 401, "CCCCCCCCCCCC", Flags::SECONDARY, 2),
-        record("read-far", 1_101, "AAAAAAAAAAAA", Flags::empty(), 1),
+        record("read-2", 151, "TTTTTTTTTTTG", Flags::empty(), 1),
+        record("multi", 201, "CCCCCCCCCCCG", Flags::empty(), 2),
+        record("multi", 401, "CCCCCCCCCCCG", Flags::SECONDARY, 2),
+        record("read-far", 1_101, "AAAAAAAAAAAG", Flags::empty(), 1),
     ] {
         writer.write_alignment_record(&header, &record).unwrap();
     }

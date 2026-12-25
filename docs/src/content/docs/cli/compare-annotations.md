@@ -40,6 +40,11 @@ subtracting class assignments. A changed class can alter which neighboring
 UMIs survive collapse, so each annotation side is collapsed globally before
 counts are compared.
 
+The ledger below gives every UMI class one selected gene. Both sides are
+therefore counted by the rule `best-gene`, which works that way, and not by the
+default rule of `replay-rows`. Compare with matrices from
+[`replay-rows --umi-filter best-gene`](/gravlax/cli/replay-rows/#umis-in-several-genes).
+
 This exactness is scoped to the evidence retained in `.aie`, the fixed
 alignment/barcode policy that produced it, and the selected strand, gene-key,
 assignment, and collapse semantics. It is not a full-read counterfactual and

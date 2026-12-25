@@ -369,18 +369,18 @@ pub fn flatten_unsorted(mols: &[MolRec]) -> Vec<Row> {
 /// multi-gene (a UMI seen among unique-mapped reads is skipped — our mixed classes — and UMIs are
 /// raw values, uncorrected — our classes); a UMI's candidate genes are the INTERSECTION of its
 /// reads' gene sets; EM initializes at unique+uniform, zeroes counts < 0.01 each iteration, and
-/// stops at max-abs-change < 0.01 or 100 iterations. Returns unique + EM-multimapper totals per
-/// (cell, gene) — the UniqueAndMult-EM matrix.
+/// stops at max-abs-change < 0.01 or 100 iterations. Unique counts follow [`UmiFilter::Starsolo`],
+/// and UMIs that repeat a single base are ignored here as well. Returns unique + EM-multimapper
+/// totals per (cell, gene) — the UniqueAndMult-EM matrix.
 pub fn em_star_matrix(
     x: &Extracted,
     anno: &anno::Annotation,
     gene_full: bool,
     solo_strand: anno::assign::SoloStrand,
-) -> FxHashMap<(u32, u32), f64> {
+) -> Result<FxHashMap<(u32, u32), f64>> {
     // Unique counts and ambiguous candidates must use the same counting model and strand.
     let (unique_counts, _, _) =
-        replay_rows_model(x, anno, solo_strand, gene_full, UmiFilter::BestGene)
-            .expect("this filter needs no UMI sequences, whose order could be malformed");
+        replay_rows_model(x, anno, solo_strand, gene_full, UmiFilter::Starsolo)?;
     let unique_counts: FxHashMap<_, _> = unique_counts.into_iter().collect();
     let gene_full = gene_full.then(|| anno::assign::GeneFullIndex::new(anno));
 
@@ -390,6 +390,9 @@ pub fn em_star_matrix(
     let per_row: Vec<Option<(u32, u32, Vec<u32>)>> = rows
         .par_iter()
         .map_init(RowScratch::default, |s, r| {
+            if x.umi_hybrid.as_ref().is_some_and(|umis| umis.is_homopolymer(r.umi_class)) {
+                return None;
+            }
             row_genes_model(
                 r,
                 dictionary,
@@ -514,7 +517,7 @@ pub fn em_star_matrix(
             *out.entry(k).or_insert(0.0) += v;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Measure how much evidence never reaches the Gene matrix because of multi-gene ambiguity.
@@ -3272,16 +3275,20 @@ pub(crate) type ReplayCounts = (Vec<((u32, u32), u32)>, AssignmentStats, u64);
 pub(crate) type Assigned = (AssignmentStats, Vec<Vec<ReplayTuple>>);
 
 /// What happens to UMIs that a cell has in several genes, and how UMIs are corrected.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum UmiFilter {
-    /// Count a UMI for the gene with the most reads, the first one in the annotation if several
-    /// have equally many. Then merge neighbouring UMIs of a gene, along chains of neighbours.
-    #[default]
-    BestGene,
     /// Count exactly as STARsolo does with `--soloUMIfiltering MultiGeneUMI_CR` and
     /// `--soloUMIdedup 1MM_CR`: merge neighbouring UMIs of a gene first, one step only, and then
     /// discard UMIs that have equally many reads in several genes.
+    #[default]
     Starsolo,
+    /// The rule of Gravlax 0.2. Count a UMI for the gene with the most reads, the first one in the
+    /// annotation if several have equally many. Then merge neighbouring UMIs of a gene, along
+    /// chains of neighbours.
+    BestGene,
 }
 
 impl UmiFilter {
@@ -3338,7 +3345,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
             gene_full: gene_full.then(|| anno::assign::GeneFullIndex::new(anno)),
             shards: (0..REPLAY_SHARDS).map(|_| Vec::new()).collect(),
             stats: AssignmentStats::default(),
-            umi_filter: UmiFilter::BestGene,
+            umi_filter: UmiFilter::default(),
         }
     }
 
@@ -3854,25 +3861,41 @@ mod starsolo_filter_tests {
             }
             let (store, neighbours) = store(&classes);
             listed += u32::from(neighbours > 0);
-            let links = UmiLinks::Hybrid(&store);
-            let rows = reads.iter().filter_map(|(gene, umi)| {
-                let class = classes.iter().position(|c| c == umi).unwrap() as u32;
-                (!store.is_homopolymer(class)).then_some((0, class, *gene, 1))
-            });
-            let (mut counts, mut outcome) = (BTreeMap::new(), BTreeMap::new());
-            count_like_starsolo(
-                rows.collect(),
-                &links,
-                store.sequence_order().unwrap().as_ref(),
-                |_, gene, umis| {
-                    counts.insert(gene, umis);
-                },
-                |(class, gene), to| {
-                    let name = |class: u32| classes[class as usize].to_string();
-                    outcome.insert((gene.unwrap(), name(class)), to.map(name));
-                },
+            // The same, as other formats keep it: pairs of neighbours, ranks and flags.
+            let cells = vec![0; classes.len()];
+            let edges = store.edges(&cells);
+            let ranks = store.sequence_ranks(&cells, &edges).unwrap().unwrap();
+            let single_base = &store.sequences.as_ref().unwrap().homopolymers;
+            let encoder = HybridEncoder::new(length as u8, 1, UmiEdgeScope::All).unwrap();
+            let from_edges = HybridUmiStore::from_edges(
+                encoder,
+                1,
+                &cells,
+                &edges,
+                &ranks,
+                single_base.clone(),
             );
-            assert_eq!((counts, outcome), star(&reads));
+            for store in [&store, &from_edges.unwrap()] {
+                let links = UmiLinks::Hybrid(store);
+                let rows = reads.iter().filter_map(|(gene, umi)| {
+                    let class = classes.iter().position(|c| c == umi).unwrap() as u32;
+                    (!store.is_homopolymer(class)).then_some((0, class, *gene, 1))
+                });
+                let (mut counts, mut outcome) = (BTreeMap::new(), BTreeMap::new());
+                count_like_starsolo(
+                    rows.collect(),
+                    &links,
+                    store.sequence_order().unwrap().as_ref(),
+                    |_, gene, umis| {
+                        counts.insert(gene, umis);
+                    },
+                    |(class, gene), to| {
+                        let name = |class: u32| classes[class as usize].to_string();
+                        outcome.insert((gene.unwrap(), name(class)), to.map(name));
+                    },
+                );
+                assert_eq!((counts, outcome), star(&reads));
+            }
         }
         assert!((50..250).contains(&listed), "both ways to keep neighbours are tested: {listed}");
     }
@@ -3912,15 +3935,15 @@ pub fn replay_rows(
     replay_rows_stranded(x, anno, anno::assign::SoloStrand::Forward)
 }
 
-/// Strand-parameterized [`replay_rows`]. Existing callers retain `Forward` through the wrapper;
-/// the CLI selects this explicitly for non-3' chemistries.
+/// Strand-parameterized [`replay_rows`], with the rule that `compare-annotations` counts by.
 #[cfg(test)]
 pub fn replay_rows_stranded(
     x: &Extracted,
     anno: &anno::Annotation,
     solo_strand: anno::assign::SoloStrand,
 ) -> (FxHashMap<(u32, u32), u32>, u64, u64) {
-    let mut replay = ReplayRowsAccumulator::with_strand(x, anno, solo_strand);
+    let mut replay = ReplayRowsAccumulator::with_strand(x, anno, solo_strand)
+        .with_umi_filter(UmiFilter::BestGene);
     replay.add(&x.mols, x.dictionary());
     replay.finish()
 }
@@ -3993,27 +4016,27 @@ mod genefull_replay_tests {
             chrom_names: vec!["chr1".into()],
         };
         assert_eq!(
-            em_star_matrix(&x, &anno, false, Forward),
+            em_star_matrix(&x, &anno, false, Forward).unwrap(),
             FxHashMap::from_iter([((0, 1), 1.0)])
         );
         // STAR stops once the largest change is below 0.01, before the minor component reaches zero.
         assert_eq!(
-            em_star_matrix(&x, &anno, true, Forward),
+            em_star_matrix(&x, &anno, true, Forward).unwrap(),
             FxHashMap::from_iter([((0, 0), 1.9921875), ((0, 1), 0.0078125)])
         );
         for full in [false, true] {
             assert_eq!(
-                em_star_matrix(&x, &anno, full, Reverse),
+                em_star_matrix(&x, &anno, full, Reverse).unwrap(),
                 FxHashMap::from_iter([((0, 2), 2.0)])
             );
-            let unstranded = em_star_matrix(&x, &anno, full, Unstranded);
+            let unstranded = em_star_matrix(&x, &anno, full, Unstranded).unwrap();
             assert!((unstranded.values().sum::<f64>() - 2.0).abs() < 1e-12);
-            let forward = em_star_matrix(&x, &anno, full, Forward);
+            let forward = em_star_matrix(&x, &anno, full, Forward).unwrap();
             for m in &mut x.mols {
                 m.strand_rev = true;
             }
-            assert_eq!(em_star_matrix(&x, &anno, full, Reverse), forward);
-            assert_eq!(em_star_matrix(&x, &anno, full, Unstranded), unstranded);
+            assert_eq!(em_star_matrix(&x, &anno, full, Reverse).unwrap(), forward);
+            assert_eq!(em_star_matrix(&x, &anno, full, Unstranded).unwrap(), unstranded);
             for m in &mut x.mols {
                 m.strand_rev = false;
             }
@@ -4022,7 +4045,7 @@ mod genefull_replay_tests {
         x.mols[1].umi_class = 0;
         x.n_classes = 1;
         assert_eq!(
-            em_star_matrix(&x, &anno, true, Forward),
+            em_star_matrix(&x, &anno, true, Forward).unwrap(),
             FxHashMap::from_iter([((0, 0), 1.0)])
         );
         // An alternative may flip orientation relative to its anchor. Missing-contig
@@ -4053,11 +4076,11 @@ mod genefull_replay_tests {
         ]);
         for strand in [Forward, Reverse, Unstranded] {
             assert_eq!(
-                em_star_matrix(&x, &anno, false, strand),
+                em_star_matrix(&x, &anno, false, strand).unwrap(),
                 FxHashMap::from_iter([((0, 2), 1.0)])
             );
             assert_eq!(
-                em_star_matrix(&x, &anno, true, strand),
+                em_star_matrix(&x, &anno, true, strand).unwrap(),
                 FxHashMap::from_iter([((0, 0), 0.5), ((0, 2), 0.5)])
             );
         }
@@ -4278,7 +4301,8 @@ mod genefull_replay_tests {
         );
         // Related classes and repeated class records cross reducer batch boundaries.
         let mut streaming =
-            ReplayRowsAccumulator::with_model(&x, &anno, anno::assign::SoloStrand::Forward, true);
+            ReplayRowsAccumulator::with_model(&x, &anno, anno::assign::SoloStrand::Forward, true)
+                .with_umi_filter(UmiFilter::BestGene);
         for m in &x.mols {
             let chunk = single(&x, m);
             streaming.add(&chunk.mols, chunk.dictionary());

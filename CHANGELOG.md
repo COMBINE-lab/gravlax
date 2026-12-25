@@ -6,9 +6,33 @@ This file records user-visible changes in each Gravlax release.
 
 `aie ingest-archive` writes a new molecule layout that is a quarter to a half
 smaller, and builds it 10 to 18 times faster in a third to a sixth of the
-memory. Existing `.aie` archives, `.aic` annotations, and `.aicollection`
-indexes remain usable without migration. Gravlax 0.2.3 and earlier refuse to
-open the new archives.
+memory. `replay-rows` now counts UMIs exactly as STARsolo does, so **counts
+change slightly**; `--umi-filter best-gene` restores the earlier ones. Existing
+`.aie` archives, `.aic` annotations, and `.aicollection` indexes remain usable
+without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
+
+### Counts
+
+- `replay-rows` counts UMIs by the rule of STARsolo's `MultiGeneUMI_CR` and
+  `1MM_CR`, for Gene, GeneFull, and velocity. From the same alignments and
+  barcodes it gives the same matrices as STARsolo, checked for five 10x
+  libraries. End to end, the deviation of Gene counts from fresh STARsolo runs
+  falls from 0.24–2.56% to 0.15–0.62% on eight libraries, and the 4.3% surplus
+  of UMIs on Drop-seq to 0.2%.
+- `--umi-filter best-gene` counts by the rule of earlier versions. Project plans
+  have `umi_filter` for `replay-rows` steps, and the Python client has it as an
+  argument of `replay()`.
+- Archives of earlier versions lack the order of neighbouring UMI sequences,
+  which breaks some ties. They are counted by the new rule too, with a note and
+  slightly larger deviations: 0.16 instead of 0.15% for PBMC 1k. Ingest a
+  library again to avoid this.
+- `dev em --star` starts from unique UMIs counted by the same rule. Its deviation
+  from STARsolo's EM matrix for PBMC 1k falls from 0.29 to 0.20%.
+- `compare-annotations` still counts by the rule `best-gene`, because its ledger
+  gives every UMI class one selected gene.
+- `export-molecule-bam` adds the order of neighbouring UMIs and marks UMIs that
+  repeat a single base, in the tags `XO`, `XQ`, and `XH`. Counts from the BAM are
+  the same as from its archive.
 
 ### Archive layout
 
@@ -17,7 +41,8 @@ open the new archives.
   whole footprints, alternative placements of inverted repeats are stored
   relative to the mirrored anchor, and every value is entropy-coded with
   statistics that depend on what precedes it. The evidence is unchanged: count,
-  velocity, and EM matrices are byte-identical to those from older archives.
+  velocity, and EM matrices by the rule `best-gene` are byte-identical to those
+  from older archives.
   Cells, UMI classes, and records are numbered differently, so the permutation
   p-values of `query apa --permute` come from different random shuffles.
 
@@ -52,20 +77,15 @@ open the new archives.
 - Ingest reads the BAM once and in parallel, and reduces groups of cells
   independently. With 24 threads, PBMC 5k takes 21 s instead of 383 s, and
   5.4 GB instead of 34 GB. Archive bytes do not depend on the number of threads.
-- `replay-rows --umi-filter starsolo` counts UMIs exactly as STARsolo does with
-  `MultiGeneUMI_CR` and `1MM_CR`, for Gene, GeneFull, and velocity. From the
-  same alignments and barcodes it gives the same matrices, checked for five 10x
-  libraries. End to end, the deviation of Gene counts from fresh STARsolo runs
-  falls from 0.24–2.56% to 0.15–0.62% on eight libraries, and the 4.3% surplus
-  of UMIs on Drop-seq to 0.2%. The default, `best-gene`, counts as before.
-- `replay-rows` is 1.7 to 4.4 times faster, also from older archives. With 24
-  threads and a GTF, Gene counts take 1.1 s instead of 4.9 s for PBMC 1k and
-  3.2 s instead of 9.1 s for PBMC 5k. With a compiled annotation they take 0.9 s
-  instead of 2.0 s and 3.1 s instead of 6.2 s. Threads now assign the molecules
+- `replay-rows` is 1.7 to 4 times faster, also from older archives. With 24
+  threads and a GTF, Gene counts take 1.2 s instead of 4.9 s for PBMC 1k and
+  3.6 s instead of 9.1 s for PBMC 5k. With a compiled annotation they take 1.0 s
+  instead of 2.0 s and 3.6 s instead of 6.2 s. The rule `best-gene` takes about
+  0.1 and 0.5 s less. Threads now assign the molecules
   of a chunk right after decoding it, and matrices are sorted and formatted in
   parallel.
 - `replay-rows --velocity` streams chunks like the other models. On PBMC 5k it
-  takes 5.6 s and 9 GB instead of 145 s and 43 GB.
+  takes 6.9 s and 9 GB instead of 145 s and 43 GB.
 - `replay-rows --from-bam` uses the reader of `ingest-archive`: 4.8 s instead of
   64 s for PBMC 1k.
 - GTF annotations load almost five times faster.
@@ -87,8 +107,8 @@ open the new archives.
 
 - `compare-annotations` ignored UMI error correction for archives written with
   `--umi-codec cell-hybrid` by development versions, and reported about 6% too
-  many UMIs on PBMC 1k. Its totals equal those of `replay-rows` again. Released
-  versions are not affected.
+  many UMIs on PBMC 1k. Its totals equal those of `replay-rows --umi-filter
+  best-gene` again. Released versions are not affected.
 - `export-molecule-bam` left out the links between neighbouring UMIs for the
   same archives.
 - `compare-annotations` describes changed rows in the `changed_row_witnesses`
