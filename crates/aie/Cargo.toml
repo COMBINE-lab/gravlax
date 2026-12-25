@@ -22,7 +22,8 @@ dist = true
 display-name = "Gravlax"
 
 [features]
-# Keep the lower-RSS system allocator by default; opt in after measuring the workload.
+# Keep the lower-RSS system allocator by default; opt in after measuring the workload. The musl
+# target always uses mimalloc: musl's allocator has a single lock, which triples ingest time.
 default = []
 mimalloc = ["dep:mimalloc"]
 
@@ -53,3 +54,6 @@ libc.workspace = true
 resvg.workspace = true
 flate2.workspace = true
 blake3.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "=0.1.52", default-features = false, features = ["v2"] }

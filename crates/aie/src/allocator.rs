@@ -1,12 +1,13 @@
 //! Allocator selection belongs to the executable, never to the reusable libraries.
 //! Do not enable mimalloc's `override`: native dependencies retain their own allocator.
-//! Cargo selects the measured v2 backend; the default build remains the system allocator.
-#[cfg(feature = "mimalloc")]
+//! Cargo selects the measured v2 backend; the default build remains the system allocator, except on
+//! musl, whose allocator serializes all threads.
+#[cfg(any(feature = "mimalloc", target_env = "musl"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub(crate) const fn name() -> &'static str {
-    if cfg!(feature = "mimalloc") {
+    if cfg!(any(feature = "mimalloc", target_env = "musl")) {
         "mimalloc"
     } else {
         "system"

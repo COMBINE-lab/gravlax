@@ -263,8 +263,9 @@ cargo build --release --locked -p gravlax --bin aie --features mimalloc
 ```
 
 This selects mimalloc's maintained v2 backend through wrapper version 0.1.52. The
-system allocator remains the default; use `--no-default-features` without adding
-`--features mimalloc` for an explicit system build. `gq run --profile` identifies the
+system allocator remains the default, except in statically linked musl builds:
+musl's own allocator serializes threads, which made ingest almost three times slower,
+so those builds always use mimalloc. `gq run --profile` identifies the
 allocator in stderr's profile JSON. This choice does not affect archive encoding.
 
 The GQ comparison found lower latency with mimalloc, particularly for distinct counts,

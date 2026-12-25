@@ -69,6 +69,8 @@ open the new archives.
 - `replay-rows --from-bam` uses the reader of `ingest-archive`: 4.8 s instead of
   64 s for PBMC 1k.
 - GTF annotations load almost five times faster.
+- Statically linked musl builds use mimalloc, because musl's allocator
+  serializes threads. All other builds still use the system allocator.
 
 ### Queries
 
