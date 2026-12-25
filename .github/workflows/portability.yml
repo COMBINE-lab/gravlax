@@ -49,7 +49,7 @@ jobs:
             rustflags: '-Ctarget-cpu=x86-64'
             allocator: system
             features: ''
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             rustflags: '-Ctarget-cpu=apple-m1'
             allocator: system
