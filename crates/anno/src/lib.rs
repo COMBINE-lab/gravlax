@@ -160,6 +160,13 @@ fn push_string(out: &mut Vec<u8>, value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether to load the identifiers of transcripts and exons.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Identifiers {
+    Read,
+    Skip,
+}
+
 struct CompiledCursor<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -208,6 +215,25 @@ impl<'a> CompiledCursor<'a> {
         Ok(std::str::from_utf8(bytes)
             .with_context(|| format!("compiled annotation {label} is not UTF-8"))?
             .to_owned())
+    }
+
+    /// Step over the identifiers of one transcript.
+    fn skip_identifiers(&mut self) -> Result<()> {
+        if self.u8("transcript id presence")? != 0 {
+            self.skip_string("transcript id")?;
+        }
+        for _ in 0..self.count("source exon count", 9)? {
+            self.take(8, "source exon")?;
+            if self.u8("source exon id presence")? != 0 {
+                self.skip_string("exon id")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_string(&mut self, label: &str) -> Result<()> {
+        let n = self.u32(label)? as usize;
+        self.take(n, label).map(|_| ())
     }
 
     fn finish(self) -> Result<()> {
@@ -568,21 +594,35 @@ impl Annotation {
     /// Load either an ordinary uncompressed GTF or a guarded Gravlax compiled annotation.
     /// Existing `--gtf` CLI arguments call this method so compiled artifacts are transparent.
     pub fn from_path(path: &Path) -> Result<Annotation> {
+        Self::from_path_with(path, Identifiers::Read)
+    }
+
+    /// Like [`Self::from_path`], for counting. Identifiers of transcripts and exons take most of the
+    /// time and memory of loading a compiled annotation, and are left out as if it had none.
+    pub fn from_path_for_counting(path: &Path) -> Result<Annotation> {
+        Self::from_path_with(path, Identifiers::Skip)
+    }
+
+    fn from_path_with(path: &Path, identifiers: Identifiers) -> Result<Annotation> {
         let file =
             std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::from_open_file(file, path)
+        Self::from_open_file(file, path, identifiers)
     }
 
     /// Parse an annotation from an already-open file. Keeping format detection and parsing on
     /// this descriptor lets callers bind a digest to the exact snapshot that is parsed, even if
     /// the pathname is atomically replaced while loading.
-    pub(crate) fn from_open_file(mut file: std::fs::File, path: &Path) -> Result<Annotation> {
+    fn from_open_file(
+        mut file: std::fs::File,
+        path: &Path,
+        identifiers: Identifiers,
+    ) -> Result<Annotation> {
         use std::io::{Read, Seek, SeekFrom};
         let mut magic = [0u8; 8];
         let n = file.read(&mut magic)?;
         file.seek(SeekFrom::Start(0))?;
         if n == magic.len() && magic == COMPILED_MAGIC {
-            return Self::from_compiled_file(file, path);
+            return Self::from_compiled_reader(file, path, identifiers);
         }
         if path.extension().is_some_and(|ext| ext == "aic") {
             bail!(
@@ -606,7 +646,7 @@ impl Annotation {
         file.seek(SeekFrom::Start(0))?;
         let mut reader = DigestingReader::new(file);
         let annotation = if n == magic.len() && magic == COMPILED_MAGIC {
-            Self::from_compiled_reader(&mut reader, path)?
+            Self::from_compiled_reader(&mut reader, path, Identifiers::Read)?
         } else {
             if path.extension().is_some_and(|ext| ext == "aic") {
                 bail!(
@@ -790,14 +830,14 @@ impl Annotation {
     pub fn from_compiled(path: &Path) -> Result<Annotation> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("opening compiled annotation {}", path.display()))?;
-        Self::from_compiled_file(file, path)
+        Self::from_compiled_reader(file, path, Identifiers::Read)
     }
 
-    fn from_compiled_file(mut file: std::fs::File, path: &Path) -> Result<Annotation> {
-        Self::from_compiled_reader(&mut file, path)
-    }
-
-    fn from_compiled_reader<R: Read>(mut reader: R, path: &Path) -> Result<Annotation> {
+    fn from_compiled_reader<R: Read>(
+        mut reader: R,
+        path: &Path,
+        identifiers: Identifiers,
+    ) -> Result<Annotation> {
         let mut bytes = Vec::new();
         reader
             .read_to_end(&mut bytes)
@@ -827,10 +867,22 @@ impl Annotation {
             );
         }
         let payload = &bytes[COMPILED_HEADER_LEN..];
-        if blake3::hash(payload).as_bytes() != &bytes[20..52] {
+        // Damage is reported as such, whatever parsing makes of it.
+        let (checksum, annotation) = rayon::join(
+            || blake3::hash(payload),
+            || Self::from_compiled_payload(payload, version, identifiers),
+        );
+        if checksum.as_bytes() != &bytes[20..52] {
             bail!("compiled annotation payload checksum mismatch");
         }
+        annotation
+    }
 
+    fn from_compiled_payload(
+        payload: &[u8],
+        version: u32,
+        identifiers: Identifiers,
+    ) -> Result<Annotation> {
         let mut cursor = CompiledCursor::new(payload);
         // Validate all serialized counts against a conservative minimum record
         // size before using them as allocation capacities. The checksum catches
@@ -915,13 +967,17 @@ impl Annotation {
             }
             index.insert(chrom, ix);
         }
-        let (transcript_ids, source_exons) = if version == COMPILED_VERSION {
+        if version == COMPILED_VERSION {
             let metadata_count = cursor.count("transcript metadata count", 5)?;
             if metadata_count != transcript_count {
                 bail!(
                     "compiled annotation has {transcript_count} transcripts but {metadata_count} transcript metadata records"
                 );
             }
+        }
+        let (transcript_ids, source_exons) = if version == COMPILED_VERSION
+            && identifiers == Identifiers::Read
+        {
             let mut transcript_ids = Vec::with_capacity(transcript_count);
             let mut source_exons = Vec::with_capacity(transcript_count);
             for (tx_index, transcript) in transcripts.iter().enumerate() {
@@ -962,6 +1018,9 @@ impl Annotation {
             }
             (transcript_ids, source_exons)
         } else {
+            if version == COMPILED_VERSION {
+                (0..transcript_count).try_for_each(|_| cursor.skip_identifiers())?;
+            }
             // AIC v1 deliberately omitted transcript identity. Preserve that absence explicitly;
             // resolvers can still answer gene queries and can explain why transcript/exon lookup
             // is unavailable instead of fabricating identifiers.
@@ -1374,6 +1433,41 @@ mod tests {
             resolver.resolve_str("transcript:T1"),
             Err(intent::ResolutionError::IdentifierMetadataUnavailable { .. })
         ));
+    }
+
+    #[test]
+    fn counting_leaves_out_identifiers_only() {
+        let gtf = write_gtf(&[A, B, C]);
+        let annotation = Annotation::from_gtf(gtf.path()).unwrap();
+        let compiled = compiled_path("for-counting");
+        annotation.write_compiled(compiled.path()).unwrap();
+        let counting = Annotation::from_path_for_counting(compiled.path()).unwrap();
+        assert_eq!(counting.gene_ids, annotation.gene_ids);
+        assert_eq!(counting.gene_names, annotation.gene_names);
+        assert_eq!(counting.chrom_ids, annotation.chrom_ids);
+        assert!(counting.index == annotation.index);
+        assert_eq!(counting.transcripts.len(), annotation.transcripts.len());
+        for (a, b) in counting.transcripts.iter().zip(&annotation.transcripts) {
+            assert_eq!((a.gene, a.chrom, a.strand_rev), (b.gene, b.chrom, b.strand_rev));
+            assert_eq!(a.exons, b.exons);
+        }
+        assert!(annotation.transcript_ids.iter().all(Option::is_some));
+        assert_eq!(counting.transcript_ids, vec![None; annotation.transcripts.len()]);
+        assert!(counting.source_exons.iter().all(Vec::is_empty));
+
+        // Damage is noticed there as well.
+        let mut bytes = std::fs::read(compiled.path()).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let damaged = compiled_path("for-counting-damaged");
+        std::fs::write(damaged.path(), &bytes).unwrap();
+        let error = Annotation::from_path_for_counting(damaged.path()).err().unwrap();
+        assert!(error.to_string().contains("checksum mismatch"));
+        let end = bytes.len() - 1;
+        let checksum = blake3::hash(&bytes[COMPILED_HEADER_LEN..end]);
+        bytes[12..20].copy_from_slice(&((end - COMPILED_HEADER_LEN) as u64).to_le_bytes());
+        bytes[20..52].copy_from_slice(checksum.as_bytes());
+        std::fs::write(damaged.path(), &bytes[..end]).unwrap();
+        assert!(Annotation::from_path_for_counting(damaged.path()).is_err());
     }
 
     #[test]

@@ -3396,7 +3396,7 @@ fn load_replay_annotation(
     reporting: bool,
 ) -> Result<(anno::Annotation, Option<DigestIdentity>)> {
     if !reporting {
-        return Ok((anno::Annotation::from_path(path)?, None));
+        return Ok((anno::Annotation::from_path_for_counting(path)?, None));
     }
     let label = path
         .to_str()
