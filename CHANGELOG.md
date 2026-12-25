@@ -2,6 +2,101 @@
 
 This file records user-visible changes in each Gravlax release.
 
+## [Unreleased]
+
+`aie ingest-archive` writes a new molecule layout that is a quarter to a half
+smaller, and builds it 10 to 18 times faster in a third to a sixth of the
+memory. Existing `.aie` archives, `.aic` annotations, and `.aicollection`
+indexes remain usable without migration. Gravlax 0.2.3 and earlier refuse to
+open the new archives.
+
+### Archive layout
+
+- New archives use the `context-rans-v3` layout. Reads are described by their
+  splice chain, start, and aligned length instead of an entry in a dictionary of
+  whole footprints, alternative placements of inverted repeats are stored
+  relative to the mirrored anchor, and every value is entropy-coded with
+  statistics that depend on what precedes it. The evidence is unchanged: count,
+  velocity, and EM matrices are byte-identical to those from older archives.
+  Cells, UMI classes, and records are numbered differently, so the permutation
+  p-values of `query apa --permute` come from different random shuffles.
+
+  | Library | Gravlax 0.2.3 | Now |
+  |---|---|---|
+  | 10x 3' PBMC 1k (66.6M reads) | 111.1 MB | 76.7 MB |
+  | 10x 3' PBMC 5k (383.9M) | 544.0 MB | 385.5 MB |
+  | 10x 3' glioblastoma (250.7M) | 439.7 MB | 310.9 MB |
+  | 10x 3' brain nuclei (263.4M) | 595.2 MB | 441.8 MB |
+
+- `--umi-codec cell-hybrid` is the default. It keeps, for every cell, either its
+  pairs of neighbouring UMIs or the UMIs themselves, whichever is smaller.
+  `--umi-codec global-edges` restores the single list of pairs. The default
+  `--umi-edges same-chrom` gives the same counts as `all` unless a gene of the
+  annotation lies on several chromosomes. The section also keeps how the
+  sequences of neighbouring UMIs are ordered and which UMIs repeat a single
+  base, which STARsolo's rule for counting UMIs depends on.
+- `--barcode-source bam-tags` with `--cb-tag` and `--ub-tag` reads resolved
+  barcodes of any length from the alignments, for example for Drop-seq or
+  combinatorial indexing. Queries, matrices, and exports now show these barcodes
+  in full.
+- Dense genomic chunks are split at 262,144 records (`--chunk-records`), which
+  evens out the work of threads. `--compression-tuning` is accepted and ignored.
+- Decoding takes more computation than before. Gene replay needs 26 to 28% more
+  CPU time than from an older archive. Region queries of PBMC 5k take 0.07 to
+  0.18 s with four threads instead of 0.04 to 0.13 s, and `gq` queries that scan
+  a whole archive on one thread take 1.5 to 1.6 times as long. With
+  `--parallel-decode`, such scans take about as long as they did before.
+
+### Ingest and replay
+
+- Ingest reads the BAM once and in parallel, and reduces groups of cells
+  independently. With 24 threads, PBMC 5k takes 21 s instead of 383 s, and
+  5.4 GB instead of 34 GB. Archive bytes do not depend on the number of threads.
+- `replay-rows --umi-filter starsolo` counts UMIs exactly as STARsolo does with
+  `MultiGeneUMI_CR` and `1MM_CR`, for Gene, GeneFull, and velocity. From the
+  same alignments and barcodes it gives the same matrices, checked for five 10x
+  libraries. End to end, the deviation of Gene counts from fresh STARsolo runs
+  falls from 0.24–2.56% to 0.15–0.62% on eight libraries, and the 4.3% surplus
+  of UMIs on Drop-seq to 0.2%. The default, `best-gene`, counts as before.
+- `replay-rows` is 1.7 to 4.4 times faster, also from older archives. With 24
+  threads and a GTF, Gene counts take 1.1 s instead of 4.9 s for PBMC 1k and
+  3.2 s instead of 9.1 s for PBMC 5k. With a compiled annotation they take 0.9 s
+  instead of 2.0 s and 3.1 s instead of 6.2 s. Threads now assign the molecules
+  of a chunk right after decoding it, and matrices are sorted and formatted in
+  parallel.
+- `replay-rows --velocity` streams chunks like the other models. On PBMC 5k it
+  takes 5.6 s and 9 GB instead of 145 s and 43 GB.
+- `replay-rows --from-bam` uses the reader of `ingest-archive`: 4.8 s instead of
+  64 s for PBMC 1k.
+- GTF annotations load almost five times faster.
+
+### Queries
+
+- Junction and event queries are 1.5 to 2 times as fast on new archives, because
+  they no longer load a dictionary of whole footprints.
+- `query discover`, `query apa-test`, and `extend` decode several chunks at once.
+  With 24 threads on PBMC 5k, `discover` takes 3.3 s instead of 15.7 s, and
+  `extend` 15 s instead of 18 s.
+- `query apa` decodes only the chunks around its locus instead of everything
+  before it on the chromosome.
+- `collection region` reads the archives of a cohort in parallel.
+
+### Fixes
+
+- `compare-annotations` ignored UMI error correction for archives written with
+  `--umi-codec cell-hybrid` by development versions, and reported about 6% too
+  many UMIs on PBMC 1k. Its totals equal those of `replay-rows` again. Released
+  versions are not affected.
+- `export-molecule-bam` left out the links between neighbouring UMIs for the
+  same archives.
+- `compare-annotations` describes changed rows in the `changed_row_witnesses`
+  column of its `witnesses` table by their aligned `blocks` and the number of
+  `alternatives`. It used to name internal dictionary entries, `shape` and
+  `pattern`, that no command could look up. The columns of the table and its
+  schema version are unchanged.
+- `doctor` recognizes archives by content, not only by file name, and
+  `--verify-content` recounts the support of every junction.
+
 ## [0.2.3] - 2026-09-11
 
 Existing `.aie` archives, `.aic` annotations, and `.aicollection` indexes remain

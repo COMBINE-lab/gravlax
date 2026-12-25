@@ -11,8 +11,14 @@
 
 pub mod alignment_provenance;
 pub mod archive;
+pub mod barcode;
+pub mod cell_class;
+pub mod chain;
+pub mod chunk;
+pub mod entropy;
 pub mod format;
 pub mod genome;
+pub mod pattern;
 pub mod rans;
 pub mod terminal_tail;
 pub mod umi;

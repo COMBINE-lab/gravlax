@@ -94,9 +94,9 @@ aie ingest-archive align/Aligned.sortedByCoord.out.bam \
 This scans the BAM, extracts molecule-level evidence (junction-chain span
 extremes, UMI equivalence classes and 1-mismatch adjacency, interned paralog
 patterns), and writes the `.aie` container with genomic chunks plus junction
-and cell postings. Region and 3′-site queries derive their answers from those
-chunks. Typical cost: 11–18 bits per input read — a 66.6M-read PBMC sample
-becomes a 111 MB index.
+postings. Region and 3′-site queries derive their answers from those
+chunks. Typical cost: 8–13 bits per input read — a 66.6M-read PBMC sample
+becomes a 77 MB index in about five seconds with 24 threads.
 
 After this step the BAM and FASTQ are no longer needed for the replay and
 query operations below. Keep the original reads whenever future analyses may

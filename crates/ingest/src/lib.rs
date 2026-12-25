@@ -1,6 +1,8 @@
 //! Extraction of annotation-independent evidence from BAM alignments.
 
 pub mod cigar;
+pub mod record;
+pub mod scan;
 
 use evidence_io::{Placement, Strand};
 

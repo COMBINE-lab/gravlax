@@ -40,8 +40,12 @@ aie ingest-archive align/Aligned.sortedByCoord.out.bam \
 | `--whitelist <WHITELIST>` | required | 10x barcode whitelist (one 16 bp barcode per line) |
 | `--out <OUT>` | required | Output `.aie` path |
 | `--locus-gap <GAP>` | `2000` | Single-linkage gap (bp) for grouping reads into loci |
-| `--zstd-level <LEVEL>` | `19` | zstd level for chunk streams (level 12 trades ~6% size for ~25% faster ingest; query latency is flat across levels) |
+| `--zstd-level <LEVEL>` | `19` | zstd level for dictionaries and indexes. Molecules are entropy-coded without zstd, so the level affects neither their size nor ingest time much |
 | `--chunk-mb <MB>` | `4` | Genomic chunk size in megabases — the size-vs-random-access granularity knob; the ingest report prints total size per setting |
+| `--chunk-records <N>` | `262144` | Split a genomic chunk once it holds this many records; `0` never splits. Records with equal anchors stay together |
+| `--umi-codec <CODEC>` | `cell-hybrid` | How to keep which UMIs of a cell are neighbours. `cell-hybrid` picks the smaller representation for every cell: its pairs of neighbouring UMIs, or the UMIs themselves. `global-edges` writes one list of all pairs, as Gravlax 0.2.3 and earlier did |
+| `--umi-edges <SCOPE>` | `same-chrom` | Which neighbouring UMIs to keep: `all`, or only pairs with an alignment on the same chromosome (`same-chrom`), counting all alternatives of multimapped reads. The default for `global-edges` is `all`. See [Neighbouring UMIs](#neighbouring-umis) |
+| `--umi-hamming <D>` | `1` | Largest number of mismatches between neighbouring UMIs, `1` or `2`; `2` requires `cell-hybrid` |
 | `--genome <FASTA>` | — | Bind a reference for sequence-consulting queries by recording its exact identity and normalized per-contig BLAKE3 signature; its relationship to the alignment is caller-declared, not inferred |
 | `--terminal-tails` | off | Apply the frozen forward-stranded 10x 3′ cDNA rule (forward trailing A / reverse leading T) and retain its sparse, sequence-free terminal-tail observable; this is not a chemistry-generic detector. See [The `.aie` format](/gravlax/format/#sparse-terminal-tail-evidence) |
 | `--junction-discovery <MODE>` | `unspecified` | Record the alignment's junction source: `one-pass`, `per-library-two-pass`, `frozen-catalogue`, or `unspecified`; this is an explicit declaration, not an inference from `@PG` |
@@ -80,9 +84,12 @@ aie ingest-archive align/Aligned.sortedByCoord.out.bam \
 - The ingest report prints per-section byte accounting, which is also
   embedded in the archive footer (`aie dev debug` reprints it later).
 - New archives use logical schema `gravlax.molecular-evidence.v2` inside the
-  rooted v2 container. The core molecule streams remain compatible with older
-  readers. New readers distinguish an absent optional capability from a
-  capability that was evaluated and produced zero events.
+  rooted v2 container, and the `context-rans-v3` molecule layout, which Gravlax
+  0.2.3 and earlier refuse to open. Archives from those versions remain
+  readable. Readers distinguish an absent optional capability from a capability
+  that was evaluated and produced zero events.
+- The same input, options, and Gravlax version give the same bytes, whatever the
+  number of threads.
 
 :::caution[Review provenance before sharing]
 The archive records the path strings supplied to provenance options and the
@@ -91,6 +98,50 @@ sample identifiers, or command arguments. The declared junction catalogue is
 embedded exactly; source reads, annotations, and logs are represented by
 identities and locators rather than copied into the archive.
 :::
+
+## Time and memory
+
+Ingest reads the BAM once, on all threads, and splits molecules into groups of
+cells that are reduced independently. With 24 threads and `--genome`, on a
+shared 128-core AMD EPYC 9575F server:
+
+| Library | Reads | Wall time | Peak memory | Archive |
+|---|---|---|---|---|
+| 10x 3′ PBMC 1k | 66.6M | 5.0 s | 1.6 GB | 76.7 MB |
+| 10x 3′ PBMC 5k | 383.9M | 21 s | 5.4 GB | 385.5 MB |
+| 10x 3′ glioblastoma | 250.7M | 15 s | 6.2 GB | 310.9 MB |
+| 10x 3′ brain nuclei | 263.4M | 20 s | 5.8 GB | 441.8 MB |
+
+Wall time by number of threads:
+
+| Library | 1 | 2 | 4 | 8 | 16 | 24 | 32 | 64 |
+|---|---|---|---|---|---|---|---|---|
+| 10x 3′ PBMC 1k | 61 s | 31 s | 17 s | 9.2 s | 6.1 s | 5.0 s | 4.5 s | 4.1 s |
+| 10x 3′ PBMC 5k | | | 87 s | 46 s | 27 s | 21 s | 18 s | 15 s |
+
+Gravlax uses up to 24 threads unless `RAYON_NUM_THREADS` is set. More than 64
+threads do not help. Memory grows slowly at first: PBMC 5k takes 4.7 GB with 4
+threads, 5.8 GB with 32, and 8 GB with 64. The archive is the same for any
+number of threads. The BAM should be on a fast local disk or in the page cache;
+these files were in the page cache.
+
+## Neighbouring UMIs
+
+UMIs that differ in one base are often copies of one molecule, and replay merges
+them once it knows their genes. The archive therefore keeps which UMIs of a cell
+are neighbours. Cells hold so many UMIs that most neighbours have nothing to do
+with each other. `--umi-edges same-chrom`, the default, drops pairs of UMIs
+without alignments on a common chromosome. Replay only merges UMIs of the same
+gene, so this does not change counts, provided that every gene of the annotation
+lies on one chromosome. Use `--umi-edges all` for annotations that give genes of
+different chromosomes one identifier, for example the two copies of a
+pseudoautosomal gene.
+
+The archive also keeps how the sequences of neighbouring UMIs are ordered, and
+which UMIs repeat a single base. `aie replay-rows --umi-filter starsolo` uses
+both to count exactly as STARsolo does. This takes 0.1–0.2% of the archive for
+10x libraries and about 2% for Drop-seq and Parse, whose shorter UMIs have more
+neighbours.
 
 ## When to use geometry fidelity
 
@@ -102,18 +153,22 @@ downstream analysis depends on every read in a UMI class — the ambiguous
 component of RNA velocity, or per-read geometry queries — and the storage
 premium is acceptable.
 
-Measured on 10x PBMC 5k (383.9M reads, GENCODE v49, 5,038 called cells,
-gravlax 0.2.2; ingest took 7.4 minutes at 24 threads in both modes):
+Measured on 10x PBMC 5k (383.9M reads, GENCODE v49, 5,038 called cells) with the
+two rules of [`--umi-filter`](/gravlax/cli/replay-rows/#umis-in-several-genes);
+ingest took 21 and 22 s at 24 threads:
 
 | Quantity | Default | `--geometry-fidelity` |
 |---|---|---|
-| Archive size | 544.0 MB (11.3 bits/read) | 692.7 MB (14.4 bits/read) |
-| Gene count-matrix deviation from STARsolo | 0.307% | 0.253% |
-| RNA-velocity spliced deviation | 2.67% | 2.35% |
-| RNA-velocity unspliced deviation | 0.86% | 0.85% |
-| RNA-velocity ambiguous deviation | 6.13% | 4.67% |
+| Archive size | 385.5 MB (8.0 bits/read) | 491.9 MB (10.2 bits/read) |
+| Gene deviation from STARsolo, `best-gene` / `starsolo` | 0.307% / 0.222% | 0.253% / 0.168% |
+| RNA-velocity spliced deviation | 2.67% / 1.91% | 2.35% / 1.58% |
+| RNA-velocity unspliced deviation | 0.86% / 0.84% | 0.85% / 0.82% |
+| RNA-velocity ambiguous deviation | 6.13% / 5.81% | 4.67% / 4.30% |
 
-The archive grows by 27%. Gene counts barely move, so a workflow that only
+Gene deviations are moved UMI mass, half of the summed absolute differences.
+Velocity deviations are the full sum, relative to the UMIs of the component.
+
+The archive grows by 28%. Gene counts barely move, so a workflow that only
 replays Gene or GeneFull matrices gains little for that cost. The largest
 change is the ambiguous velocity component, and even there representative
 reduction accounts for only about a quarter of the 6.13% deviation; the rest

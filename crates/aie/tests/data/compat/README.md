@@ -1,0 +1,14 @@
+# Archives of earlier versions
+
+`tests/compatibility.rs` checks that archives written before the current layout keep giving the
+results they gave then, and that new archives of the same reads agree with them.
+
+- `reads.bam`, `genes.gtf`, `whitelist.txt`, `barcodes.tsv`: a small synthetic library, written by
+  `make_reads.py` (then `samtools view --no-PG -b -o reads.bam reads.sam`).
+- `global.aie`, `hybrid.aie`, `text.aie`, `fidelity.aie`: archives of these reads in the layout with
+  codec `rans2`, written by the code of commit 6d092e8. The test lists their options.
+- `*.expected.txt`: all matrices that the same code counted from its archives. `global.aie` and
+  `hybrid.aie` share `whitelist.expected.txt`.
+
+Do not regenerate the archives or the expected results with newer code; that would defeat their
+purpose.

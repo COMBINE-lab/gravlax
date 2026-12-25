@@ -34,10 +34,10 @@ whether the caller declared an alignment annotation. A compatible GTF supplied
 genome alignments and barcode correction fixed at ingest. Archive-sourced and
 BAM-sourced Gravlax replay are byte-identical; against a fresh
 annotation-aware STARsolo run, the deployed archive differs by 0.22–0.45% of
-UMI mass across four datasets. It occupies 11–18 bits per input read and opens
+UMI mass across four datasets. It occupies 8–13 bits per input read and opens
 in ~10 ms. Against a function-matched CRAM holding the same post-correction
-molecule placements and UMI graph, it is 2.10–2.55× smaller and
-6.64–13.69× faster to quantify.
+molecule placements and UMI graph, it is about 3.4× smaller, and replay from it
+is more than ten times faster.
 
 The count matrix is one reading of the data under a transient editorial
 artifact — the gene annotation — and every annotation release silently
@@ -83,9 +83,9 @@ reanalysis stops being a pipeline and becomes a query.
     resolution, with per-sample, per-cell answers.
   </Card>
   <Card title="Small and fast" icon="seti:db">
-    11–18 bits per input read. The current files are 32–49× smaller than FASTQ
-    and 9–13× smaller than information-richer, tag-preserving CRAM 3.1. They
-    remain 2.10–2.55× smaller than function-matched post-correction CRAM.
+    8–13 bits per input read. The current files are 43–69× smaller than FASTQ
+    and 12–18× smaller than information-richer, tag-preserving CRAM 3.1. They
+    remain about 3.4× smaller than function-matched post-correction CRAM.
     Open cost is ~10 ms.
   </Card>
 </CardGrid>

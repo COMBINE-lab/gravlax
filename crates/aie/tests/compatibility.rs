@@ -1,0 +1,397 @@
+//! Archives written by earlier versions must keep giving the results they gave then, and new
+//! archives of the same reads must agree with them. See `data/compat/README.md`.
+
+use evidence_io::format::{read_sections, SectionWriter};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Fixture, the options it was ingested with, and the file with its expected matrices.
+const ARCHIVES: [(&str, &[&str], &str); 4] = [
+    (
+        "global",
+        &[
+            "--whitelist",
+            "whitelist.txt",
+            "--umi-codec",
+            "global-edges",
+        ],
+        "whitelist",
+    ),
+    (
+        "hybrid",
+        &[
+            "--whitelist",
+            "whitelist.txt",
+            "--umi-codec",
+            "cell-hybrid",
+            "--umi-edges",
+            "same-chrom",
+            "--terminal-tails",
+            "--access-index",
+        ],
+        "whitelist",
+    ),
+    (
+        "text",
+        &[
+            "--barcode-source",
+            "bam-tags",
+            "--cb-tag",
+            "XB",
+            "--ub-tag",
+            "UR",
+            "--umi-codec",
+            "cell-hybrid",
+            "--umi-edges",
+            "all",
+            "--umi-hamming",
+            "2",
+        ],
+        "text",
+    ),
+    (
+        "fidelity",
+        &[
+            "--whitelist",
+            "whitelist.txt",
+            "--umi-codec",
+            "global-edges",
+            "--geometry-fidelity",
+            "--chunk-mb",
+            "1",
+            "--chunk-records",
+            "100",
+        ],
+        "fidelity",
+    ),
+];
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("gravlax-compat-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&path).ok();
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/compat")
+        .join(name)
+}
+
+/// The program, running among the fixtures.
+fn aie(threads: usize) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aie"));
+    command
+        .current_dir(data(""))
+        .env("RAYON_NUM_THREADS", threads.to_string());
+    command
+}
+
+fn run(command: &mut Command) -> Output {
+    let output = command.output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{command:?}\n{error}");
+    output
+}
+
+fn ingest(options: &[&str], threads: usize, out: &Path) {
+    run(aie(threads)
+        .args(["ingest-archive", "reads.bam"])
+        .args(options)
+        .arg("--out")
+        .arg(out));
+}
+
+/// Every matrix of every counting mode and strand.
+fn matrices(source: &[&str], input: &Path, scratch: &Scratch) -> String {
+    let mut text = String::new();
+    for strand in ["forward", "reverse"] {
+        for (mode, files) in [
+            ("", &["matrix.mtx"][..]),
+            ("--gene-full", &["matrix.mtx"]),
+            (
+                "--velocity",
+                &[
+                    "spliced.mtx",
+                    "unspliced.mtx",
+                    "ambiguous.mtx",
+                    "entries.complete.tsv",
+                ],
+            ),
+        ] {
+            let out = scratch.0.join("matrices");
+            std::fs::remove_dir_all(&out).ok();
+            let mut command = aie(4);
+            command
+                .arg("replay-rows")
+                .arg(input)
+                .args(source)
+                .arg("--out-dir")
+                .arg(&out);
+            command.args(["--gtf", "genes.gtf", "--barcodes", "barcodes.tsv"]);
+            command
+                .args(["--solo-strand", strand])
+                .args((!mode.is_empty()).then_some(mode));
+            run(&mut command);
+            for file in files {
+                text += &format!("== {strand} {mode} {file}\n");
+                text += &std::fs::read_to_string(out.join(file)).unwrap();
+            }
+        }
+    }
+    text
+}
+
+fn expected(name: &str) -> String {
+    let text = std::fs::read_to_string(data(&format!("{name}.expected.txt"))).unwrap();
+    text.replace('\r', "")
+}
+
+fn doctor(archive: &Path) -> bool {
+    aie(2)
+        .arg("doctor")
+        .arg(archive)
+        .arg("--verify-content")
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn counts_do_not_depend_on_the_version_that_wrote_the_archive() {
+    let scratch = Scratch::new("counts");
+    for (name, options, results) in ARCHIVES {
+        let (old, new) = (
+            data(&format!("{name}.aie")),
+            scratch.0.join(format!("{name}.aie")),
+        );
+        ingest(options, 4, &new);
+        for archive in [&old, &new] {
+            assert!(
+                matrices(&[], archive, &scratch) == expected(results),
+                "{archive:?}"
+            );
+            assert!(doctor(archive), "{archive:?}");
+        }
+    }
+}
+
+#[test]
+fn counting_from_the_reads_themselves_gives_the_same_matrices() {
+    let scratch = Scratch::new("reads");
+    for (_, options, results) in &ARCHIVES[..3] {
+        // Options that only concern the archive file.
+        let options: Vec<&str> = options
+            .iter()
+            .copied()
+            .filter(|o| !["--terminal-tails", "--access-index"].contains(o))
+            .chain(["--from-bam"])
+            .collect();
+        assert!(matrices(&options, &data("reads.bam"), &scratch) == expected(results));
+    }
+}
+
+/// New archives know all that the rule of STARsolo needs, whichever way they are read.
+#[test]
+fn counts_like_starsolo_agree_between_archives_and_reads() {
+    let scratch = Scratch::new("starsolo");
+    let rule = ["--umi-filter", "starsolo"];
+    for (name, options, results) in &ARCHIVES[1..3] {
+        let new = scratch.0.join(format!("{name}.aie"));
+        ingest(options, 4, &new);
+        let counted = matrices(&rule, &new, &scratch);
+        assert!(counted != expected(results), "{name}: the rules make no difference");
+        let eager = [&rule[..], &["--eager"]].concat();
+        assert!(matrices(&eager, &new, &scratch) == counted, "{name}");
+        let from_reads: Vec<&str> = (options.iter().copied())
+            .filter(|o| !["--terminal-tails", "--access-index"].contains(o))
+            .chain(["--from-bam"])
+            .chain(rule)
+            .collect();
+        assert!(matrices(&from_reads, &data("reads.bam"), &scratch) == counted, "{name}");
+        // Archives without this knowledge are counted as well as possible, with a note.
+        for (archive, note) in [(&new, false), (&data(&format!("{name}.aie")), true)] {
+            let mut command = aie(2);
+            command.arg("replay-rows").arg(archive).args(rule);
+            command.args(["--gtf", "genes.gtf", "--barcodes", "barcodes.tsv"]);
+            let output = run(command.arg("--out-dir").arg(scratch.0.join("note")));
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(error.contains("differ from those of STARsolo"), note, "{archive:?}");
+        }
+    }
+}
+
+#[test]
+fn queries_do_not_depend_on_the_version_that_wrote_the_archive() {
+    let scratch = Scratch::new("queries");
+    let queries: [&[&str]; 9] = [
+        &["region", "chr1:9000-17000", "--top", "100", "--tsv"],
+        &["region", "chr2:79000-102000", "--top", "100", "--tsv"],
+        &["junctions", "chr1:0-200000", "--with-cells", "--tsv"],
+        &["junction", "chr1:17000-18000", "--top", "0", "--tsv"],
+        &["junction", "chr1:100700-101000", "--top", "0", "--tsv"],
+        &[
+            "jset",
+            "--include",
+            "chr1:12130-15000",
+            "--exclude",
+            "chr1:12150-15000",
+            "--top",
+            "0",
+        ],
+        &["events", "chr1:9000-17000", "--tsv"],
+        &["apa", "chr1:9000-17000", "--tsv"],
+        &["splice-graph", "chr1:9000-17000", "--json"],
+    ];
+    for (name, options, _) in ARCHIVES {
+        let (old, new) = (
+            data(&format!("{name}.aie")),
+            scratch.0.join(format!("{name}.aie")),
+        );
+        ingest(options, 4, &new);
+        for query in queries {
+            // Cells are numbered differently, which shows in the order of the rows only.
+            let [a, b] = [&old, &new].map(|archive| {
+                let output = run(aie(4).arg("query").arg(archive).args(query)).stdout;
+                let text = String::from_utf8(output).unwrap();
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                lines.sort_unstable();
+                lines
+            });
+            assert!(a.len() > 1, "{name} {query:?} found nothing");
+            assert_eq!(a, b, "{name} {query:?}");
+        }
+        let cells = run(aie(4).arg("query").arg(&new).args(queries[0])).stdout;
+        let listed = std::fs::read_to_string(data("barcodes.tsv")).unwrap();
+        let listed: Vec<&str> = listed.lines().collect();
+        for row in String::from_utf8(cells).unwrap().lines().skip(1) {
+            let barcode = row.split('\t').next().unwrap();
+            assert!(listed.contains(&barcode), "{name} names a cell {barcode}");
+            assert_eq!(barcode.contains(['_', '-']), name == "text");
+        }
+    }
+}
+
+#[test]
+fn archive_bytes_do_not_depend_on_the_number_of_threads() {
+    let scratch = Scratch::new("threads");
+    for (name, options, _) in ARCHIVES {
+        let bytes = [1, 3, 16].map(|threads| {
+            let out = scratch.0.join(format!("{name}-{threads}.aie"));
+            ingest(options, threads, &out);
+            std::fs::read(out).unwrap()
+        });
+        assert!(bytes[0] == bytes[1] && bytes[1] == bytes[2], "{name}");
+    }
+}
+
+#[test]
+fn sizes_are_reported_for_every_archive() {
+    let scratch = Scratch::new("sizes");
+    for (name, options, _) in ARCHIVES {
+        let new = scratch.0.join(format!("{name}.aie"));
+        ingest(options, 4, &new);
+        for (archive, column) in [(data(&format!("{name}.aie")), "rep.pos"), (new, "span")] {
+            let dump = scratch.0.join("dump");
+            let output = run(aie(2)
+                .args(["dev", "debug"])
+                .arg(&archive)
+                .arg("--dump-dir")
+                .arg(&dump));
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains(column) && text.contains("umi.hybrid") | text.contains("edges"));
+            assert!(dump.join("section.cellofclass.bin").exists());
+        }
+    }
+}
+
+#[test]
+fn molecule_bam_carries_all_that_counting_needs() {
+    let scratch = Scratch::new("molecules");
+    let index = scratch.0.join("genome.fai");
+    let lengths = [
+        ("chr1", 200_000),
+        ("chr2", 120_000),
+        ("chrM", 16_000),
+        ("scaffold_1", 9_000),
+    ];
+    let rows = lengths.map(|(name, length)| format!("{name}\t{length}\t0\t60\t61\n"));
+    std::fs::write(&index, rows.concat()).unwrap();
+    for (name, options, results) in ARCHIVES {
+        let new = scratch.0.join(format!("{name}.aie"));
+        ingest(options, 4, &new);
+        for (i, archive) in [data(&format!("{name}.aie")), new].iter().enumerate() {
+            let bam = scratch.0.join(format!("{name}{i}.bam"));
+            run(aie(4)
+                .arg("export-molecule-bam")
+                .arg(archive)
+                .arg("--fai")
+                .arg(&index)
+                .arg("--out")
+                .arg(&bam));
+            let counted = matrices(&["--from-molecule-bam"], &bam, &scratch);
+            assert!(counted == expected(results), "{archive:?}");
+        }
+    }
+}
+
+/// Checksums prove that an archive is what its writer wrote. The doctor also checks that this
+/// makes sense, which is tested by changing the contents and signing the result properly.
+#[test]
+fn doctor_notices_contents_that_contradict_each_other() {
+    let scratch = Scratch::new("doctor");
+    let (_, options, _) = ARCHIVES[1];
+    let archive = scratch.0.join("good.aie");
+    ingest(options, 4, &archive);
+    let sections = read_sections(&archive).unwrap();
+    let rewritten = |change: &dyn Fn(&str, &mut Vec<u8>)| {
+        let path = scratch.0.join("changed.aie");
+        let mut writer = SectionWriter::create(&path, 3).unwrap();
+        for (name, raw) in &sections {
+            let mut raw = raw.clone();
+            change(name, &mut raw);
+            writer.section(name, &raw).unwrap();
+        }
+        writer.finish().unwrap();
+        doctor(&path)
+    };
+    assert!(rewritten(&|_, _| ()), "an unchanged copy is fine");
+
+    // Single wrong bits. Other sections hold values that nothing else in an archive repeats, such
+    // as barcodes, so that a change there makes another archive and not a contradictory one.
+    let bound = [
+        "chains",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "index.chunks",
+        "index.access",
+        "index.tail",
+    ];
+    for name in bound.into_iter().chain(["index.jpost"]) {
+        let (_, raw) = sections.iter().find(|(n, _)| n == name).unwrap();
+        for i in 0..8 {
+            let at = raw.len() * i / 8;
+            let accepted = rewritten(&|n, raw| {
+                if n == name {
+                    raw[at] ^= 1 << i;
+                }
+            });
+            assert!(!accepted, "bit {i} of byte {at} in {name}");
+        }
+    }
+}

@@ -8,8 +8,9 @@
 //! observed state transitions (including an explicit annotation-order tie-break artifact) and
 //! deliberately do not claim unique minimal counterfactual attribution.
 
-use super::{decode_chunk, StreamingReplayArchive};
-use crate::rows::{Extracted, MolRec, PatAlt, Row, SAME_SHAPE};
+use super::StreamingReplayArchive;
+use crate::rows::{Dictionary, Extracted, PatAlt, Row, SAME_SHAPE};
+use crate::shapes::ChunkRecords;
 use anno::assign::SoloStrand;
 use anyhow::{bail, Context, Result};
 use evidence_io::{Block, Junction, Placement, Strand};
@@ -24,7 +25,9 @@ use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const REPORT_SCHEMA: &str = "gravlax.annotation-comparison.v1";
+/// Version 2 describes changed rows by their aligned blocks. Version 1 named entries of the archive's
+/// shape and pattern dictionaries, which readers of the report could not look up.
+pub const REPORT_SCHEMA: &str = "gravlax.annotation-comparison.v2";
 
 /// How stable annotation identifiers are joined across the two sides.  No gene-symbol join is
 /// performed.  `Unversioned` removes exactly one terminal `.<digits>` suffix and rejects any
@@ -182,8 +185,10 @@ pub struct RowTransition {
     pub chrom: String,
     pub pos: u32,
     pub strand_reverse: bool,
-    pub shape: u32,
-    pub pattern: Option<u32>,
+    /// Genomic start and end of each aligned block of this placement.
+    pub blocks: Vec<(u32, u32)>,
+    /// Number of placements of a multimapped read, this one included.
+    pub alternatives: Option<u32>,
     pub weight: u32,
     pub before_candidates: Vec<GeneIdentity>,
     pub after_candidates: Vec<GeneIdentity>,
@@ -239,7 +244,7 @@ pub struct MoleculeWitness {
 pub struct AnnotationComparison {
     pub schema: String,
     pub archive_identity: ArchiveIdentity,
-    /// Human-readable 16-base cell barcodes in archive dictionary order. Numeric `cell` fields
+    /// Human-readable cell barcodes in archive dictionary order. Numeric `cell` fields
     /// throughout the report are indexes into this vector.
     pub cell_barcodes: Vec<String>,
     pub gene_key_policy: GeneKeyPolicy,
@@ -403,7 +408,7 @@ struct BatchPart {
 }
 
 struct PairClassifier<'a> {
-    x: &'a Extracted,
+    dictionary: Dictionary<'a>,
     before: &'a anno::Annotation,
     after: &'a anno::Annotation,
     before_chrom: Vec<Option<u32>>,
@@ -420,7 +425,8 @@ struct PairClassifier<'a> {
 
 impl<'a> PairClassifier<'a> {
     fn new(
-        x: &'a Extracted,
+        x: &Extracted,
+        dictionary: Dictionary<'a>,
         before: &'a anno::Annotation,
         after: &'a anno::Annotation,
         strand: SoloStrand,
@@ -436,7 +442,7 @@ impl<'a> PairClassifier<'a> {
             .map(|name| after.chrom_ids.get(name).copied())
             .collect();
         Self {
-            x,
+            dictionary,
             before,
             after,
             before_chrom,
@@ -470,7 +476,7 @@ impl<'a> PairClassifier<'a> {
             if bc.is_none() && ac.is_none() {
                 return Ok(());
             }
-            let shape = self.x.shapes.get(row.shape as usize).with_context(|| {
+            let shape = self.dictionary.shapes.get(row.shape as usize).with_context(|| {
                 format!("row shape {} is outside the shape dictionary", row.shape)
             })?;
             placement_into_checked(
@@ -502,7 +508,7 @@ impl<'a> PairClassifier<'a> {
                 );
             }
         } else {
-            let pattern = self.x.patterns.get(row.pattern as usize).with_context(|| {
+            let pattern = self.dictionary.patterns.get(row.pattern as usize).with_context(|| {
                 format!(
                     "row pattern {} is outside the pattern dictionary",
                     row.pattern
@@ -537,7 +543,7 @@ impl<'a> PairClassifier<'a> {
         } else {
             alt.shape
         };
-        let shape = self.x.shapes.get(shape_id as usize).with_context(|| {
+        let shape = self.dictionary.shapes.get(shape_id as usize).with_context(|| {
             format!("alternative shape {shape_id} is outside the shape dictionary")
         })?;
         placement_into_checked(
@@ -652,30 +658,21 @@ fn compare_stream(
     let batch_size = rayon::current_num_threads().max(1) * 2;
     for (batch_no, batch) in stream.chunks.chunks(batch_size).enumerate() {
         let first = batch_no * batch_size;
-        let decoded: Vec<Vec<MolRec>> = batch
-            .par_iter()
-            .enumerate()
-            .map(|(j, info)| {
-                let i = first + j;
-                let (compressed, raw_len) = stream.reader.read_compressed_at(&format!("c{i}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                decode_chunk(&raw, info, Some(&stream.cell_of_class), &stream.rans_tables)
-            })
-            .collect::<Result<_>>()?;
+        let decoded = stream.read(first, batch)?;
         decoded_molecules = decoded_molecules
-            .checked_add(decoded.iter().map(Vec::len).sum::<usize>())
+            .checked_add(decoded.iter().map(|chunk| chunk.mols.len()).sum::<usize>())
             .context("decoded molecule count overflow")?;
 
         let parts: Vec<BatchPart> = decoded
             .par_iter()
             .enumerate()
-            .map(|(j, mols)| {
+            .map(|(j, chunk)| {
                 classify_chunk(
                     &stream.x,
                     before,
                     after,
                     gene_keys,
-                    mols,
+                    chunk,
                     chunk_ordinals[first + j],
                     options,
                 )
@@ -727,7 +724,7 @@ fn compare_stream(
     }
     build_report(
         &stream.x,
-        &stream.cell_of_class,
+        stream.cell_of_class(),
         gene_keys,
         before_tuples,
         after_tuples,
@@ -745,13 +742,15 @@ fn classify_chunk(
     before: &anno::Annotation,
     after: &anno::Annotation,
     gene_keys: &ComparisonGeneKeys,
-    mols: &[MolRec],
+    chunk: &ChunkRecords,
     ordinal_base: u64,
     options: CompareOptions,
 ) -> Result<BatchPart> {
-    let mut classifier = PairClassifier::new(x, before, after, options.solo_strand);
+    let dictionary = chunk.dictionary();
+    let mut classifier =
+        PairClassifier::new(x, dictionary, before, after, options.solo_strand);
     let mut part = BatchPart::default();
-    for (molecule_offset, mol) in mols.iter().enumerate() {
+    for (molecule_offset, mol) in chunk.mols.iter().enumerate() {
         if mol.umi_class >= x.n_classes {
             bail!(
                 "molecule references class {} beyond {} classes",
@@ -827,14 +826,21 @@ fn classify_chunk(
                     .cloned()
                     .unwrap_or_else(|| format!("#{}", row.chrom));
                 if changed_rows.len() < options.max_row_transitions_per_molecule {
+                    // The classifier has resolved both ids already.
+                    let blocks = &dictionary.shapes[row.shape as usize].blocks;
+                    let alternatives = (row.pattern != u32::MAX)
+                        .then(|| dictionary.patterns[row.pattern as usize].len() as u32);
                     changed_rows.push(RowTransition {
                         row_index,
                         kind,
                         chrom,
                         pos: row.pos,
                         strand_reverse: row.strand_rev,
-                        shape: row.shape,
-                        pattern: (row.pattern != u32::MAX).then_some(row.pattern),
+                        blocks: blocks
+                            .iter()
+                            .map(|&(offset, len)| (row.pos + offset, row.pos + offset + len))
+                            .collect(),
+                        alternatives,
                         weight: row.weight,
                         before_candidates,
                         after_candidates,
@@ -1020,6 +1026,7 @@ struct SideCollapse {
 fn collapse_side(
     x: &Extracted,
     class_cells: &[u32],
+    umi_links: &[(u32, u32)],
     gene_keys: &GeneKeyIndex,
     mut tuples: Vec<AssignmentTuple>,
 ) -> Result<SideCollapse> {
@@ -1072,7 +1079,7 @@ fn collapse_side(
     }
 
     let mut adjacency = vec![Vec::<u32>::new(); x.n_classes as usize];
-    for &(a, b) in &x.edges {
+    for &(a, b) in umi_links {
         if a >= x.n_classes || b >= x.n_classes {
             bail!(
                 "UMI edge ({a}, {b}) references a class beyond {}",
@@ -1229,8 +1236,9 @@ fn build_report(
     archive_identity: ArchiveIdentity,
     options: CompareOptions,
 ) -> Result<AnnotationComparison> {
-    let before = collapse_side(x, class_cells, &gene_keys.before, before_tuples)?;
-    let after = collapse_side(x, class_cells, &gene_keys.after, after_tuples)?;
+    let links = x.umi_links(class_cells);
+    let before = collapse_side(x, class_cells, &links, &gene_keys.before, before_tuples)?;
+    let after = collapse_side(x, class_cells, &links, &gene_keys.after, after_tuples)?;
 
     let mut all_count_keys = BTreeSet::new();
     all_count_keys.extend(before.counts.keys().cloned());
@@ -1406,14 +1414,7 @@ fn build_report(
     Ok(AnnotationComparison {
         schema: REPORT_SCHEMA.to_string(),
         archive_identity,
-        cell_barcodes: x
-            .cells
-            .iter()
-            .map(|packed| {
-                String::from_utf8(evidence_io::umi::unpack(*packed, 16))
-                    .context("archive cell barcode was not valid ASCII")
-            })
-            .collect::<Result<Vec<_>>>()?,
+        cell_barcodes: x.barcodes().names().collect(),
         gene_key_policy: options.gene_key_policy,
         exactness: ExactnessBoundary {
             final_count_deltas_are_exact: true,
@@ -1508,7 +1509,7 @@ fn publish_json_noclobber(output: &Path, report: &AnnotationComparison) -> Resul
 mod tests {
     use super::*;
     use crate::archivecmd::write_archive;
-    use crate::rows::{replay_rows_stranded, MolChain};
+    use crate::rows::{replay_rows_stranded, MolChain, MolRec};
     use evidence_io::archive::Shape;
     use smallvec::smallvec;
     use std::path::PathBuf;
@@ -1797,6 +1798,34 @@ mod tests {
                 assert_eq!(lr.causes, rr.causes);
             }
         }
+    }
+
+    /// Archives keep UMI neighbours as global pairs or per cell; the comparison must correct UMIs
+    /// either way.
+    #[test]
+    fn umi_correction_does_not_depend_on_how_the_archive_keeps_neighbours() {
+        use crate::umicodec::{CellBlocks, HybridEncoder, HybridUmiStore, UmiEdgeScope};
+        let dir = TestDir::new("hybrid-links");
+        let a = annotation(&dir, "a.gtf", &exon("chr1", 101, 180, "GA.1", "TA"));
+        let b = annotation(&dir, "b.gtf", &exon("chr1", 101, 180, "GB.7", "TB"));
+        let mols = vec![molecule(0, 100, 3), molecule(1, 100, 1), molecule(2, 100, 1)];
+        let pairs = extracted(mols.clone(), vec![(0, 1)], 3);
+        // The last class is the padding of `write_test_archive`.
+        let umis = [0b0000, 0b0001, 0b1010, 0b1111_1111];
+        let mut cells = CellBlocks::default();
+        let encoder = HybridEncoder::new(8, 1, UmiEdgeScope::All).unwrap();
+        encoder.cell(&umis, |_, _| true, &mut cells);
+        let section = encoder.assemble(cells.iter(), Vec::new());
+        let store = HybridUmiStore::decode(&section.bytes, 1, &[0; 4]).unwrap();
+        let per_cell = Extracted { umi_hybrid: Some(store), ..extracted(mols, vec![], 3) };
+
+        let [expected, mut found] = [("pairs", &pairs), ("cells", &per_cell)].map(|(name, x)| {
+            let archive = write_test_archive(&dir, name, x, 500);
+            compare_archive(&archive, &a, &b, CompareOptions::default()).unwrap()
+        });
+        assert_eq!((found.before.final_gene_umis, found.after.final_gene_umis), (2, 2));
+        found.archive_identity = expected.archive_identity.clone();
+        assert_eq!(found, expected);
     }
 
     #[test]

@@ -5,11 +5,13 @@
 //! archive evidence unit" rather than biological absence.
 
 use super::{
-    load_query_scope, read_junction_metadata, region_selects_chunk, uniform_query_context,
-    unpack_cell_bytes, write_uniform_bundle_output, QueryAggregation, QueryScopeArgs,
+    load_query_scope, region_selects_chunk, uniform_query_context,
+    write_uniform_bundle_output, QueryAggregation, QueryScopeArgs,
     UniformQueryOutputArgs,
 };
-use crate::archivecmd::{decode_chunk, ChunkInfo, LazyArchive};
+use crate::archivecmd::{ChunkInfo, LazyArchive};
+use crate::barcodes::Barcodes;
+use crate::shapes::ChunkRecords;
 use crate::rows::{MolRec, PatAlt, SAME_SHAPE};
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
@@ -788,8 +790,6 @@ struct ScanRequest<'a> {
     candidate_classes: Option<&'a FxHashSet<u32>>,
     region_match: RegionMatchArg,
     placements: PlacementScopeArg,
-    shapes: &'a [Shape],
-    patterns: Option<&'a [Vec<PatAlt>]>,
     terminal: &'a TerminalEvidence,
     max_records: usize,
     scope: &'a super::QueryScope,
@@ -802,21 +802,15 @@ fn scan_records(la: &mut LazyArchive, request: &ScanRequest<'_>) -> Result<Vec<R
     let decode_window = rayon::current_num_threads().saturating_mul(2).max(1);
     let mut hits = Vec::new();
     for selected_window in request.selected_chunks.chunks(decode_window) {
-        let decoded_chunks: Vec<(usize, Vec<MolRec>)> = {
-            let (reader, tables) = la.reader_and_tables();
-            let reader = &*reader;
+        let alternatives = request.placements == PlacementScopeArg::All;
+        let decoded_chunks: Vec<(usize, ChunkRecords)> = {
+            let reader = la.chunks(alternatives)?;
             selected_window
                 .par_iter()
-                .map(|&chunk_index| -> Result<(usize, Vec<MolRec>)> {
-                    let (compressed, raw_len) =
-                        reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                    let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                    let molecules = decode_chunk(&raw, &request.chunks[chunk_index], None, tables)?;
-                    Ok((chunk_index, molecules))
-                })
+                .map(|&index| Ok((index, reader.read(index, &request.chunks[index])?)))
                 .collect::<Result<_>>()?
         };
-        for (chunk_index, molecules) in decoded_chunks {
+        for (chunk_index, ChunkRecords { mols: molecules, shapes, patterns }) in decoded_chunks {
             let tails = request.terminal.read_chunk(
                 la,
                 chunk_index,
@@ -835,8 +829,8 @@ fn scan_records(la: &mut LazyArchive, request: &ScanRequest<'_>) -> Result<Vec<R
                 predicates: request.predicates,
                 region_match: request.region_match,
                 placements: request.placements,
-                shapes: request.shapes,
-                patterns: request.patterns,
+                shapes: &shapes,
+                patterns: alternatives.then_some(patterns.as_slice()),
             };
             let mut compiled = engine::CompiledMatcher::new(&matcher);
             if request.scope.selected.is_some() {
@@ -1006,7 +1000,7 @@ fn route_universe(
                 .map(|(index, _)| index)
                 .collect(),
             PredicateKind::Junction => {
-                let metadata = read_junction_metadata(la)?;
+                let metadata = la.junction_postings()?;
                 metadata
                     .iter()
                     .find(|row| {
@@ -1160,7 +1154,7 @@ struct PatternRow {
 fn aggregate_patterns(
     units: &[EvaluatedUnit],
     scope: &super::QueryScope,
-    cell_dictionary: &[u32],
+    cell_dictionary: &Barcodes,
     max_rows: usize,
 ) -> Result<Vec<PatternRow>> {
     let mut aggregates: BTreeMap<(String, u64, u64, TruthValue), PatternAggregate> =
@@ -1168,10 +1162,7 @@ fn aggregate_patterns(
     for unit in units.iter().filter(|unit| scope.includes(unit.cell)) {
         let entity = match scope.aggregation {
             QueryAggregation::Cell => {
-                let barcode = unpack_cell_bytes(cell_dictionary[unit.cell as usize]);
-                std::str::from_utf8(&barcode)
-                    .expect("packed archive barcode decodes to ASCII")
-                    .to_owned()
+                cell_dictionary.name(unit.cell)
             }
             QueryAggregation::Group => match scope.group_of.get(&unit.cell) {
                 Some(group) => scope.group_names[*group as usize].clone(),
@@ -1338,10 +1329,6 @@ pub(super) fn run(context: RunContext<'_>, args: Args) -> Result<()> {
         return Ok(());
     }
     let global_offsets = global_record_offsets(chunks)?;
-    let shapes = la.shapes()?;
-    let patterns = (args.placements == PlacementScopeArg::All)
-        .then(|| la.patterns())
-        .transpose()?;
     let candidate_scan = ScanRequest {
         chunks,
         selected_chunks: &selected_chunks,
@@ -1350,8 +1337,6 @@ pub(super) fn run(context: RunContext<'_>, args: Args) -> Result<()> {
         candidate_classes: None,
         region_match: args.region_match,
         placements: args.placements,
-        shapes: &shapes,
-        patterns: patterns.as_deref().map(Vec::as_slice),
         terminal: &terminal,
         max_records: args.max_evidence_records,
         scope: &scope,
@@ -1395,8 +1380,6 @@ pub(super) fn run(context: RunContext<'_>, args: Args) -> Result<()> {
                     candidate_classes: Some(&classes),
                     region_match: args.region_match,
                     placements: args.placements,
-                    shapes: &shapes,
-                    patterns: patterns.as_deref().map(Vec::as_slice),
                     terminal: &terminal,
                     max_records: args
                         .max_evidence_records
@@ -1422,10 +1405,10 @@ pub(super) fn run(context: RunContext<'_>, args: Args) -> Result<()> {
         }
     };
     units.retain(|unit| scope.includes(unit.cell));
-    let cell_dictionary = la.cells()?.to_vec();
+    let cell_dictionary = la.cells()?.clone();
     units.sort_unstable_by_key(|unit| {
         (
-            cell_dictionary[unit.cell as usize],
+            cell_dictionary.get(unit.cell),
             unit.class,
             unit.global_record.unwrap_or_default(),
         )
@@ -1677,16 +1660,14 @@ pub(super) fn run(context: RunContext<'_>, args: Args) -> Result<()> {
                 Some(&membership_selection),
                 |rows| {
                     for unit in &units {
-                        let barcode = unpack_cell_bytes(cell_dictionary[unit.cell as usize]);
-                        let barcode = std::str::from_utf8(&barcode)
-                            .expect("packed archive barcode decodes to ASCII");
+                        let barcode = cell_dictionary.text(unit.cell);
                         rows.write_row_with(|row| {
                             row.uint64(unit.cell as u64)?;
                             row.string(&match unit.global_record {
                                 Some(record) => format!("record:{record}"),
                                 None => format!("umi-class:{}:{}", unit.cell, unit.class),
                             })?;
-                            row.string(barcode)?;
+                            row.string(&barcode)?;
                             row.uint64(unit.class as u64)?;
                             match unit.chunk {
                                 Some(value) => row.uint64(value as u64)?,
@@ -2020,7 +2001,7 @@ mod tests {
             archive_cells: 2,
             active: false,
         };
-        let error = aggregate_patterns(&units, &scope, &[0, 1], 1).unwrap_err();
+        let error = aggregate_patterns(&units, &scope, &Barcodes::new(vec![0, 1], None), 1).unwrap_err();
         assert!(error.to_string().contains("--max-pattern-rows 1"));
     }
 

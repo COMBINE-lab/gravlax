@@ -13,9 +13,11 @@ mod search;
 use locations::Locations;
 
 use crate::archivecmd::{
-    decode_chunk, read_chunk_index, remove_staging_if_owned, ChunkInfo, LazyArchive,
+    read_chunk_index, remove_staging_if_owned, ChunkInfo, JunctionPosting, LazyArchive,
 };
+use crate::barcodes::{Barcodes, CellKey};
 use crate::querycmd::{junction_counts_routed_with_shape_route, parse_locus, region_selects_chunk};
+use crate::shapes::ChunkRecords;
 use crate::shaperoute::{
     self, EncodedRouteBlock, EncodedShapeRoutes, RouteBlock, ShapeRouteBinding, SpanRoute,
 };
@@ -112,9 +114,10 @@ enum What {
         /// match exactly, but reference-sequence identity then cannot be proven.
         #[arg(long)]
         allow_unstamped: bool,
-        /// Derive source-root-bound exact intron-span routes from each archive's shape dictionary.
-        /// Molecule chunks remain authoritative; collections built without this flag retain the
-        /// exact full-shape fallback.
+        /// Derive source-root-bound exact intron-span routes from the shape dictionary of each
+        /// archive that has one. Archives of the native layout need no routes: their splice-chain
+        /// dictionary is small. Molecule chunks remain authoritative; collections built without
+        /// this flag retain the exact full-shape fallback.
         #[arg(long)]
         shape_routes: bool,
         /// Emit one versioned JSON object with exact source-I/O accounting.
@@ -288,15 +291,6 @@ struct Collection {
 }
 
 #[derive(Clone, Debug)]
-struct LocalJunction {
-    chrom: u32,
-    donor: u32,
-    acceptor: u32,
-    supporting_children: u64,
-    posts: Vec<u32>,
-}
-
-#[derive(Clone, Debug)]
 struct LocalArchive {
     entry: ArchiveEntry,
     source_io: SourceIo,
@@ -304,7 +298,7 @@ struct LocalArchive {
     genome_digest: Option<String>,
     chroms: Vec<String>,
     chroms_digest: String,
-    junctions: Vec<LocalJunction>,
+    junctions: Vec<JunctionPosting>,
     shape_routes: Option<LocalShapeRoutes>,
 }
 
@@ -2504,79 +2498,6 @@ fn parse_source_digest(value: &str) -> Result<(String, String)> {
     Ok((id.to_owned(), digest.to_ascii_lowercase()))
 }
 
-fn parse_local_junctions(
-    archive: &mut LazyArchive,
-    chunks: &[IndexedChunk],
-) -> Result<Vec<LocalJunction>> {
-    let catalogue = archive.reader().read("index.junctions")?;
-    let postings = archive.reader().read("index.jpost")?;
-    let mut coordinates = Cursor::new(&catalogue);
-    let mut rows = Vec::new();
-    let (mut last_chrom, mut last_donor) = (u32::MAX, 0u32);
-    while !coordinates.is_empty() {
-        let chrom = decode_u32(&mut coordinates, "junction chromosome")?;
-        if chrom != last_chrom {
-            last_chrom = chrom;
-            last_donor = 0;
-        }
-        let donor = last_donor
-            .checked_add(decode_u32(&mut coordinates, "junction donor delta")?)
-            .context("junction donor overflow")?;
-        last_donor = donor;
-        let acceptor = donor
-            .checked_add(decode_u32(&mut coordinates, "junction span")?)
-            .context("junction acceptor overflow")?;
-        rows.push(LocalJunction {
-            chrom,
-            donor,
-            acceptor,
-            supporting_children: 0,
-            posts: Vec::new(),
-        });
-    }
-    if rows.windows(2).any(|pair| {
-        (pair[0].chrom, pair[0].donor, pair[0].acceptor)
-            >= (pair[1].chrom, pair[1].donor, pair[1].acceptor)
-    }) {
-        bail!("archive junction catalogue is not strictly coordinate-sorted");
-    }
-    let mut posting_cursor = Cursor::new(&postings);
-    for row in &mut rows {
-        row.supporting_children = posting_cursor.varint()?;
-        let n = checked_usize(posting_cursor.varint()?, "junction posting count")?;
-        if n > chunks.len() || n > postings.len().saturating_sub(posting_cursor.position()) {
-            bail!("junction posting count exceeds chunk or payload bounds");
-        }
-        let mut last = 0u32;
-        let mut previous = None;
-        row.posts.reserve(n);
-        for _ in 0..n {
-            last = last
-                .checked_add(decode_u32(&mut posting_cursor, "junction posting delta")?)
-                .context("junction posting overflow")?;
-            if previous.is_some_and(|value| last <= value) {
-                bail!("junction postings are not strictly chunk-sorted");
-            }
-            let chunk = chunks
-                .get(last as usize)
-                .with_context(|| format!("junction posting references missing chunk {last}"))?;
-            if chunk.info.chrom != row.chrom {
-                bail!(
-                    "junction posting references chromosome {} chunk for chromosome {} junction",
-                    chunk.info.chrom,
-                    row.chrom
-                );
-            }
-            row.posts.push(last);
-            previous = Some(last);
-        }
-    }
-    if !posting_cursor.is_empty() {
-        bail!("junction postings contain more rows than the catalogue");
-    }
-    Ok(rows)
-}
-
 fn load_local_archive(
     id: String,
     path: PathBuf,
@@ -2589,6 +2510,7 @@ fn load_local_archive(
     let before = stat_identity(&canonical)?;
     let mut archive = LazyArchive::open(&canonical)
         .with_context(|| format!("opening sample {id} archive {}", canonical.display()))?;
+    let build_shape_routes = build_shape_routes && !archive.is_native();
     let chroms = archive.chrom_names.clone();
     let chroms_digest = archive.chrom_digest.clone();
     let genome_algo = archive.genome_sig.as_ref().map(|sig| sig.algo.clone());
@@ -2625,7 +2547,7 @@ fn load_local_archive(
             chunk.info.chrom
         );
     }
-    let junctions = parse_local_junctions(&mut archive, &chunks)?;
+    let junctions = archive.junction_postings()?;
     if let Some(row) = junctions
         .iter()
         .find(|row| row.chrom as usize >= chroms.len())
@@ -2729,17 +2651,16 @@ fn load_local_archive(
         bail!("sample {id} archive changed while the collection index was being built");
     }
     validate_identity(&identity, &id, true)?;
-    let mut sections_read: Vec<String> = [
-        "chroms",
-        "index.chunks",
-        "index.jpost",
-        "index.junctions",
-        "meta",
-        "rans.tables",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    let layout_sections = if archive.is_native() {
+        ["chains", "models"]
+    } else {
+        ["index.junctions", "rans.tables"]
+    };
+    let mut sections_read: Vec<String> = ["chroms", "index.chunks", "index.jpost", "meta"]
+        .into_iter()
+        .chain(layout_sections)
+        .map(str::to_owned)
+        .collect();
     if build_shape_routes {
         sections_read.push("shapes".to_owned());
     }
@@ -3621,9 +3542,12 @@ fn chrom_id(collection: &Collection, chrom: &str) -> Result<u32> {
         .with_context(|| format!("unknown chromosome {chrom}"))
 }
 
-fn unpack_barcode(packed: u32) -> String {
-    String::from_utf8(evidence_io::umi::unpack(packed, 16))
-        .expect("packed barcode always decodes as ASCII")
+/// The barcode of a cell that a source archive named.
+fn cell_name(cells: &Barcodes, cell: u32) -> Result<String> {
+    if cell as usize >= cells.len() {
+        bail!("cell id {cell} is outside the barcode dictionary");
+    }
+    Ok(cells.name(cell))
 }
 
 type CountSummary = (usize, usize, Vec<(String, usize)>);
@@ -3648,13 +3572,7 @@ fn summarize_counts(
     let rows = cells
         .into_iter()
         .take(limit)
-        .map(|(cell, count)| {
-            let packed = dictionary
-                .get(cell as usize)
-                .copied()
-                .with_context(|| format!("cell id {cell} is outside the barcode dictionary"))?;
-            Ok((unpack_barcode(packed), count))
-        })
+        .map(|(cell, count)| Ok((cell_name(dictionary, cell)?, count)))
         .collect::<Result<_>>()?;
     Ok((umis, per_cell.len(), rows))
 }
@@ -4037,16 +3955,11 @@ fn region_counts_routed(
     let mut per_cell: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
     let mut molecules = 0u64;
     for chunk in selected {
-        let decoded = {
-            let (reader, tables) = archive.reader_and_tables();
-            let (compressed, raw_len) = reader.read_compressed_at(&format!("c{chunk}"))?;
-            let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-            decode_chunk(&raw, &chunks[*chunk as usize], None, tables)?
-        };
+        let decoded = archive.identities(*chunk as usize, &chunks[*chunk as usize])?;
         let classes: Vec<u32> = decoded
             .iter()
-            .filter(|molecule| molecule.anchor() >= start && molecule.anchor() < end)
-            .map(|molecule| molecule.umi_class)
+            .filter(|molecule| molecule.anchor >= start && molecule.anchor < end)
+            .map(|molecule| molecule.class)
             .collect();
         molecules = molecules
             .checked_add(classes.len() as u64)
@@ -4420,7 +4333,7 @@ fn run_region_query(
     let planning_seconds = planning_started.elapsed().as_secs_f64();
     let execution_started = std::time::Instant::now();
     let computed: Vec<SampleCounts> = routed
-        .iter()
+        .par_iter()
         .map(|&archive_index| -> Result<SampleCounts> {
             let entry = &collection.archives[archive_index];
             let bytes = planned_bytes(entry, &routes[archive_index])?;
@@ -4657,7 +4570,6 @@ fn jset_class_masks_routed(
     if use_shape_routes != routed_n_shapes.is_some() {
         bail!("junction-set shape-route plan is internally inconsistent");
     }
-    let shapes = (!use_shape_routes).then(|| archive.shapes()).transpose()?;
     let mut chunk_wanted: Vec<FxHashMap<(u32, u32), u8>> =
         (0..chunks.len()).map(|_| FxHashMap::default()).collect();
     let mut chunk_components: Vec<Vec<usize>> = (0..chunks.len()).map(|_| Vec::new()).collect();
@@ -4683,15 +4595,16 @@ fn jset_class_masks_routed(
         .filter_map(|(index, wanted)| (!wanted.is_empty()).then_some(index))
         .collect();
     let hits: Vec<Vec<(u32, u8)>> = {
-        let (reader, tables) = archive.reader_and_tables();
-        let reader = &*reader;
+        let reader = if use_shape_routes {
+            archive.chunks_by_shape_id()?
+        } else {
+            archive.chunks(false)?
+        };
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<(u32, u8)>> {
-                let (compressed, raw_len) =
-                    reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                let molecules = decode_chunk(&raw, &chunks[chunk_index], None, tables)?;
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(chunk_index, &chunks[chunk_index])?;
                 let wanted = &chunk_wanted[chunk_index];
                 let mut chunk_hits = Vec::new();
                 for molecule in &molecules {
@@ -4721,8 +4634,6 @@ fn jset_class_masks_routed(
                             }
                         } else {
                             let shape = shapes
-                                .as_ref()
-                                .expect("fallback mode loads shapes")
                                 .get(shape as usize)
                                 .with_context(|| {
                                     format!("molecule references missing shape {shape}")
@@ -5205,12 +5116,7 @@ fn run_jset_query(args: JsetQueryRun) -> Result<()> {
             let top_cells = cells
                 .iter()
                 .take(limit)
-                .map(|(cell, counts)| {
-                    let packed = dictionary.get(*cell as usize).copied().with_context(|| {
-                        format!("cell id {cell} is outside the barcode dictionary")
-                    })?;
-                    Ok((unpack_barcode(packed), *counts))
-                })
+                .map(|(cell, counts)| Ok((cell_name(dictionary, *cell)?, *counts)))
                 .collect::<Result<_>>()?;
             let actual_bytes = archive.reader().bytes_read();
             Ok(SampleJset {
@@ -6616,7 +6522,15 @@ mod tests {
         }
     }
 
+    /// An archive that version 0.2.3 wrote, holding the evidence of [`native_archive_fixture`].
     fn scientific_archive_fixture() -> PathBuf {
+        let path = test_path("scientific-routes", "aie");
+        let bytes = include_bytes!("../tests/data/routes-0.2.3.aie");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn native_archive_fixture() -> PathBuf {
         use crate::rows::{Extracted, MolChain, MolRec};
         use evidence_io::archive::Shape;
         use smallvec::smallvec;
@@ -6630,8 +6544,9 @@ mod tests {
             chains,
             mms,
         };
-        // Shape 0 exposes the same 10-base intron at donor offsets 10 and 25. This lets the
-        // fixture exercise both span-extreme representatives without making either one special.
+        // Shape 0 exposes the same 10-base intron at donor offsets 10 and 25, so reads starting
+        // at 85 and at 100 both span it. The older archive holds the two reads of class 1 as one
+        // chain, which its writer did not object to.
         let extracted = Extracted {
             cell_names: None,
             umi_hybrid: None,
@@ -6641,7 +6556,7 @@ mod tests {
                     1,
                     1,
                     false,
-                    smallvec![chain(2, smallvec![(85, 0), (100, 0)])],
+                    smallvec![chain(1, smallvec![(85, 0)]), chain(1, smallvec![(100, 0)])],
                     smallvec![],
                 ),
                 molecule(2, 2, true, smallvec![chain(1, smallvec![(100, 0)])], smallvec![]),
@@ -6671,7 +6586,7 @@ mod tests {
             n_classes: 6,
             chrom_names: vec!["chr1".into()],
         };
-        let path = test_path("scientific-routes", "aie");
+        let path = test_path("native-routes", "aie");
         crate::archivecmd::write_archive(&extracted, &path, 1, 100, None).unwrap();
         path
     }
@@ -7526,6 +7441,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback_masks, routed_masks);
+
+        // The same evidence in the native layout, which has no shape dictionary to route by.
+        let native_source = native_archive_fixture();
+        let mut native = LazyArchive::open(&native_source).unwrap();
+        assert!(native.is_native());
+        assert_eq!(read_chunk_index(native.reader()).unwrap(), chunks);
+        let native_point = junction_counts_routed_with_shape_route(
+            &mut native, &chunks, 0, 110, 120, 4, &posts, None,
+        )
+        .unwrap();
+        assert_eq!(native_point, routed_point);
+        let native_masks =
+            jset_class_masks_routed(&mut native, &chunks, &fallback_components, None).unwrap();
+        assert_eq!(native_masks, routed_masks);
+        assert!(jset_class_masks_routed(
+            &mut native,
+            &chunks,
+            &routed_components,
+            Some(derived.n_shapes),
+        )
+        .is_err());
+        std::fs::remove_file(native_source).unwrap();
         assert_eq!(routed_masks.0.get(&0), Some(&3));
         for class in [1, 2, 3] {
             assert_eq!(routed_masks.0.get(&class), Some(&1));

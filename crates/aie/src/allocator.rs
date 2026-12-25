@@ -13,6 +13,16 @@ pub(crate) const fn name() -> &'static str {
     }
 }
 
+/// Return freed memory to the system. glibc keeps most of what many threads have freed, so a stage
+/// with large buffers would otherwise raise the footprint of all later ones.
+pub(crate) fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
+    // SAFETY: trimming affects memory that is not allocated, and needs no arguments to be valid.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -3934,8 +3934,9 @@ fn collection_routes_exact_queries_and_guards_archive_identity() {
         uniform_junction["data"]["summary"]["planning"]["fallback_archives"],
         2
     );
+    // Routes accelerate archives with a shape dictionary; these have none.
     assert_eq!(
-        routed_uniform_junction["data"]["summary"]["planning"]["routed_archives"],
+        routed_uniform_junction["data"]["summary"]["planning"]["fallback_archives"],
         2
     );
     let uniform_samples = uniform_table(&uniform_junction, "samples");
@@ -4134,7 +4135,7 @@ fn collection_routes_exact_queries_and_guards_archive_identity() {
         "gravlax.collection.inspect.result.v1"
     );
     assert_eq!(uniform_table(&inspect, "archives").len(), 2);
-    assert!(!uniform_table(&inspect, "shape_route_blocks").is_empty());
+    assert!(uniform_table(&inspect, "shape_route_blocks").is_empty());
 
     let occupied = scratch.0.join("occupied-result.json");
     std::fs::write(&occupied, b"keep\n").unwrap();

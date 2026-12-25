@@ -1,7 +1,7 @@
 //! Experimental native geometry decoders. Outputs are NOT production archives.
 //! Preserve molecule order, shape IDs, MM evidence and all auxiliary sections.
 use crate::{
-    archivecmd::{self, ChunkInfo, Dicts},
+    archivecmd::{self, v2, ChunkInfo},
     rows::{MolChain, MolRec},
 };
 use anyhow::{bail, Context, Result};
@@ -491,13 +491,20 @@ fn entropy_decode(raw: &[u8]) -> Result<Vec<u8>> {
         _ => bail!("unknown entropy column codec"),
     }
 }
+/// Archive-wide state of the layout these experiments start from.
+struct Source<'a> {
+    tables: &'a [rans::Table],
+    shapes: &'a [Shape],
+    cell_of_class: &'a [u32],
+}
+
 // Directly decode unchanged identity/MM columns; never rebuild old rANS geometry.
 type Skeleton = (Vec<MolRec>, Vec<u32>, Vec<usize>);
-fn decode_skeleton(raw: &[u8], info: &ChunkInfo, d: &Dicts) -> Result<Skeleton> {
+fn decode_skeleton(raw: &[u8], info: &ChunkInfo, d: &Source<'_>) -> Result<Skeleton> {
     let s = unpack(raw, 10)?;
     let mut a = Cursor::new(&s[0]);
     let mut l = Cursor::new(&s[2]);
-    let ids = rans::decode_limited(&s[1], &d.rans_tables[0], info.n_mols as usize)?;
+    let ids = rans::decode_limited(&s[1], &d.tables[0], info.n_mols as usize)?;
     if ids.len() != info.n_mols as usize {
         bail!("identity count mismatch");
     }
@@ -513,8 +520,8 @@ fn decode_skeleton(raw: &[u8], info: &ChunkInfo, d: &Dicts) -> Result<Skeleton> 
     if nm > MAX_ITEMS {
         bail!("MM budget exceeded");
     }
-    let mp = rans::decode_limited(&s[6], &d.rans_tables[3], nm)?;
-    let mw = rans::decode_limited(&s[9], &d.rans_tables[4], nm)?;
+    let mp = rans::decode_limited(&s[6], &d.tables[3], nm)?;
+    let mw = rans::decode_limited(&s[9], &d.tables[4], nm)?;
     if mp.len() != nm || mw.len() != nm {
         bail!("MM cardinality mismatch");
     }
@@ -641,7 +648,7 @@ const VARIANTS: &[Variant] = &[
 fn encode(
     raw: &[u8],
     mols: &[MolRec],
-    d: &Dicts,
+    d: &Source<'_>,
     info: &ChunkInfo,
     v: Variant,
     level: i32,
@@ -655,7 +662,7 @@ fn encode(
     }
     let sk = skeleton(raw)?;
     let mut c = if v.mode == 1 {
-        encode_paths(mols, &d.shapes, info.bin_start, v.constrained)?
+        encode_paths(mols, d.shapes, info.bin_start, v.constrained)?
     } else {
         encode_shared(mols, info.bin_start, v.mode == 3, v.mode == 4)?
     };
@@ -673,7 +680,7 @@ fn encode(
 }
 fn decode(
     parts: &[Vec<u8>],
-    d: &Dicts,
+    d: &Source<'_>,
     info: &ChunkInfo,
     shapes: &ShapeMap,
     v: Variant,
@@ -684,7 +691,7 @@ fn decode(
         } else {
             pack(parts)
         };
-        return archivecmd::decode_chunk(&raw, info, Some(&d.cell_of_class), &d.rans_tables);
+        return v2::decode_chunk(&raw, info, Some(d.cell_of_class), d.tables);
     }
     let n = if v.mode == 1 { 8 } else { 6 };
     let mut all = match v.split {
@@ -735,7 +742,13 @@ pub fn run(args: Args) -> Result<()> {
     }
     let mut reader = SectionReader::open(&args.archive)?;
     reader.verify_all_payloads()?;
-    let d = archivecmd::read_dicts(&mut reader)?;
+    let dicts = archivecmd::read_dicts(&mut reader)?;
+    let all_shapes = dicts.v2()?.shapes();
+    let d = Source {
+        tables: &dicts.v2()?.tables,
+        shapes: &all_shapes,
+        cell_of_class: &dicts.cell_of_class,
+    };
     let infos = archivecmd::read_chunk_index(&mut reader)?;
     let shapes: ShapeMap = d
         .shapes
@@ -750,12 +763,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut originals = Vec::new();
     for (i, info) in infos.iter().enumerate() {
         let raw = reader.read(&format!("c{i}"))?;
-        originals.push(archivecmd::decode_chunk(
-            &raw,
-            info,
-            Some(&d.cell_of_class),
-            &d.rans_tables,
-        )?);
+        originals.push(v2::decode_chunk(&raw, info, Some(d.cell_of_class), d.tables)?);
         chunks.push(raw);
     }
     let mut geo = BTreeMap::new();
@@ -763,7 +771,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut entries = 0usize;
     let mut groups = 0usize;
     for mols in &originals {
-        groups += grouped(mols, &d.shapes)?
+        groups += grouped(mols, d.shapes)?
             .iter()
             .map(|g| g.len())
             .sum::<usize>();
@@ -876,7 +884,7 @@ pub fn run(args: Args) -> Result<()> {
                 }
             };
             let identities =
-                archivecmd::decode_chunk_identities(&identity_raw, info, &d.rans_tables)?;
+                v2::decode_chunk_identities(&identity_raw, info, d.tables)?;
             for (id, m) in identities.iter().zip(&originals[i]) {
                 if (id.class, id.anchor, id.reverse) != (m.umi_class, m.anchor(), m.strand_rev) {
                     bail!("identity projection differs");

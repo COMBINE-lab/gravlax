@@ -612,7 +612,7 @@ fn transform(
             let geometry = s[2].clone();
             geometry_decode(&geometry, info.n_mols as usize, tables, &mut s)?;
         } else {
-            let mols = crate::archivecmd::decode_chunk(raw, info, None, tables)?;
+            let mols = crate::archivecmd::v2::decode_chunk(raw, info, None, tables)?;
             s[2] = geometry_encode(&mols);
             for i in [4, 5, 6, 7, 8] {
                 s[i].clear();
@@ -669,6 +669,7 @@ pub fn run(args: Args) -> Result<()> {
     let identity = reader.content_commitment().map(|v| format!("{v:?}"));
     let bytes = std::fs::metadata(&args.archive)?.len();
     let dicts = crate::archivecmd::read_dicts(&mut reader)?;
+    let (tables, shapes) = (&dicts.v2()?.tables, dicts.v2()?.shapes());
     let chunks = crate::archivecmd::read_chunk_index(&mut reader)?;
     let mut totals = vec![0u64; VARIANTS.len()];
     let mut encode_times = vec![vec![0f64; args.repeats as usize]; VARIANTS.len()];
@@ -683,20 +684,16 @@ pub fn run(args: Args) -> Result<()> {
             .context("missing chunk")?
             .3;
         let raw = reader.read(&name)?;
-        let source = crate::archivecmd::decode_chunk(
-            &raw,
-            info,
-            Some(&dicts.cell_of_class),
-            &dicts.rans_tables,
-        )?;
+        let source =
+            crate::archivecmd::v2::decode_chunk(&raw, info, Some(&dicts.cell_of_class), tables)?;
         for (vi, &variant) in VARIANTS.iter().enumerate() {
             for rep in 0..args.repeats as usize {
                 let start = Instant::now();
                 let encoded = transform(
                     &raw,
                     info,
-                    &dicts.rans_tables,
-                    &dicts.shapes,
+                    tables,
+                    &shapes,
                     variant,
                     false,
                 )?;
@@ -713,17 +710,17 @@ pub fn run(args: Args) -> Result<()> {
                     transform(
                         &inflated,
                         info,
-                        &dicts.rans_tables,
-                        &dicts.shapes,
+                        tables,
+                        &shapes,
                         variant,
                         true,
                     )?
                 };
-                let decoded = crate::archivecmd::decode_chunk(
+                let decoded = crate::archivecmd::v2::decode_chunk(
                     &restored,
                     info,
                     Some(&dicts.cell_of_class),
-                    &dicts.rans_tables,
+                    tables,
                 )?;
                 decode_times[vi][rep] += start.elapsed().as_secs_f64();
                 if restored != raw || decoded != source {
@@ -733,15 +730,15 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     let mut shape_raw = Vec::new();
-    for shape in &dicts.shapes {
+    for shape in shapes.iter() {
         put_varint(&mut shape_raw, shape.blocks.len() as u64);
         for &(off, len) in &shape.blocks {
             put_varint(&mut shape_raw, off as u64);
             put_varint(&mut shape_raw, len as u64);
         }
     }
-    let factored = crate::shapecodec::encode(&dicts.shapes)?;
-    if crate::shapecodec::decode(&factored)? != dicts.shapes {
+    let factored = crate::shapecodec::encode(&shapes)?;
+    if crate::shapecodec::decode(&factored)? != *shapes {
         bail!("shape factoring changed geometry");
     }
     let median = |v: &[f64]| {

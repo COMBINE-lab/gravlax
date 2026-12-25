@@ -252,11 +252,10 @@ impl SectionWriter {
     }
 }
 
-/// One zstd frame, as sections store them.
+/// One zstd frame, as sections store them. Unlike a stream, a single call knows the input size, so
+/// the working memory fits the input; at high levels it would otherwise take tens of megabytes.
 pub fn compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
-    let mut enc = zstd::Encoder::new(Vec::new(), level)?;
-    enc.write_all(raw)?;
-    Ok(enc.finish()?)
+    Ok(zstd::bulk::compress(raw, level)?)
 }
 
 /// Inverse of `compress`, verifying the expected length.
@@ -928,7 +927,17 @@ impl<'a> Cursor<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Cursor { buf, pos: 0 }
     }
+    #[inline]
     pub fn varint(&mut self) -> Result<u64> {
+        match self.buf.get(self.pos) {
+            Some(&b) if b < 0x80 => {
+                self.pos += 1;
+                Ok(b as u64)
+            }
+            _ => self.long_varint(),
+        }
+    }
+    fn long_varint(&mut self) -> Result<u64> {
         let (mut v, mut shift) = (0u64, 0);
         loop {
             let Some(&b) = self.buf.get(self.pos) else { bail!("varint past end") };

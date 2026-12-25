@@ -9,6 +9,7 @@
 //! interpret Gravlax's molecule semantics.
 
 use crate::archivecmd::{read_archive, read_archive_with_identity, ArchiveContentIdentity};
+use crate::barcodes::{Barcodes, CellKey};
 use crate::build::to_ops;
 use crate::rows::{
     identity_of_consumed_file, ConsumedFileIdentity, Extracted, MolChain, MolRec, PatAlt,
@@ -17,7 +18,6 @@ use crate::rows::{
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use evidence_io::archive::Shape;
-use evidence_io::umi;
 use gravlax_output::{
     canonical_destination_key, publish_file_no_clobber, reported_output_path, DataType,
     Durability, Field, OutputError, OutputFormat, Producer, Provenance, ResultContext,
@@ -285,6 +285,7 @@ struct PlacementTags {
 
 fn placement_record(
     x: &Extracted,
+    barcodes: &Barcodes,
     chrom: u32,
     pos: u32,
     strand_rev: bool,
@@ -300,11 +301,10 @@ fn placement_record(
         .context("alignment start exceeds usize")?
         .checked_add(1)
         .context("one-based alignment start overflow")?;
-    let barcode = x
-        .cells
-        .get(tags.cell as usize)
-        .context("cell id out of bounds")?;
-    let barcode = String::from_utf8(umi::unpack(*barcode, 16)).unwrap();
+    if tags.cell as usize >= barcodes.len() {
+        bail!("cell id out of bounds");
+    }
+    let barcode = barcodes.name(tags.cell);
     let data: Data = [
         (TAG_CB, Value::from(barcode)),
         (TAG_CELL, Value::UInt32(tags.cell)),
@@ -374,12 +374,14 @@ fn write_molecule_bam<W: IoWrite>(
     let mut writer = bam::io::Writer::new(sink);
     writer.write_header(&header)?;
     let mut n_records = 0u64;
+    let barcodes = x.barcodes();
     for (mi, mol) in x.mols.iter().enumerate() {
         let molecule = u32::try_from(mi).context("more than u32::MAX molecules")?;
         for (gi, chain) in mol.chains.iter().enumerate() {
             for (ai, &(pos, shape)) in chain.reps.iter().enumerate() {
                 let record = placement_record(
                     x,
+                    &barcodes,
                     mol.chrom,
                     pos,
                     mol.strand_rev,
@@ -435,6 +437,7 @@ fn write_molecule_bam<W: IoWrite>(
                 };
                 let record = placement_record(
                     x,
+                    &barcodes,
                     alt.chrom,
                     pos,
                     mol.strand_rev != alt.strand_flip,
@@ -491,12 +494,16 @@ pub fn run_export(args: ExportArgs) -> Result<()> {
             ))
         })
         .transpose()?;
-    let (x, archive_identity) = if args.report_format.is_some() {
+    let (mut x, archive_identity) = if args.report_format.is_some() {
         let (x, identity) = read_archive_with_identity(&args.archive)?;
         (x, Some(identity))
     } else {
         (read_archive(&args.archive)?, None)
     };
+    // Records name neighbouring UMI classes pair by pair, however the archive keeps them.
+    let mut class_cells = vec![0; x.n_classes as usize];
+    x.mols.iter().for_each(|m| class_cells[m.umi_class as usize] = m.cell);
+    x.edges = x.umi_links(&class_cells).into_owned();
     let (fai, fai_digest) = if args.report_format.is_some() {
         let (fai, digest) = read_fai_with_digest(&args.fai)?;
         (fai, Some(digest))
@@ -770,7 +777,7 @@ fn read_molecule_bam_inner(
         .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
         .collect();
     let mut rec = bam::Record::default();
-    let mut cells: Vec<Option<u32>> = Vec::new();
+    let mut cells: Vec<Option<CellKey>> = Vec::new();
     let mut class_cells: Vec<Option<u32>> = Vec::new();
     let mut shape_intern: FxHashMap<Shape, u32> = FxHashMap::default();
     let mut shapes = Vec::new();
@@ -791,7 +798,7 @@ fn read_molecule_bam_inner(
         let mut alt = None;
         let mut anchor = false;
         let mut edge_b = None;
-        let mut packed_cb = None;
+        let mut barcode = None;
         let mut nh = None;
         for field in rec.data().iter() {
             let (tag, value) = field?;
@@ -811,9 +818,9 @@ fn read_molecule_bam_inner(
                 TAG_ANCHOR => anchor = uint_tag(value, "XP")? != 0,
                 TAG_EDGE_B => edge_b = Some(uint_tag(value, "XJ")?),
                 TAG_CB => {
-                    packed_cb = match value {
-                        RecordValue::String(v) if v.len() == 16 => umi::pack(v.as_ref()),
-                        _ => bail!("CB must be a 16-base string"),
+                    barcode = match value {
+                        RecordValue::String(v) => Some(CellKey::new(std::str::from_utf8(v)?)),
+                        _ => bail!("CB must be a string"),
                     }
                 }
                 Tag::ALIGNMENT_HIT_COUNT => nh = Some(uint_tag(value, "NH")?),
@@ -850,14 +857,14 @@ fn read_molecule_bam_inner(
         if weight == 0 {
             bail!("placement record has zero XW");
         }
-        let packed_cb = packed_cb.context("placement record has invalid or missing CB")?;
+        let barcode = barcode.context("placement record is missing CB")?;
         if cells.len() <= cell as usize {
             cells.resize(cell as usize + 1, None);
         }
-        match cells[cell as usize] {
-            Some(old) if old != packed_cb => bail!("cell {cell} maps to multiple CB values"),
+        match &cells[cell as usize] {
+            Some(old) if *old != barcode => bail!("cell {cell} maps to multiple CB values"),
             Some(_) => {}
-            None => cells[cell as usize] = Some(packed_cb),
+            None => cells[cell as usize] = Some(barcode),
         }
         if class_cells.len() <= class as usize {
             class_cells.resize(class as usize + 1, None);
@@ -956,11 +963,22 @@ fn read_molecule_bam_inner(
     if let Some(raw) = current.take() {
         mols.push(finalize_molecule(raw, &mut patterns, &mut pattern_intern)?);
     }
-    let cells: Vec<u32> = cells
+    let cells: Vec<CellKey> = cells
         .into_iter()
         .enumerate()
         .map(|(i, v)| v.with_context(|| format!("missing dense cell id {i}")))
         .collect::<Result<_>>()?;
+    let packed = cells.iter().map(|cell| match cell {
+        CellKey::Packed(barcode) => Some(*barcode),
+        CellKey::Text(_) => None,
+    });
+    let (cells, cell_names) = match packed.collect::<Option<Vec<u32>>>() {
+        Some(packed) => (packed, None),
+        None => {
+            let names = cells.iter().map(CellKey::to_string).collect();
+            ((0..cells.len() as u32).collect(), Some(names))
+        }
+    };
     for (i, cell) in class_cells.iter().enumerate() {
         if cell.is_none() {
             bail!("missing dense class id {i}");
@@ -982,7 +1000,7 @@ fn read_molecule_bam_inner(
         edges,
         umi_hybrid: None,
         cells,
-        cell_names: None,
+        cell_names,
         shapes,
         patterns,
         n_classes: u32::try_from(class_cells.len()).context("more than u32::MAX classes")?,

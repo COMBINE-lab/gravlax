@@ -61,7 +61,10 @@ but their local gene order selects different winners. It is reported so exact
 replay parity is explainable; it is not a biological structural change.
 
 The `witnesses` table contains deterministic examples of changed molecule
-records and rows. Witnesses are bounded by
+records and rows. Each changed row, an entry of the JSON column
+`changed_row_witnesses`, gives the aligned `blocks` in genomic coordinates, the
+number of `alternatives` of a multimapped read, the read count, and the
+candidate genes on both sides. Witnesses are bounded by
 `--max-molecule-witnesses` (default 10,000) and
 `--max-row-transitions-per-molecule` (default 32). Exact totals and omitted
 counts remain in the summary and class ledger even when no witnesses are
