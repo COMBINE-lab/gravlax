@@ -273,7 +273,9 @@ fn queries_do_not_depend_on_the_version_that_wrote_the_archive() {
             let [a, b] = [&old, &new].map(|archive| {
                 let output = run(aie(4).arg("query").arg(archive).args(query)).stdout;
                 let text = String::from_utf8(output).unwrap();
-                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                // Some summaries end with how long the query took.
+                let untimed = |line: &str| line.split("; open ").next().unwrap().to_owned();
+                let mut lines: Vec<String> = text.lines().map(untimed).collect();
                 lines.sort_unstable();
                 lines
             });

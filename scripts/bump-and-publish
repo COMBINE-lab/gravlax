@@ -31,6 +31,12 @@ PUBLIC_CRATES = (
     "gravlax-ingest",
     "gravlax",
 )
+CRATE_DIRECTORIES = {
+    "gravlax-evidence-io": "crates/evidence-io",
+    "gravlax-output": "crates/gravlax-output",
+    "gravlax-anno": "crates/anno",
+    "gravlax-ingest": "crates/ingest",
+}
 VERSION_PATHS = (
     Path("Cargo.toml"),
     Path("Cargo.lock"),
@@ -370,7 +376,9 @@ def package_dry_runs() -> None:
         dependencies = internal_dependencies[package]
         for dependency in dependencies:
             if dependency not in registry_state:
-                registry_state[dependency] = _crate_version_exists(dependency, version)
+                registry_state[dependency] = not _changed_since_release(
+                    dependency, version
+                ) and _crate_version_exists(dependency, version)
         if all(registry_state[dependency] for dependency in dependencies):
             _run(
                 [
@@ -386,8 +394,8 @@ def package_dry_runs() -> None:
         else:
             missing = [dependency for dependency in dependencies if not registry_state[dependency]]
             print(
-                f"Registry prerequisites for {package} are not published yet ({', '.join(missing)}); "
-                "checking the exact package file set for the first-release bootstrap."
+                f"crates.io does not have the prerequisites of {package} as they are here "
+                f"({', '.join(missing)}); checking the exact package file set only."
             )
             _run(["cargo", "package", "--list", "--allow-dirty", "--package", package])
 
@@ -500,6 +508,20 @@ def _crate_version_metadata(crate: str, version: str) -> dict | None:
 
 def _crate_version_exists(crate: str, version: str) -> bool:
     return _crate_version_metadata(crate, version) is not None
+
+
+def _changed_since_release(crate: str, version: str) -> bool:
+    """Whether a crate differs from the published one that still has its version.
+
+    Between a release and the next version update, crates may use each other's unpublished changes.
+    """
+    tag = _tag_for(version)
+    if not _tag_exists(tag):
+        return False
+    difference = subprocess.run(
+        ["git", "diff", "--quiet", tag, "--", CRATE_DIRECTORIES[crate]], cwd=ROOT
+    )
+    return difference.returncode != 0
 
 
 def _crate_name_exists(crate: str) -> bool:
