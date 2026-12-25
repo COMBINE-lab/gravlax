@@ -232,6 +232,10 @@ pub const VB_EXONINTRON: u8 = 1 << 1;
 pub const VB_SPAN: u8 = 1 << 2;
 pub const VB_CONCORDANT: u8 = 1 << 3;
 
+/// How far a block may reach over an exon boundary without a call by
+/// [`align_vs_transcript_min_overlap`].
+pub const BOUNDARY_TOLERANCE: u32 = 6;
+
 /// Port of `alignToTranscriptMinOverlap` (minOverlapMinusOne = 6, matching velocyto's
 /// MIN_FLANK = 5): the velocyto-mode classification. Blocks shorter than the tolerance make no
 /// call; near-boundary starts/ends make no call; a block resting in an intron longer than 1 Mb
@@ -239,7 +243,7 @@ pub const VB_CONCORDANT: u8 = 1 << 3;
 /// that touches intron or spans a boundary is incompatible — junction concordance is implied by
 /// every block resting cleanly inside the exon structure. Returns None for incompatible.
 pub fn align_vs_transcript_min_overlap(p: &Placement, t: &Transcript) -> Option<Vs> {
-    const TOL: u32 = 6;
+    const TOL: u32 = BOUNDARY_TOLERANCE;
     let (ts, te) = t.span();
     if p.start() < ts || p.end() > te {
         return None;

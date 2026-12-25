@@ -7,6 +7,7 @@
 
 pub mod assign;
 pub mod intent;
+pub mod segments;
 
 use anyhow::{bail, Context, Result};
 use hashbrown::HashMap as FxHashMap;
