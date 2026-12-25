@@ -539,6 +539,7 @@ fn build_planner_model(
                 .context("annotation-comparison view requires annotation B")?,
             gene_key: request.comparison_gene_key,
             solo_strand: request.comparison_solo_strand,
+            umi_filter: Default::default(),
             max_molecule_witnesses: request.max_molecule_witnesses,
             max_row_transitions_per_molecule: request.max_row_transitions_per_molecule,
             allow_identical: request.allow_identical,
@@ -2083,11 +2084,11 @@ mod tests {
         assert_eq!(
             value["resolved_step"]["output_schema_ids"],
             json!([
-                "gravlax.annotation.compare.v1",
+                "gravlax.annotation.compare.v2",
                 "gravlax.annotation.compare.count-deltas.v1",
-                "gravlax.annotation.compare.class-transitions.v1",
+                "gravlax.annotation.compare.class-transitions.v2",
                 "gravlax.annotation.compare.contributing-causes.v1",
-                "gravlax.annotation.compare.witnesses.v1",
+                "gravlax.annotation.compare.witnesses.v2",
             ])
         );
         assert_eq!(

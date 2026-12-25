@@ -1121,15 +1121,15 @@ class UniformResultBundle:
             )
 
 
-ANNOTATION_COMPARISON_SCHEMA = "gravlax.annotation.compare.v1"
+ANNOTATION_COMPARISON_SCHEMA = "gravlax.annotation.compare.v2"
 ANNOTATION_COUNT_DELTAS_SCHEMA = "gravlax.annotation.compare.count-deltas.v1"
 ANNOTATION_CLASS_TRANSITIONS_SCHEMA = (
-    "gravlax.annotation.compare.class-transitions.v1"
+    "gravlax.annotation.compare.class-transitions.v2"
 )
 ANNOTATION_CONTRIBUTING_CAUSES_SCHEMA = (
     "gravlax.annotation.compare.contributing-causes.v1"
 )
-ANNOTATION_WITNESSES_SCHEMA = "gravlax.annotation.compare.witnesses.v1"
+ANNOTATION_WITNESSES_SCHEMA = "gravlax.annotation.compare.witnesses.v2"
 
 TRANSCRIPT_EQUIVALENCE_SCHEMA = "gravlax.query.transcript-ecs.v1"
 TRANSCRIPT_EQUIVALENCE_CATALOG_SCHEMA = (
@@ -1302,20 +1302,12 @@ class AnnotationComparisonResult:
                 "molecule_records",
                 "evidence_rows",
                 "changed_evidence_rows",
-                "annotation_a_selected_comparison_gene_id",
-                "annotation_a_selected_gene_id",
-                "annotation_a_selected_weight",
-                "annotation_a_counted",
-                "annotation_a_canonical_class",
-                "annotation_a_gene_support",
-                "annotation_a_same_gene_neighbors",
-                "annotation_b_selected_comparison_gene_id",
-                "annotation_b_selected_gene_id",
-                "annotation_b_selected_weight",
-                "annotation_b_counted",
-                "annotation_b_canonical_class",
-                "annotation_b_gene_support",
-                "annotation_b_same_gene_neighbors",
+                "annotation_a_counted_comparison_gene_id",
+                "annotation_a_counted_gene_id",
+                "annotation_a_genes",
+                "annotation_b_counted_comparison_gene_id",
+                "annotation_b_counted_gene_id",
+                "annotation_b_genes",
                 "contributing_cause_count",
                 "molecule_witnesses",
                 "omitted_molecule_witnesses",
@@ -1336,17 +1328,9 @@ class AnnotationComparisonResult:
                 ("uint64", False),
                 ("string", True),
                 ("string", True),
-                ("uint64", False),
-                ("boolean", False),
-                ("uint64", True),
-                ("json", False),
                 ("json", False),
                 ("string", True),
                 ("string", True),
-                ("uint64", False),
-                ("boolean", False),
-                ("uint64", True),
-                ("json", False),
                 ("json", False),
                 ("uint64", False),
                 ("uint64", False),
@@ -1368,14 +1352,10 @@ class AnnotationComparisonResult:
                 "evidence_rows",
                 "changed_rows_total",
                 "changed_rows_omitted",
-                "annotation_a_selected_comparison_gene_id",
-                "annotation_a_selected_gene_id",
-                "annotation_a_counted",
-                "annotation_a_canonical_class",
-                "annotation_b_selected_comparison_gene_id",
-                "annotation_b_selected_gene_id",
-                "annotation_b_counted",
-                "annotation_b_canonical_class",
+                "annotation_a_counted_comparison_gene_id",
+                "annotation_a_counted_gene_id",
+                "annotation_b_counted_comparison_gene_id",
+                "annotation_b_counted_gene_id",
                 "contributing_causes",
                 "changed_row_witnesses",
             ),
@@ -1395,12 +1375,8 @@ class AnnotationComparisonResult:
                 ("uint64", False),
                 ("string", True),
                 ("string", True),
-                ("boolean", False),
-                ("uint64", True),
                 ("string", True),
                 ("string", True),
-                ("boolean", False),
-                ("uint64", True),
                 ("json", False),
                 ("json", False),
             ),

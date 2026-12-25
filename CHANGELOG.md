@@ -28,8 +28,15 @@ without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
   library again to avoid this.
 - `dev em --star` starts from unique UMIs counted by the same rule. Its deviation
   from STARsolo's EM matrix for PBMC 1k falls from 0.29 to 0.20%.
-- `compare-annotations` still counts by the rule `best-gene`, because its ledger
-  gives every UMI class one selected gene.
+- `compare-annotations` counts by the same rule, so its changes equal the
+  difference between two `replay-rows` matrices. `--umi-filter best-gene`, also in
+  project plans and the Python client, restores the earlier counts.
+  **Its `class-transitions` and `witnesses` tables have new columns** and schema
+  version 2, like the result as a whole. STARsolo corrects UMIs within every gene,
+  so the ledger states for every gene what became of the reads: `annotation_a_genes`
+  and `annotation_b_genes` replace the columns for one selected gene, its support,
+  neighbours, and canonical class. `annotation_a_counted_gene_id` names the gene
+  that the UMI counts for. The Python client reads version 2 only.
 - `export-molecule-bam` adds the order of neighbouring UMIs and marks UMIs that
   repeat a single base, in the tags `XO`, `XQ`, and `XH`. Counts from the BAM are
   the same as from its archive.
@@ -114,8 +121,7 @@ without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
 - `compare-annotations` describes changed rows in the `changed_row_witnesses`
   column of its `witnesses` table by their aligned `blocks` and the number of
   `alternatives`. It used to name internal dictionary entries, `shape` and
-  `pattern`, that no command could look up. The columns of the table and its
-  schema version are unchanged.
+  `pattern`, that no command could look up.
 - `doctor` recognizes archives by content, not only by file name, and
   `--verify-content` recounts the support of every junction.
 

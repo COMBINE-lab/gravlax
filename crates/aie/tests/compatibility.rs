@@ -2,6 +2,7 @@
 //! archives of the same reads must agree with them. See `data/compat/README.md`.
 
 use evidence_io::format::{read_sections, SectionWriter};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -238,6 +239,92 @@ fn counts_like_starsolo_agree_between_archives_and_reads() {
             assert_eq!(error.contains("differ from those of STARsolo"), note, "{archive:?}");
         }
     }
+}
+
+/// UMIs per barcode and gene.
+fn counts(archive: &Path, gtf: &Path, rule: &str, scratch: &Scratch) -> BTreeMap<[String; 2], i64> {
+    let out = scratch.0.join("counts");
+    std::fs::remove_dir_all(&out).ok();
+    run(aie(4)
+        .arg("replay-rows")
+        .arg(archive)
+        .arg("--gtf")
+        .arg(gtf)
+        .args(["--barcodes", "barcodes.tsv", "--umi-filter", rule, "--out-dir"])
+        .arg(&out));
+    let names = |file: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(out.join(file)).unwrap();
+        text.lines().map(|line| line.split('\t').next().unwrap().to_owned()).collect()
+    };
+    let (genes, barcodes) = (names("features.tsv"), names("barcodes.tsv"));
+    let matrix = std::fs::read_to_string(out.join("matrix.mtx")).unwrap();
+    let entries = matrix.lines().filter(|line| !line.starts_with('%')).skip(1);
+    entries
+        .map(|line| {
+            let row: Vec<usize> = line.split(' ').map(|field| field.parse().unwrap()).collect();
+            ([barcodes[row[1] - 1].clone(), genes[row[0] - 1].clone()], row[2] as i64)
+        })
+        .collect()
+}
+
+#[test]
+fn annotation_changes_equal_the_difference_of_two_replays() {
+    let scratch = Scratch::new("changes");
+    let before = data("genes.gtf");
+    // One gene is gone, one has a new name, and one is shorter.
+    let genes = std::fs::read_to_string(&before).unwrap();
+    let edited: String = genes
+        .lines()
+        .filter(|line| !line.contains("G4.1"))
+        .map(|line| line.replace("P1.1", "Q1.1").replace("\t66900\t", "\t66400\t") + "\n")
+        .collect();
+    let after = scratch.0.join("after.gtf");
+    std::fs::write(&after, edited).unwrap();
+
+    let mut outcomes = BTreeSet::new();
+    for (name, options, _) in ARCHIVES {
+        let new = scratch.0.join(format!("{name}.aie"));
+        ingest(options, 4, &new);
+        for archive in [&new, &data(&format!("{name}.aie"))] {
+            for rule in ["starsolo", "best-gene"] {
+                let mut expected = counts(archive, &after, rule, &scratch);
+                for (key, umis) in counts(archive, &before, rule, &scratch) {
+                    *expected.entry(key).or_default() -= umis;
+                }
+                expected.retain(|_, delta| *delta != 0);
+                let mut command = aie(4);
+                command.arg("compare-annotations").arg(archive);
+                command.arg("--annotation-a").arg(&before).arg("--annotation-b").arg(&after);
+                command.args(["--assembly", "x", "--annotation-a-label", "a"]);
+                command.args(["--annotation-b-label", "b", "--gene-key", "exact"]);
+                command.args(["--umi-filter", rule, "--format", "json"]);
+                let output = run(&mut command);
+                assert!(output.stderr.is_empty());
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let rows = |table: &str| report["data"][table]["rows"].as_array().unwrap().clone();
+                let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+                let found: BTreeMap<[String; 2], i64> = rows("count_deltas")
+                    .iter()
+                    .map(|row| ([text(&row[1]), text(&row[2])], row[7].as_i64().unwrap()))
+                    .collect();
+                assert!(expected.len() > 20, "{name} {rule}: {expected:?}");
+                assert_eq!(found, expected, "{archive:?} {rule}");
+                // Archives that lack the order of UMIs say so.
+                let ordered = archive == &new && !options.contains(&"global-edges");
+                let noted = rule == "starsolo" && !ordered;
+                assert_eq!(report["warnings"].as_array().unwrap().len(), usize::from(noted));
+                for row in rows("class_transitions") {
+                    for gene in [&row[9], &row[12]].into_iter().flat_map(|v| v.as_array().unwrap()) {
+                        outcomes.insert(format!("{rule} {}", text(&gene["outcome"])));
+                    }
+                }
+            }
+        }
+    }
+    let outcomes: Vec<&str> = outcomes.iter().map(String::as_str).collect();
+    let expected = ["counted", "fewer_reads", "merged", "tie"];
+    let expected = ["best-gene", "starsolo"].map(|rule| expected.map(|o| format!("{rule} {o}")));
+    assert_eq!(outcomes, expected.concat());
 }
 
 #[test]

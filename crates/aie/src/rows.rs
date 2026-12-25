@@ -3299,6 +3299,40 @@ impl UmiFilter {
             Self::Starsolo => "starsolo",
         }
     }
+
+    /// Give the reads of a chain to the genes of the ones that were retained.
+    pub(crate) fn divide(
+        self,
+        genes: &[Option<u32>],
+        reads: u32,
+        mut count: impl FnMut(Option<u32>, u32),
+    ) {
+        match (self, genes) {
+            // The reads between two extremes most likely belong to the gene of both, or else to
+            // either of them.
+            (Self::Starsolo, &[first, second]) if first == second => count(first, reads),
+            (Self::Starsolo, &[first, second]) => {
+                count(first, reads.div_ceil(2));
+                count(second, reads / 2);
+            }
+            _ => genes.iter().for_each(|&gene| count(gene, reads)),
+        }
+    }
+
+    /// What decides between neighbouring UMIs with equally many reads, as far as `x` tells.
+    fn sequence_order(self, x: &Extracted) -> Result<Option<SequenceOrder<'_>>> {
+        match (self, &x.umi_hybrid) {
+            (Self::Starsolo, Some(hybrid)) => hybrid.sequence_order(),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the reads of a UMI class do not count at all. STARsolo discards UMIs that repeat
+    /// one base when it reads them.
+    pub(crate) fn ignores(self, x: &Extracted, class: u32) -> bool {
+        self == Self::Starsolo
+            && x.umi_hybrid.as_ref().is_some_and(|umis| umis.is_homopolymer(class))
+    }
 }
 
 /// Counts the UMIs of records that come in parts. Only the genes of their reads are kept, and UMIs
@@ -3369,11 +3403,9 @@ impl<'a> ReplayRowsAccumulator<'a> {
         Some(gene)
     }
 
-    /// Whether the reads of a UMI class do not count at all. STARsolo discards UMIs that repeat
-    /// one base when it reads them.
+    /// See [`UmiFilter::ignores`].
     pub(crate) fn ignores(&self, class: u32) -> bool {
-        self.umi_filter == UmiFilter::Starsolo
-            && self.x.umi_hybrid.as_ref().is_some_and(|umis| umis.is_homopolymer(class))
+        self.umi_filter.ignores(self.x, class)
     }
 
     /// Find the genes of the reads of some records.
@@ -3427,18 +3459,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
                         })
                     })
                     .collect();
-                match (self.umi_filter, genes.as_slice()) {
-                    // The reads between two extremes most likely belong to the gene of both, or
-                    // else to either of them.
-                    (UmiFilter::Starsolo, &[first, second]) if first == second => {
-                        count(first, ch.weight);
-                    }
-                    (UmiFilter::Starsolo, &[first, second]) => {
-                        count(first, ch.weight.div_ceil(2));
-                        count(second, ch.weight / 2);
-                    }
-                    _ => genes.into_iter().for_each(|gene| count(gene, ch.weight)),
-                }
+                self.umi_filter.divide(&genes, ch.weight, &mut count);
             }
             for &(pos, shape, pattern, weight) in &m.mms {
                 let gene = gene_of(Row {
@@ -3480,7 +3501,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
 
     pub(crate) fn finish_with_stats(self) -> Result<ReplayCounts> {
         let links = UmiLinks::new(self.x);
-        let sequences = self.sequence_order()?;
+        let sequences = self.umi_filter.sequence_order(self.x)?;
         let Self { x, shards, mut stats, umi_filter, .. } = self;
         let counted_shards: Vec<_> = shards
             .into_par_iter()
@@ -3494,7 +3515,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
                     }),
                     UmiFilter::Starsolo => {
                         let count = |cell, gene, umis| out.push(((cell, gene), umis));
-                        count_like_starsolo(shard, &links, sequences.as_ref(), count, |_, _| {})
+                        count_like_starsolo(shard, &links, sequences.as_ref(), count, |_| {})
                     }
                 };
                 (out, kept)
@@ -3511,8 +3532,8 @@ impl<'a> ReplayRowsAccumulator<'a> {
     /// The UMI corrections behind the counts, by shard, as far as they change anything.
     pub(crate) fn finish_corrections(self) -> Result<Vec<Vec<Correction>>> {
         let links = UmiLinks::new(self.x);
-        let sequences = self.sequence_order()?;
         let umi_filter = self.umi_filter;
+        let sequences = umi_filter.sequence_order(self.x)?;
         let of_shard = |pieces: Vec<Vec<ReplayTuple>>| {
             let shard = pieces.concat();
             drop(pieces);
@@ -3527,9 +3548,10 @@ impl<'a> ReplayRowsAccumulator<'a> {
                     }
                 }),
                 UmiFilter::Starsolo => {
-                    let changes = |reads: (u32, Option<u32>), to| {
-                        if to != Some(reads.0) {
-                            out.push((reads, to));
+                    let changes = |reads: GeneReads| {
+                        let to = reads.counted.then_some(reads.to);
+                        if to != Some(reads.class) {
+                            out.push(((reads.class, Some(reads.gene)), to));
                         }
                     };
                     count_like_starsolo(shard, &links, sequences.as_ref(), |_, _, _| {}, changes)
@@ -3539,18 +3561,95 @@ impl<'a> ReplayRowsAccumulator<'a> {
         };
         Ok(self.shards.into_par_iter().map(of_shard).collect())
     }
-
-    fn sequence_order(&self) -> Result<Option<SequenceOrder<'a>>> {
-        match (self.umi_filter, &self.x.umi_hybrid) {
-            (UmiFilter::Starsolo, Some(hybrid)) => hybrid.sequence_order(),
-            _ => Ok(None),
-        }
-    }
 }
 
 /// The reads of a UMI class, all of them or those of one gene, and the class that they are counted
 /// as. `None` if they are not counted.
 pub(crate) type Correction = ((u32, Option<u32>), Option<u32>);
+
+/// What a counting rule does with the reads that a UMI class has in one gene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct GeneReads {
+    pub class: u32,
+    pub gene: u32,
+    pub reads: u32,
+    /// The class that the reads are moved to, or `class` if they stay.
+    pub to: u32,
+    /// Whether `to` counts for the gene.
+    pub counted: bool,
+}
+
+/// UMIs of every cell and gene that has any.
+type GeneCounts = Vec<((u32, u32), u32)>;
+
+/// Count UMIs like [`ReplayRowsAccumulator`], and tell what becomes of the reads of every class
+/// and gene.
+pub(crate) fn count_and_trace(
+    x: &Extracted,
+    rule: UmiFilter,
+    rows: Vec<ReplayTuple>,
+) -> Result<(GeneCounts, Vec<GeneReads>)> {
+    let links = UmiLinks::new(x);
+    let sequences = rule.sequence_order(x)?;
+    let mut shards: Vec<Vec<ReplayTuple>> = (0..REPLAY_SHARDS).map(|_| Vec::new()).collect();
+    for row in rows {
+        shards[row.0 as usize % REPLAY_SHARDS].push(row);
+    }
+    let parts: Vec<_> = shards
+        .into_par_iter()
+        .map(|mut shard| {
+            let (mut counts, mut trace) = (Vec::new(), Vec::new());
+            let lost = |&(_, class, gene, reads): &ReplayTuple| {
+                GeneReads { class, gene, reads, to: class, counted: false }
+            };
+            sum_reads(&mut shard);
+            match rule {
+                UmiFilter::BestGene => {
+                    // The gene that a class is counted for.
+                    let mut chosen = Vec::new();
+                    collapse_shard(shard.clone(), &links, |group| {
+                        counts.push(((group.cell, group.gene), group.umis));
+                        for (&(class, reads), &to) in group.classes.iter().zip(group.canonical) {
+                            let (gene, to) = (group.gene, group.classes[to as usize].0);
+                            chosen.push(GeneReads { class, gene, reads, to, counted: true });
+                        }
+                    });
+                    chosen.sort_unstable();
+                    trace.extend(shard.iter().filter_map(|row| {
+                        let at = chosen.binary_search_by_key(&row.1, |r| r.class).ok()?;
+                        (chosen[at].gene != row.2).then(|| lost(row))
+                    }));
+                    trace.append(&mut chosen);
+                }
+                UmiFilter::Starsolo => {
+                    shard.retain(|row| {
+                        let ignored = rule.ignores(x, row.1);
+                        trace.extend(ignored.then(|| lost(row)));
+                        !ignored
+                    });
+                    let count = |cell, gene, umis| counts.push(((cell, gene), umis));
+                    let sequences = sequences.as_ref();
+                    count_like_starsolo(shard, &links, sequences, count, |r| trace.push(r));
+                }
+            }
+            (counts, trace)
+        })
+        .collect();
+    let (counts, trace): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    Ok((counts.concat(), trace.concat()))
+}
+
+/// Sort rows by cell, class, and gene, and add up the reads of equal ones.
+fn sum_reads(rows: &mut Vec<ReplayTuple>) {
+    rows.sort_unstable();
+    rows.dedup_by(|next, first| {
+        let same = (next.0, next.1, next.2) == (first.0, first.1, first.2);
+        if same {
+            first.3 += next.3;
+        }
+        same
+    });
+}
 
 /// Which UMI classes are one sequencing error apart.
 enum UmiLinks<'a> {
@@ -3687,17 +3786,10 @@ fn count_like_starsolo(
     links: &UmiLinks<'_>,
     sequences: Option<&SequenceOrder<'_>>,
     mut each: impl FnMut(u32, u32, u32),
-    mut correct: impl FnMut((u32, Option<u32>), Option<u32>),
+    mut trace: impl FnMut(GeneReads),
 ) -> u64 {
     let key = |cell, class| sequences.map_or(0, |s| s.key(cell, class));
-    shard.sort_unstable();
-    shard.dedup_by(|next, first| {
-        let same = (next.0, next.1, next.2) == (first.0, first.1, first.2);
-        if same {
-            first.3 += next.3;
-        }
-        same
-    });
+    sum_reads(&mut shard);
     let mut n_classes = 0;
     let (mut by_gene, mut corrected, mut counted) = (Vec::new(), Vec::new(), Vec::new());
     let (mut classes, mut scratch) = (Vec::new(), CollapseScratch::default());
@@ -3741,8 +3833,8 @@ fn count_like_starsolo(
                 own.clone().all(|row| row.3 <= reads)
             });
             counted.extend(best);
-            for &(_, gene, own, _) in umi {
-                correct((own, Some(gene)), (best == Some(gene)).then_some(class));
+            for &(to, gene, class, reads) in umi {
+                trace(GeneReads { class, gene, reads, to, counted: best == Some(gene) });
             }
         }
         counted.sort_unstable();
@@ -3785,7 +3877,7 @@ mod starsolo_filter_tests {
         let mut out = Vec::new();
         let sequences = store.sequence_order().unwrap();
         let links = UmiLinks::Hybrid(&store);
-        count_like_starsolo(rows, &links, sequences.as_ref(), |_, gene, n| out.push((gene, n)), |_, _| {});
+        count_like_starsolo(rows, &links, sequences.as_ref(), |_, gene, n| out.push((gene, n)), |_| {});
         out
     }
 
@@ -3889,9 +3981,9 @@ mod starsolo_filter_tests {
                     |_, gene, umis| {
                         counts.insert(gene, umis);
                     },
-                    |(class, gene), to| {
+                    |r| {
                         let name = |class: u32| classes[class as usize].to_string();
-                        outcome.insert((gene.unwrap(), name(class)), to.map(name));
+                        outcome.insert((r.gene, name(r.class)), r.counted.then(|| name(r.to)));
                     },
                 );
                 assert_eq!((counts, outcome), star(&reads));
@@ -3932,18 +4024,19 @@ pub fn replay_rows(
     x: &Extracted,
     anno: &anno::Annotation,
 ) -> (FxHashMap<(u32, u32), u32>, u64, u64) {
-    replay_rows_stranded(x, anno, anno::assign::SoloStrand::Forward)
+    replay_rows_stranded(x, anno, anno::assign::SoloStrand::Forward, UmiFilter::BestGene)
 }
 
-/// Strand-parameterized [`replay_rows`], with the rule that `compare-annotations` counts by.
+/// Strand-parameterized [`replay_rows`].
 #[cfg(test)]
 pub fn replay_rows_stranded(
     x: &Extracted,
     anno: &anno::Annotation,
     solo_strand: anno::assign::SoloStrand,
+    umi_filter: UmiFilter,
 ) -> (FxHashMap<(u32, u32), u32>, u64, u64) {
-    let mut replay = ReplayRowsAccumulator::with_strand(x, anno, solo_strand)
-        .with_umi_filter(UmiFilter::BestGene);
+    let mut replay =
+        ReplayRowsAccumulator::with_strand(x, anno, solo_strand).with_umi_filter(umi_filter);
     replay.add(&x.mols, x.dictionary());
     replay.finish()
 }

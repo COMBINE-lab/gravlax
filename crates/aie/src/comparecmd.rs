@@ -7,6 +7,7 @@ use crate::archivecmd::annotationcompare::{
     compare_archive, AnnotationComparison, ClassState, ClassTransitionKind, CompareOptions,
     GeneKeyPolicy, TransitionCause,
 };
+use crate::rows::UmiFilter;
 use anno::assign::SoloStrand;
 use anno::intent::{AnnotationIdentity, BoundAnnotation};
 use anyhow::{bail, Context, Result};
@@ -23,11 +24,11 @@ use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
 
-const RESULT_SCHEMA: &str = "gravlax.annotation.compare.v1";
+const RESULT_SCHEMA: &str = "gravlax.annotation.compare.v2";
 const COUNT_DELTAS_SCHEMA: &str = "gravlax.annotation.compare.count-deltas.v1";
-const CLASS_TRANSITIONS_SCHEMA: &str = "gravlax.annotation.compare.class-transitions.v1";
+const CLASS_TRANSITIONS_SCHEMA: &str = "gravlax.annotation.compare.class-transitions.v2";
 const CONTRIBUTING_CAUSES_SCHEMA: &str = "gravlax.annotation.compare.contributing-causes.v1";
-const WITNESSES_SCHEMA: &str = "gravlax.annotation.compare.witnesses.v1";
+const WITNESSES_SCHEMA: &str = "gravlax.annotation.compare.witnesses.v2";
 
 #[derive(Debug, Parser)]
 pub struct Args {
@@ -70,6 +71,10 @@ pub struct Args {
     /// Strand convention used for both annotation assignments.
     #[arg(long, value_enum, default_value_t = SoloStrandArg::Forward)]
     pub solo_strand: SoloStrandArg,
+
+    /// Rule for UMIs in several genes and for correcting UMIs, as in `replay-rows`.
+    #[arg(long, value_enum, default_value_t = UmiFilter::default())]
+    pub umi_filter: UmiFilter,
 
     /// Maximum molecule witnesses retained in the whole report.
     #[arg(long, default_value_t = 10_000)]
@@ -196,6 +201,7 @@ struct CompareSummary {
     annotation_b_label: String,
     gene_key_policy: String,
     solo_strand: String,
+    umi_filter: UmiFilter,
     archive_version: u32,
     archive_root_blake3: Option<String>,
     archive_passes: u32,
@@ -268,6 +274,7 @@ pub fn run(args: Args) -> Result<()> {
 
     let options = CompareOptions {
         solo_strand: args.solo_strand.policy(),
+        umi_filter: args.umi_filter,
         gene_key_policy: args.gene_key.policy(),
         max_molecule_witnesses: args.max_molecule_witnesses,
         max_row_transitions_per_molecule: args.max_row_transitions_per_molecule,
@@ -331,6 +338,7 @@ fn result_context(
     parameters.insert("annotation_b_path".into(), json!(args.annotation_b));
     parameters.insert("gene_key".into(), json!(args.gene_key.name()));
     parameters.insert("solo_strand".into(), json!(args.solo_strand.name()));
+    parameters.insert("umi_filter".into(), json!(comparison.umi_filter));
     parameters.insert(
         "max_molecule_witnesses".into(),
         json!(args.max_molecule_witnesses),
@@ -340,7 +348,7 @@ fn result_context(
         json!(args.max_row_transitions_per_molecule),
     );
 
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = comparison.umi_filter_note.iter().cloned().collect();
     if comparison
         .archive_identity
         .rooted_content_commitment_hex
@@ -399,6 +407,7 @@ fn result_data(args: &Args, comparison: &AnnotationComparison) -> Result<Compare
             annotation_b_label: args.annotation_b_label.clone(),
             gene_key_policy: args.gene_key.name().into(),
             solo_strand: args.solo_strand.name().into(),
+            umi_filter: comparison.umi_filter,
             archive_version: comparison.archive_identity.archive_version,
             archive_root_blake3: comparison
                 .archive_identity
@@ -419,10 +428,10 @@ fn result_data(args: &Args, comparison: &AnnotationComparison) -> Result<Compare
             molecule_witnesses_omitted: comparison.molecule_witnesses_omitted,
         },
         semantics: CompareSemantics {
-            final_count_deltas: "Exact signed B-minus-A counts obtained after two independent final gene/UMI collapses. UMIs count as with replay-rows --umi-filter best-gene.",
-            class_transition_ledger: "Complete changed-class state ledger; class rows are not additive count-delta contributions.",
+            final_count_deltas: "Exact signed B-minus-A counts obtained after two independent final gene/UMI collapses. They equal the difference between two replay-rows matrices with the same --umi-filter.",
+            class_transition_ledger: "Complete changed-class state ledger: what became of the reads that a class has in every gene. Class rows are not additive count-delta contributions.",
             contributing_causes: "Non-exclusive observed state changes, not unique or additive counterfactual attributions.",
-            annotation_order_tie_break: "An annotation_order_tie_break_changed cause identifies equal maximum comparison-key support resolved differently only because annotation-local gene order changed; it preserves exact replay parity and is not a biological structural change.",
+            annotation_order_tie_break: "An annotation_order_tie_break_changed cause identifies equal maximum comparison-key support resolved differently only because annotation-local gene order changed. Only the rule best-gene resolves ties by gene order. It preserves exact replay parity and is not a biological structural change.",
             molecule_witnesses: "Deterministically selected bounded examples; total and omitted counts remain explicit.",
             final_count_deltas_are_exact: true,
             class_transition_ledger_is_complete: true,
@@ -479,20 +488,12 @@ fn class_transition_table(comparison: &AnnotationComparison) -> Result<TypedTabl
             Field::new("molecule_records", DataType::UInt64),
             Field::new("evidence_rows", DataType::UInt64),
             Field::new("changed_evidence_rows", DataType::UInt64),
-            Field::new("annotation_a_selected_comparison_gene_id", DataType::String).nullable(),
-            Field::new("annotation_a_selected_gene_id", DataType::String).nullable(),
-            Field::new("annotation_a_selected_weight", DataType::UInt64),
-            Field::new("annotation_a_counted", DataType::Boolean),
-            Field::new("annotation_a_canonical_class", DataType::UInt64).nullable(),
-            Field::new("annotation_a_gene_support", DataType::Json),
-            Field::new("annotation_a_same_gene_neighbors", DataType::Json),
-            Field::new("annotation_b_selected_comparison_gene_id", DataType::String).nullable(),
-            Field::new("annotation_b_selected_gene_id", DataType::String).nullable(),
-            Field::new("annotation_b_selected_weight", DataType::UInt64),
-            Field::new("annotation_b_counted", DataType::Boolean),
-            Field::new("annotation_b_canonical_class", DataType::UInt64).nullable(),
-            Field::new("annotation_b_gene_support", DataType::Json),
-            Field::new("annotation_b_same_gene_neighbors", DataType::Json),
+            Field::new("annotation_a_counted_comparison_gene_id", DataType::String).nullable(),
+            Field::new("annotation_a_counted_gene_id", DataType::String).nullable(),
+            Field::new("annotation_a_genes", DataType::Json),
+            Field::new("annotation_b_counted_comparison_gene_id", DataType::String).nullable(),
+            Field::new("annotation_b_counted_gene_id", DataType::String).nullable(),
+            Field::new("annotation_b_genes", DataType::Json),
             Field::new("contributing_cause_count", DataType::UInt64),
             Field::new("molecule_witnesses", DataType::UInt64),
             Field::new("omitted_molecule_witnesses", DataType::UInt64),
@@ -511,8 +512,10 @@ fn class_transition_table(comparison: &AnnotationComparison) -> Result<TypedTabl
             ScalarValue::UInt64(transition.evidence.rows),
             ScalarValue::UInt64(transition.evidence.changed_rows),
         ];
-        row.extend(class_state_cells(&transition.before)?);
-        row.extend(class_state_cells(&transition.after)?);
+        for state in [&transition.before, &transition.after] {
+            row.extend(counted_gene_cells(state));
+            row.push(json_cell(&state.genes)?);
+        }
         row.extend([
             ScalarValue::UInt64(transition.causes.len() as u64),
             ScalarValue::UInt64(transition.evidence.molecule_witnesses),
@@ -525,16 +528,11 @@ fn class_transition_table(comparison: &AnnotationComparison) -> Result<TypedTabl
     Ok(TypedTable::new(schema, rows)?)
 }
 
-fn class_state_cells(state: &ClassState) -> Result<Vec<ScalarValue>> {
-    Ok(vec![
-        optional_string(&state.selected_comparison_gene_id),
-        optional_string(&state.selected_gene_id),
-        ScalarValue::UInt64(state.selected_weight.into()),
-        ScalarValue::Boolean(state.counted),
-        optional_u32(state.canonical_class),
-        json_cell(&state.gene_support)?,
-        json_cell(&state.same_gene_neighbors)?,
-    ])
+/// The gene that a class counts for.
+fn counted_gene_cells(state: &ClassState) -> [ScalarValue; 2] {
+    let gene = state.counted();
+    [gene.map(|gene| &gene.comparison_gene_id), gene.map(|gene| &gene.gene_id)]
+        .map(|id| optional_string(&id.cloned()))
 }
 
 fn cause_table(comparison: &AnnotationComparison) -> Result<TypedTable> {
@@ -580,14 +578,10 @@ fn witness_table(comparison: &AnnotationComparison) -> Result<TypedTable> {
             Field::new("evidence_rows", DataType::UInt64),
             Field::new("changed_rows_total", DataType::UInt64),
             Field::new("changed_rows_omitted", DataType::UInt64),
-            Field::new("annotation_a_selected_comparison_gene_id", DataType::String).nullable(),
-            Field::new("annotation_a_selected_gene_id", DataType::String).nullable(),
-            Field::new("annotation_a_counted", DataType::Boolean),
-            Field::new("annotation_a_canonical_class", DataType::UInt64).nullable(),
-            Field::new("annotation_b_selected_comparison_gene_id", DataType::String).nullable(),
-            Field::new("annotation_b_selected_gene_id", DataType::String).nullable(),
-            Field::new("annotation_b_counted", DataType::Boolean),
-            Field::new("annotation_b_canonical_class", DataType::UInt64).nullable(),
+            Field::new("annotation_a_counted_comparison_gene_id", DataType::String).nullable(),
+            Field::new("annotation_a_counted_gene_id", DataType::String).nullable(),
+            Field::new("annotation_b_counted_comparison_gene_id", DataType::String).nullable(),
+            Field::new("annotation_b_counted_gene_id", DataType::String).nullable(),
             Field::new("contributing_causes", DataType::Json),
             Field::new("changed_row_witnesses", DataType::Json),
         ],
@@ -599,7 +593,7 @@ fn witness_table(comparison: &AnnotationComparison) -> Result<TypedTable> {
             .iter()
             .map(|cause| transition_cause(*cause))
             .collect::<Vec<_>>();
-        rows.push(vec![
+        let mut row = vec![
             ScalarValue::UInt64(witness.ordinal),
             ScalarValue::UInt64(witness.cell.into()),
             cell_barcode(comparison, witness.cell)?,
@@ -609,17 +603,12 @@ fn witness_table(comparison: &AnnotationComparison) -> Result<TypedTable> {
             ScalarValue::UInt64(witness.rows.into()),
             ScalarValue::UInt64(witness.changed_rows_total),
             ScalarValue::UInt64(witness.changed_rows_omitted),
-            optional_string(&witness.before_class.selected_comparison_gene_id),
-            optional_string(&witness.before_class.selected_gene_id),
-            ScalarValue::Boolean(witness.before_class.counted),
-            optional_u32(witness.before_class.canonical_class),
-            optional_string(&witness.after_class.selected_comparison_gene_id),
-            optional_string(&witness.after_class.selected_gene_id),
-            ScalarValue::Boolean(witness.after_class.counted),
-            optional_u32(witness.after_class.canonical_class),
-            json_cell(&causes)?,
-            json_cell(&witness.changed_rows)?,
-        ]);
+        ];
+        for state in [&witness.before_class, &witness.after_class] {
+            row.extend(counted_gene_cells(state));
+        }
+        row.extend([json_cell(&causes)?, json_cell(&witness.changed_rows)?]);
+        rows.push(row);
     }
     Ok(TypedTable::new(schema, rows)?)
 }
@@ -636,10 +625,6 @@ fn cell_barcode(comparison: &AnnotationComparison, cell: u32) -> Result<ScalarVa
         .get(cell as usize)
         .with_context(|| format!("comparison references absent cell id {cell}"))?;
     Ok(ScalarValue::String(barcode.clone()))
-}
-
-fn optional_u32(value: Option<u32>) -> ScalarValue {
-    value.map_or(ScalarValue::Null, |value| ScalarValue::UInt64(value.into()))
 }
 
 fn json_cell<T: Serialize>(value: &T) -> Result<ScalarValue> {
@@ -767,12 +752,15 @@ fn render_text(args: &Args, comparison: &AnnotationComparison, context: &ResultC
     );
     let _ = writeln!(
         text,
-        "Annotation-order tie-break causes are replay-method artifacts, not biological structural changes."
+        "Annotation-order tie-break causes are replay-method artifacts, not biological structural changes; only the rule best-gene has them."
     );
     let _ = writeln!(
         text,
-        "Policy: gene-key={} solo-strand={} archive-passes={}",
-        args.gene_key, args.solo_strand, comparison.archive_passes
+        "Policy: gene-key={} solo-strand={} umi-filter={} archive-passes={}",
+        args.gene_key,
+        args.solo_strand,
+        comparison.umi_filter.name(),
+        comparison.archive_passes
     );
     if comparison.count_deltas.is_empty() {
         let _ = writeln!(text, "No final gene/UMI count differences.");

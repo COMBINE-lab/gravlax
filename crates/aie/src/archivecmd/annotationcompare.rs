@@ -2,20 +2,24 @@
 //!
 //! The archive is decoded once.  Every evidence row is evaluated against both annotations under
 //! the same strand and multimapper policy, but the two sides retain independent class aggregation
-//! and final 1MM UMI collapse.  The resulting count delta therefore remains exact even when a
-//! changed class also changes which neighbouring classes collapse.  The class/state ledger is
-//! complete; molecule records and changed rows are bounded deterministic witnesses. Causes name
+//! and final 1MM UMI collapse, by the same code as gene replay.  The resulting count delta
+//! therefore remains exact even when a changed class also changes which neighbouring classes
+//! collapse.  The ledger states what became of the reads that a class has in every gene, because
+//! STARsolo corrects UMIs within every gene and a class can go different ways.  It is complete; molecule records and changed rows are bounded deterministic witnesses. Causes name
 //! observed state transitions (including an explicit annotation-order tie-break artifact) and
 //! deliberately do not claim unique minimal counterfactual attribution.
 
-use super::StreamingReplayArchive;
-use crate::rows::{Dictionary, Extracted, PatAlt, Row, SAME_SHAPE};
+use super::{umi_filter_note, StreamingReplayArchive};
+use crate::rows::{
+    count_and_trace, Dictionary, Extracted, PatAlt, ReplayTuple, Row, UmiFilter, SAME_SHAPE,
+};
 use crate::shapes::ChunkRecords;
 use anno::assign::SoloStrand;
 use anyhow::{bail, Context, Result};
 use evidence_io::{Block, Junction, Placement, Strand};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs::{self, OpenOptions};
@@ -25,9 +29,10 @@ use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Version 2 describes changed rows by their aligned blocks. Version 1 named entries of the archive's
-/// shape and pattern dictionaries, which readers of the report could not look up.
-pub const REPORT_SCHEMA: &str = "gravlax.annotation-comparison.v2";
+/// Version 3 describes a class by what became of its reads in every gene, and version 2 by one gene.
+/// Version 1 named changed rows by entries of the archive's shape and pattern dictionaries, which
+/// readers of the report could not look up.
+pub const REPORT_SCHEMA: &str = "gravlax.annotation-comparison.v3";
 
 /// How stable annotation identifiers are joined across the two sides.  No gene-symbol join is
 /// performed.  `Unversioned` removes exactly one terminal `.<digits>` suffix and rejects any
@@ -43,6 +48,7 @@ pub enum GeneKeyPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompareOptions {
     pub solo_strand: SoloStrand,
+    pub umi_filter: UmiFilter,
     pub gene_key_policy: GeneKeyPolicy,
     /// Maximum number of molecule witnesses in the whole report.  The bounded scan retains the
     /// earliest directly changed record for each of the first distinct changed classes observed
@@ -56,6 +62,7 @@ impl Default for CompareOptions {
     fn default() -> Self {
         Self {
             solo_strand: SoloStrand::Forward,
+            umi_filter: UmiFilter::default(),
             gene_key_policy: GeneKeyPolicy::Unversioned,
             max_molecule_witnesses: 10_000,
             max_row_transitions_per_molecule: 32,
@@ -80,7 +87,8 @@ pub struct ExactnessBoundary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaySummary {
     pub assigned_rows: u64,
-    pub selected_classes: u64,
+    /// Classes with reads in at least one gene.
+    pub assigned_classes: u64,
     pub final_gene_umis: u64,
 }
 
@@ -103,33 +111,58 @@ pub struct CountDelta {
     pub delta: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GeneSupport {
-    pub comparison_gene_id: String,
-    pub gene_id: String,
-    pub weight: u32,
+/// How a UMI class fares in one gene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneOutcome {
+    /// It is one of the UMIs of this gene.
+    Counted,
+    /// Its reads count for a neighbouring UMI, if at all.
+    Merged,
+    /// It has more reads in another gene.
+    FewerReads,
+    /// It has as many reads in another gene. By the rule `best-gene`, the first gene of the
+    /// annotation counts nevertheless.
+    Tie,
+    /// It has the most reads here only because of neighbouring UMIs.
+    FewerOwnReads,
+    /// It repeats a single base.
+    SingleBase,
 }
 
-/// The independently resolved state of one UMI class on one annotation side.
+impl GeneOutcome {
+    /// Whether the reads are used for this gene rather than given up for another one.
+    fn keeps_gene(self) -> bool {
+        matches!(self, Self::Counted | Self::Merged)
+    }
+}
+
+/// What became of the reads that one UMI class has in one gene.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneState {
+    pub comparison_gene_id: String,
+    pub gene_id: String,
+    pub reads: u32,
+    pub outcome: GeneOutcome,
+    /// The neighbouring class that the reads were moved to.
+    pub merged_into: Option<u32>,
+    /// Reads of neighbouring classes that were moved here. A class can count because of them even
+    /// if its own reads moved on, since STARsolo does not follow corrections further.
+    pub received_reads: u32,
+    /// Neighbouring classes that competed for reads of this gene, sorted by class id.
+    pub neighbors: Vec<u32>,
+}
+
+/// The independently resolved state of one UMI class on one annotation side: its genes, sorted by
+/// comparison key. It counts for at most one of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassState {
-    pub gene_support: Vec<GeneSupport>,
-    pub selected_comparison_gene_id: Option<String>,
-    pub selected_gene_id: Option<String>,
-    pub selected_weight: u32,
-    /// True exactly when this class contributes one final gene/UMI count.
-    pub counted: bool,
-    /// The class that survives greedy 1MM collapse, or `None` when unassigned.
-    pub canonical_class: Option<u32>,
-    /// All adjacent classes assigned to the same gene on this side, sorted by class id.
-    pub same_gene_neighbors: Vec<u32>,
+    pub genes: Vec<GeneState>,
 }
 
 impl ClassState {
-    fn final_contribution(&self) -> Option<&str> {
-        self.counted
-            .then_some(self.selected_comparison_gene_id.as_deref())
-            .flatten()
+    pub fn counted(&self) -> Option<&GeneState> {
+        self.genes.iter().find(|gene| gene.outcome == GeneOutcome::Counted)
     }
 }
 
@@ -248,6 +281,9 @@ pub struct AnnotationComparison {
     /// throughout the report are indexes into this vector.
     pub cell_barcodes: Vec<String>,
     pub gene_key_policy: GeneKeyPolicy,
+    pub umi_filter: UmiFilter,
+    /// Why counts may differ from those of the chosen rule.
+    pub umi_filter_note: Option<String>,
     pub exactness: ExactnessBoundary,
     pub archive_passes: u32,
     pub decoded_chunks: u64,
@@ -370,14 +406,6 @@ pub fn write_comparison_json_noclobber(
     Ok(report)
 }
 
-#[derive(Debug, Clone)]
-struct AssignmentTuple {
-    cell: u32,
-    class: u32,
-    gene: u32,
-    weight: u32,
-}
-
 #[derive(Debug, Default, Clone)]
 struct DirectClassEvidence {
     molecule_records: u64,
@@ -399,10 +427,32 @@ struct MoleculeDraft {
     direct_causes: BTreeSet<TransitionCause>,
 }
 
+/// The reads that have a gene on one side.
+#[derive(Default)]
+struct SideRows {
+    assigned: u64,
+    reads: Vec<ReplayTuple>,
+}
+
+impl SideRows {
+    /// Count the reads that the retained rows of one class stand for.
+    fn add(&mut self, rule: UmiFilter, cell: u32, class: u32, genes: &[Option<u32>], reads: u32) {
+        self.assigned += genes.iter().flatten().count() as u64;
+        rule.divide(genes, reads, |gene, reads| {
+            self.reads.extend(gene.filter(|_| reads > 0).map(|gene| (cell, class, gene, reads)));
+        });
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.assigned += other.assigned;
+        self.reads.append(&mut other.reads);
+    }
+}
+
 #[derive(Default)]
 struct BatchPart {
-    before: Vec<AssignmentTuple>,
-    after: Vec<AssignmentTuple>,
+    before: SideRows,
+    after: SideRows,
     witness_candidates: BTreeMap<u32, MoleculeDraft>,
     class_evidence: BTreeMap<u32, DirectClassEvidence>,
 }
@@ -640,8 +690,7 @@ fn compare_stream(
         archive_version: stream.reader.archive_version(),
         rooted_content_commitment_hex: stream.reader.content_commitment().map(|root| root.to_hex()),
     };
-    let mut before_tuples = Vec::with_capacity(stream.n_mols);
-    let mut after_tuples = Vec::with_capacity(stream.n_mols);
+    let (mut before_rows, mut after_rows) = (SideRows::default(), SideRows::default());
     let mut witness_candidates: BTreeMap<u32, MoleculeDraft> = BTreeMap::new();
     let mut direct = vec![DirectClassEvidence::default(); stream.x.n_classes as usize];
     let mut decoded_molecules = 0usize;
@@ -669,6 +718,7 @@ fn compare_stream(
             .map(|(j, chunk)| {
                 classify_chunk(
                     &stream.x,
+                    stream.cell_of_class(),
                     before,
                     after,
                     gene_keys,
@@ -678,9 +728,9 @@ fn compare_stream(
                 )
             })
             .collect::<Result<_>>()?;
-        for mut part in parts {
-            before_tuples.append(&mut part.before);
-            after_tuples.append(&mut part.after);
+        for part in parts {
+            before_rows.append(part.before);
+            after_rows.append(part.after);
             // A BTreeMap gives deterministic class lookup, but class order is not archive order.
             // Merge by ordinal so a partially filled global budget retains the genuinely earliest
             // distinct changed classes rather than whichever class IDs happen to sort first.
@@ -726,8 +776,8 @@ fn compare_stream(
         &stream.x,
         stream.cell_of_class(),
         gene_keys,
-        before_tuples,
-        after_tuples,
+        before_rows,
+        after_rows,
         witness_candidates,
         direct,
         stream.chunks.len(),
@@ -737,8 +787,10 @@ fn compare_stream(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_chunk(
     x: &Extracted,
+    class_cells: &[u32],
     before: &anno::Annotation,
     after: &anno::Annotation,
     gene_keys: &ComparisonGeneKeys,
@@ -758,6 +810,10 @@ fn classify_chunk(
                 x.n_classes
             );
         }
+        let cell = class_cells.get(mol.umi_class as usize);
+        if cell != Some(&mol.cell) {
+            bail!("class {} belongs to cell {cell:?}, not {}", mol.umi_class, mol.cell);
+        }
         let class_evidence = part.class_evidence.entry(mol.umi_class).or_default();
         class_evidence.molecule_records = class_evidence
             .molecule_records
@@ -767,7 +823,8 @@ fn classify_chunk(
         let mut changed_rows_total = 0u64;
         let mut direct_causes = BTreeSet::new();
         let mut row_index = 0u32;
-        let mut visit = |row: Row, kind: EvidenceKind| -> Result<()> {
+        // Returns the gene that the row is assigned to on both sides.
+        let mut visit = |row: Row, kind: EvidenceKind| -> Result<[Option<u32>; 2]> {
             class_evidence.rows = class_evidence
                 .rows
                 .checked_add(1)
@@ -775,22 +832,10 @@ fn classify_chunk(
             classifier.classify(&row)?;
             let before_genes = classifier.before_genes.as_slice();
             let after_genes = classifier.after_genes.as_slice();
-            if let [gene] = before_genes {
-                part.before.push(AssignmentTuple {
-                    cell: row.cell,
-                    class: row.umi_class,
-                    gene: *gene,
-                    weight: row.weight,
-                });
-            }
-            if let [gene] = after_genes {
-                part.after.push(AssignmentTuple {
-                    cell: row.cell,
-                    class: row.umi_class,
-                    gene: *gene,
-                    weight: row.weight,
-                });
-            }
+            let assigned = [before_genes, after_genes].map(|genes| match genes {
+                [gene] => Some(*gene),
+                _ => None,
+            });
 
             let mut causes = BTreeSet::new();
             if !candidate_sets_equal(
@@ -853,11 +898,18 @@ fn classify_chunk(
             row_index = row_index
                 .checked_add(1)
                 .context("molecule row count exceeds u32")?;
-            Ok(())
+            Ok(assigned)
+        };
+        let mut count = |genes: &[[Option<u32>; 2]], reads: u32| {
+            for (side, rows) in [&mut part.before, &mut part.after].into_iter().enumerate() {
+                let genes: SmallVec<[_; 2]> = genes.iter().map(|both| both[side]).collect();
+                rows.add(options.umi_filter, mol.cell, mol.umi_class, &genes, reads);
+            }
         };
         for chain in &mol.chains {
+            let mut genes = SmallVec::<[_; 2]>::new();
             for &(pos, shape) in &chain.reps {
-                visit(
+                genes.push(visit(
                     Row {
                         cell: mol.cell,
                         umi_class: mol.umi_class,
@@ -869,11 +921,12 @@ fn classify_chunk(
                         pattern: u32::MAX,
                     },
                     EvidenceKind::UniqueRepresentative,
-                )?;
+                )?);
             }
+            count(&genes, chain.weight);
         }
         for &(pos, shape, pattern, weight) in &mol.mms {
-            visit(
+            let genes = visit(
                 Row {
                     cell: mol.cell,
                     umi_class: mol.umi_class,
@@ -886,6 +939,7 @@ fn classify_chunk(
                 },
                 EvidenceKind::MultimapperSignature,
             )?;
+            count(&[genes], weight);
         }
         let chrom = x
             .chrom_names
@@ -979,247 +1033,270 @@ fn candidate_keys(candidates: &[GeneIdentity]) -> Vec<&str> {
         .collect()
 }
 
-fn support_keys(support: &[GeneSupport]) -> Vec<(&str, u32)> {
-    support
-        .iter()
-        .map(|entry| (entry.comparison_gene_id.as_str(), entry.weight))
-        .collect()
+impl ComparisonGeneKeys {
+    /// The rank of every gene of both annotations among all comparison keys. Genes with the same
+    /// rank are the same gene.
+    fn ranks(&self) -> [Vec<u32>; 2] {
+        let keys: BTreeSet<&String> =
+            self.before.original_by_key.keys().chain(self.after.original_by_key.keys()).collect();
+        let ranks: BTreeMap<&String, u32> = keys.into_iter().zip(0..).collect();
+        [&self.before, &self.after]
+            .map(|side| side.by_gene.iter().map(|gene| ranks[&gene.comparison_gene_id]).collect())
+    }
 }
 
-fn has_tied_selected_maximum(state: &ClassState) -> bool {
-    let Some(maximum) = state.gene_support.iter().map(|entry| entry.weight).max() else {
-        return false;
-    };
-    state.selected_weight == maximum
-        && state
-            .gene_support
-            .iter()
-            .filter(|entry| entry.weight == maximum)
-            .count()
-            > 1
+/// Which classes are a sequencing error apart. Those of class `c` are
+/// `classes[offsets[c]..offsets[c + 1]]`, sorted.
+struct Neighbors {
+    offsets: Vec<usize>,
+    classes: Vec<u32>,
 }
 
-fn annotation_order_tie_break_changed(before: &ClassState, after: &ClassState) -> bool {
-    before.selected_comparison_gene_id != after.selected_comparison_gene_id
-        && support_keys(&before.gene_support) == support_keys(&after.gene_support)
-        && has_tied_selected_maximum(before)
-        && has_tied_selected_maximum(after)
+impl Neighbors {
+    fn new(x: &Extracted, class_cells: &[u32]) -> Result<Self> {
+        let n = x.n_classes as usize;
+        if class_cells.len() != n {
+            bail!("cell-of-class table has {} values for {n} classes", class_cells.len());
+        }
+        let links = x.umi_links(class_cells);
+        let mut offsets = vec![0usize; n + 1];
+        for &(a, b) in links.iter() {
+            if a.max(b) as usize >= n {
+                bail!("UMI edge ({a}, {b}) references a class beyond {n}");
+            }
+            if class_cells[a as usize] != class_cells[b as usize] {
+                bail!("UMI edge ({a}, {b}) crosses cells");
+            }
+            offsets[a as usize + 1] += 1;
+            offsets[b as usize + 1] += 1;
+        }
+        for class in 0..n {
+            offsets[class + 1] += offsets[class];
+        }
+        let mut next = offsets.clone();
+        let mut classes = vec![0; offsets[n]];
+        for &(a, b) in links.iter() {
+            for (from, to) in [(a, b), (b, a)] {
+                classes[next[from as usize]] = to;
+                next[from as usize] += 1;
+            }
+        }
+        for class in 0..n {
+            classes[offsets[class]..offsets[class + 1]].sort_unstable();
+        }
+        Ok(Self { offsets, classes })
+    }
+
+    fn of(&self, class: u32) -> &[u32] {
+        &self.classes[self.offsets[class as usize]..self.offsets[class as usize + 1]]
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-struct InternalOutcome {
-    support: Vec<(u32, u32)>,
-    selected_gene: Option<u32>,
-    selected_weight: u32,
-    canonical_class: Option<u32>,
-    same_gene_neighbors: Vec<u32>,
+/// What became of the reads that a class has in one gene. See [`GeneState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GeneRow {
+    class: u32,
+    /// Rank of the gene among the genes of both annotations.
+    key: u32,
+    gene: u32,
+    reads: u32,
+    to: u32,
+    received: u32,
+    outcome: GeneOutcome,
 }
 
-struct SideCollapse {
+impl GeneRow {
+    /// Reads of this gene once neighbouring UMIs are merged.
+    fn merged_reads(&self) -> u32 {
+        self.received + if self.to == self.class { self.reads } else { 0 }
+    }
+
+    /// Whether the class takes part in merging neighbouring UMIs of this gene.
+    fn competes(&self, rule: UmiFilter) -> bool {
+        match rule {
+            UmiFilter::BestGene => self.outcome.keeps_gene(),
+            UmiFilter::Starsolo => self.outcome != GeneOutcome::SingleBase,
+        }
+    }
+}
+
+/// One annotation's counts, and what they come from.
+struct Side {
+    rule: UmiFilter,
     counts: BTreeMap<(u32, String), u32>,
-    outcomes: Vec<InternalOutcome>,
+    /// Sorted by class and key.
+    rows: Vec<GeneRow>,
+    /// The rows of class `c` are `rows[offsets[c]..offsets[c + 1]]`.
+    offsets: Vec<usize>,
     assigned_rows: u64,
-    selected_classes: u64,
+    assigned_classes: u64,
     final_gene_umis: u64,
 }
 
-fn collapse_side(
-    x: &Extracted,
-    class_cells: &[u32],
-    umi_links: &[(u32, u32)],
-    gene_keys: &GeneKeyIndex,
-    mut tuples: Vec<AssignmentTuple>,
-) -> Result<SideCollapse> {
-    if class_cells.len() != x.n_classes as usize {
-        bail!(
-            "cell-of-class table has {} values for {} classes",
-            class_cells.len(),
-            x.n_classes
-        );
-    }
-    let assigned_rows = u64::try_from(tuples.len()).context("assigned-row count exceeds u64")?;
-    tuples.sort_unstable_by_key(|t| (t.cell, t.class, t.gene, t.weight));
-    let mut outcomes = vec![InternalOutcome::default(); x.n_classes as usize];
-    let mut kept: Vec<(u32, u32, u32, u32)> = Vec::new(); // cell, gene, class, weight
-    let mut i = 0usize;
-    while i < tuples.len() {
-        let cell = tuples[i].cell;
-        let class = tuples[i].class;
-        let expected_cell = *class_cells
-            .get(class as usize)
-            .with_context(|| format!("assignment references class {class} beyond class table"))?;
-        if cell != expected_cell {
-            bail!("class {class} belongs to cell {expected_cell}, not assignment cell {cell}");
+impl Side {
+    fn new(
+        x: &Extracted,
+        rule: UmiFilter,
+        genes: &GeneKeyIndex,
+        ranks: &[u32],
+        reads: SideRows,
+    ) -> Result<Self> {
+        let (local_counts, mut trace) = count_and_trace(x, rule, reads.reads)?;
+        trace.par_sort_unstable_by_key(|r| (r.class, ranks[r.gene as usize]));
+        let n = x.n_classes as usize;
+        let mut offsets = vec![0usize; n + 1];
+        for r in &trace {
+            offsets[r.class as usize + 1] += 1;
         }
-        let mut support = Vec::new();
-        while i < tuples.len() && tuples[i].cell == cell && tuples[i].class == class {
-            let gene = tuples[i].gene;
-            gene_keys.identity(gene)?;
-            let mut weight = 0u32;
-            while i < tuples.len()
-                && tuples[i].cell == cell
-                && tuples[i].class == class
-                && tuples[i].gene == gene
-            {
-                weight = weight
-                    .checked_add(tuples[i].weight)
-                    .context("per-class gene evidence weight exceeds u32")?;
-                i += 1;
-            }
-            support.push((gene, weight));
+        for class in 0..n {
+            offsets[class + 1] += offsets[class];
         }
-        let &(best_gene, best_weight) = support
+        let mut rows: Vec<GeneRow> = trace
             .iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .context("assigned class has no gene support")?;
-        outcomes[class as usize].support = support;
-        outcomes[class as usize].selected_gene = Some(best_gene);
-        outcomes[class as usize].selected_weight = best_weight;
-        kept.push((cell, best_gene, class, best_weight));
-    }
-
-    let mut adjacency = vec![Vec::<u32>::new(); x.n_classes as usize];
-    for &(a, b) in umi_links {
-        if a >= x.n_classes || b >= x.n_classes {
-            bail!(
-                "UMI edge ({a}, {b}) references a class beyond {}",
-                x.n_classes
-            );
-        }
-        if class_cells[a as usize] != class_cells[b as usize] {
-            bail!("UMI edge ({a}, {b}) crosses cells");
-        }
-        adjacency[a as usize].push(b);
-        adjacency[b as usize].push(a);
-    }
-    for neighbors in &mut adjacency {
-        neighbors.sort_unstable();
-        neighbors.dedup();
-    }
-
-    kept.sort_unstable();
-    let mut local_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    let mut k0 = 0usize;
-    while k0 < kept.len() {
-        let cell = kept[k0].0;
-        let gene = kept[k0].1;
-        let mut k1 = k0 + 1;
-        while k1 < kept.len() && kept[k1].0 == cell && kept[k1].1 == gene {
-            k1 += 1;
-        }
-        let mut order: Vec<(u32, u32)> = kept[k0..k1]
-            .iter()
-            .map(|entry| (entry.2, entry.3))
+            .map(|r| GeneRow {
+                class: r.class,
+                key: ranks[r.gene as usize],
+                gene: r.gene,
+                reads: r.reads,
+                to: r.to,
+                received: 0,
+                outcome: GeneOutcome::Merged,
+            })
             .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut by_class: Vec<(u32, usize)> = order
-            .iter()
-            .enumerate()
-            .map(|(rank, (class, _))| (*class, rank))
-            .collect();
-        by_class.sort_unstable();
-        let mut canonical_rank = vec![0usize; order.len()];
-        let mut roots = 0u32;
-        for (rank, &(class, _)) in order.iter().enumerate() {
-            let mut eligible = Vec::new();
-            let mut target_rank: Option<usize> = None;
-            for &neighbor in &adjacency[class as usize] {
-                if let Ok(position) = by_class.binary_search_by_key(&neighbor, |entry| entry.0) {
-                    let neighbor_rank = by_class[position].1;
-                    eligible.push(neighbor);
-                    if neighbor_rank < rank {
-                        target_rank =
-                            Some(target_rank.map_or(neighbor_rank, |old| old.min(neighbor_rank)));
-                    }
-                }
+        for r in &trace {
+            let key = ranks[r.gene as usize];
+            let class = offsets[r.to as usize]..offsets[r.to as usize + 1];
+            let target = rows[class]
+                .iter_mut()
+                .find(|row| row.key == key)
+                .context("reads were moved to a class without this gene")?;
+            if r.to != r.class {
+                target.received += r.reads;
             }
-            eligible.sort_unstable();
-            eligible.dedup();
-            outcomes[class as usize].same_gene_neighbors = eligible;
-            if let Some(target) = target_rank {
-                canonical_rank[rank] = canonical_rank[target];
-            } else {
-                canonical_rank[rank] = rank;
-                roots = roots
-                    .checked_add(1)
-                    .context("collapsed root count exceeds u32")?;
+            if r.counted {
+                target.outcome = GeneOutcome::Counted;
             }
-            outcomes[class as usize].canonical_class = Some(order[canonical_rank[rank]].0);
         }
-        local_counts.insert((cell, gene), roots);
-        k0 = k1;
-    }
+        drop(trace);
+        for rows in rows.chunk_by_mut(|a, b| a.class == b.class) {
+            settle(rows, rule, rule.ignores(x, rows[0].class));
+        }
 
-    let mut counts: BTreeMap<(u32, String), u32> = BTreeMap::new();
-    for ((cell, gene), count) in local_counts {
-        let comparison_gene_id = gene_keys.identity(gene)?.comparison_gene_id.clone();
-        let entry = counts.entry((cell, comparison_gene_id)).or_default();
-        *entry = entry
-            .checked_add(count)
-            .context("stable-gene count exceeds u32")?;
-    }
-    let selected_classes = outcomes
-        .iter()
-        .filter(|outcome| outcome.selected_gene.is_some())
-        .count() as u64;
-    let final_gene_umis = counts.values().try_fold(0u64, |sum, &count| {
-        sum.checked_add(u64::from(count))
-            .context("final gene/UMI total exceeds u64")
-    })?;
-    Ok(SideCollapse {
-        counts,
-        outcomes,
-        assigned_rows,
-        selected_classes,
-        final_gene_umis,
-    })
-}
-
-fn public_state(outcome: &InternalOutcome, gene_keys: &GeneKeyIndex) -> Result<ClassState> {
-    let mut support_by_id: BTreeMap<String, (String, u32)> = BTreeMap::new();
-    for &(gene, weight) in &outcome.support {
-        let identity = gene_keys.identity(gene)?;
-        let entry = support_by_id
-            .entry(identity.comparison_gene_id.clone())
-            .or_insert_with(|| (identity.gene_id.clone(), 0));
-        entry.1 = entry
-            .1
-            .checked_add(weight)
-            .context("stable-gene support exceeds u32")?;
-    }
-    let gene_support = support_by_id
-        .into_iter()
-        .map(|(comparison_gene_id, (gene_id, weight))| GeneSupport {
-            comparison_gene_id,
-            gene_id,
-            weight,
+        let mut counts = BTreeMap::new();
+        for ((cell, gene), umis) in local_counts {
+            counts.insert((cell, genes.identity(gene)?.comparison_gene_id.clone()), umis);
+        }
+        let final_gene_umis = counts.values().map(|&umis| u64::from(umis)).sum();
+        let counted = rows.iter().filter(|row| row.outcome == GeneOutcome::Counted).count() as u64;
+        if counted != final_gene_umis {
+            bail!("the ledger has {counted} counted UMIs instead of {final_gene_umis}");
+        }
+        Ok(Self {
+            rule,
+            counts,
+            assigned_rows: reads.assigned,
+            assigned_classes: offsets.windows(2).filter(|w| w[0] < w[1]).count() as u64,
+            final_gene_umis,
+            rows,
+            offsets,
         })
-        .collect();
-    let selected_identity = outcome
-        .selected_gene
-        .map(|gene| gene_keys.identity(gene).cloned())
-        .transpose()?;
-    Ok(ClassState {
-        gene_support,
-        selected_comparison_gene_id: selected_identity
-            .as_ref()
-            .map(|identity| identity.comparison_gene_id.clone()),
-        selected_gene_id: selected_identity.map(|identity| identity.gene_id),
-        selected_weight: outcome.selected_weight,
-        counted: false,
-        canonical_class: outcome.canonical_class,
-        same_gene_neighbors: outcome.same_gene_neighbors.clone(),
-    })
+    }
+
+    fn of(&self, class: u32) -> &[GeneRow] {
+        &self.rows[self.offsets[class as usize]..self.offsets[class as usize + 1]]
+    }
+
+    /// The neighbours of a class that compete for reads of the gene with this key.
+    fn neighbors<'a>(
+        &'a self,
+        row: &'a GeneRow,
+        neighbors: &'a Neighbors,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let all = if row.competes(self.rule) { neighbors.of(row.class) } else { &[] };
+        all.iter().copied().filter(|&class| {
+            self.of(class).iter().any(|other| other.key == row.key && other.competes(self.rule))
+        })
+    }
+
+    fn state(&self, class: u32, genes: &GeneKeyIndex, neighbors: &Neighbors) -> Result<ClassState> {
+        let of_gene = |row: &GeneRow| {
+            let identity = genes.identity(row.gene)?.clone();
+            Ok(GeneState {
+                comparison_gene_id: identity.comparison_gene_id,
+                gene_id: identity.gene_id,
+                reads: row.reads,
+                outcome: row.outcome,
+                merged_into: (row.to != class).then_some(row.to),
+                received_reads: row.received,
+                neighbors: self.neighbors(row, neighbors).collect(),
+            })
+        };
+        Ok(ClassState { genes: self.of(class).iter().map(of_gene).collect::<Result<_>>()? })
+    }
 }
 
-fn state_for_class(
-    class: u32,
-    outcome: &InternalOutcome,
-    gene_keys: &GeneKeyIndex,
-) -> Result<ClassState> {
-    let mut state = public_state(outcome, gene_keys)?;
-    state.counted = state.canonical_class == Some(class);
-    Ok(state)
+/// Find out why a class does not count for the genes that it does not count for. The other
+/// outcomes are known already.
+fn settle(rows: &mut [GeneRow], rule: UmiFilter, ignored: bool) {
+    // Genes compete before neighbouring UMIs are merged by the rule `best-gene`, and afterwards by
+    // STARsolo's.
+    let weight = |row: &GeneRow| match rule {
+        UmiFilter::BestGene => row.reads,
+        UmiFilter::Starsolo => row.merged_reads(),
+    };
+    let most = rows.iter().map(weight).max().unwrap_or(0);
+    let tied = rows.iter().filter(|row| weight(row) == most).count() > 1;
+    for row in rows {
+        if ignored {
+            row.outcome = GeneOutcome::SingleBase;
+        } else if row.outcome != GeneOutcome::Counted && row.merged_reads() > 0 {
+            row.outcome = match (weight(row) == most, tied) {
+                (false, _) => GeneOutcome::FewerReads,
+                (true, true) => GeneOutcome::Tie,
+                (true, false) => GeneOutcome::FewerOwnReads,
+            };
+        }
+    }
+}
+
+/// How the state of a class differs between the annotations.
+fn state_changes(class: u32, sides: [&Side; 2], neighbors: &Neighbors) -> Vec<TransitionCause> {
+    let rows = sides.map(|side| side.of(class));
+    let differs = |of: fn(&[GeneRow]) -> Vec<(u32, u32)>| of(rows[0]) != of(rows[1]);
+    let support = differs(|rows| rows.iter().map(|row| (row.key, row.reads)).collect());
+    let winner = differs(|rows| {
+        rows.iter().filter(|row| row.outcome.keeps_gene()).map(|row| (row.key, 0)).collect()
+    });
+    let counted = |rows: &[GeneRow]| {
+        rows.iter().find(|row| row.outcome == GeneOutcome::Counted).map(|row| row.key)
+    };
+    // Where reads of this class go and how many come, for whichever gene.
+    let merging = |rows: &[GeneRow]| {
+        let moved = rows.iter().map(|row| row.to).filter(|&to| to != class);
+        let received: u32 = rows.iter().map(|row| row.received).sum();
+        (counted(rows).is_some(), received, moved.collect::<BTreeSet<_>>())
+    };
+    let competitors = |side: &Side| -> BTreeSet<u32> {
+        side.of(class).iter().flat_map(|row| side.neighbors(row, neighbors)).collect()
+    };
+    [
+        (TransitionCause::ClassSupportChanged, support),
+        // With the same reads in every gene, only the order of tied genes can change the choice.
+        (
+            TransitionCause::AnnotationOrderTieBreakChanged,
+            sides[0].rule == UmiFilter::BestGene && winner && !support,
+        ),
+        (TransitionCause::ClassWinnerChanged, winner),
+        (
+            TransitionCause::CollapseNeighborhoodChanged,
+            competitors(sides[0]) != competitors(sides[1]),
+        ),
+        (TransitionCause::CollapseOutcomeChanged, merging(rows[0]) != merging(rows[1])),
+        (TransitionCause::FinalContributionChanged, counted(rows[0]) != counted(rows[1])),
+    ]
+    .into_iter()
+    .filter_map(|(cause, changed)| changed.then_some(cause))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1227,8 +1304,8 @@ fn build_report(
     x: &Extracted,
     class_cells: &[u32],
     gene_keys: &ComparisonGeneKeys,
-    before_tuples: Vec<AssignmentTuple>,
-    after_tuples: Vec<AssignmentTuple>,
+    before_rows: SideRows,
+    after_rows: SideRows,
     mut witness_candidates: BTreeMap<u32, MoleculeDraft>,
     direct: Vec<DirectClassEvidence>,
     decoded_chunks: usize,
@@ -1236,9 +1313,16 @@ fn build_report(
     archive_identity: ArchiveIdentity,
     options: CompareOptions,
 ) -> Result<AnnotationComparison> {
-    let links = x.umi_links(class_cells);
-    let before = collapse_side(x, class_cells, &links, &gene_keys.before, before_tuples)?;
-    let after = collapse_side(x, class_cells, &links, &gene_keys.after, after_tuples)?;
+    let rule = options.umi_filter;
+    let neighbors = Neighbors::new(x, class_cells)?;
+    let ranks = gene_keys.ranks();
+    let [before, after] = {
+        let (before, after) = rayon::join(
+            || Side::new(x, rule, &gene_keys.before, &ranks[0], before_rows),
+            || Side::new(x, rule, &gene_keys.after, &ranks[1], after_rows),
+        );
+        [before?, after?]
+    };
 
     let mut all_count_keys = BTreeSet::new();
     all_count_keys.extend(before.counts.keys().cloned());
@@ -1269,68 +1353,49 @@ fn build_report(
         }
     }
 
-    let mut transitions_by_class: Vec<Option<(ClassState, ClassState, Vec<TransitionCause>)>> =
-        vec![None; x.n_classes as usize];
-    let mut class_transitions = Vec::new();
-    for class in 0..x.n_classes {
-        let before_state =
-            state_for_class(class, &before.outcomes[class as usize], &gene_keys.before)?;
-        let after_state =
-            state_for_class(class, &after.outcomes[class as usize], &gene_keys.after)?;
-        let mut causes = direct[class as usize].causes.clone();
-        if support_keys(&before_state.gene_support) != support_keys(&after_state.gene_support) {
-            causes.insert(TransitionCause::ClassSupportChanged);
-        }
-        if annotation_order_tie_break_changed(&before_state, &after_state) {
-            causes.insert(TransitionCause::AnnotationOrderTieBreakChanged);
-        }
-        if before_state.selected_comparison_gene_id != after_state.selected_comparison_gene_id {
-            causes.insert(TransitionCause::ClassWinnerChanged);
-        }
-        if before_state.same_gene_neighbors != after_state.same_gene_neighbors {
-            causes.insert(TransitionCause::CollapseNeighborhoodChanged);
-        }
-        if before_state.counted != after_state.counted
-            || before_state.canonical_class != after_state.canonical_class
-        {
-            causes.insert(TransitionCause::CollapseOutcomeChanged);
-        }
-        if before_state.final_contribution() != after_state.final_contribution() {
-            causes.insert(TransitionCause::FinalContributionChanged);
-        }
+    let transition = |class: u32| -> Result<Option<ClassTransition>> {
+        let direct = &direct[class as usize];
+        let mut causes = direct.causes.clone();
+        causes.extend(state_changes(class, [&before, &after], &neighbors));
         if causes.is_empty() {
-            continue;
+            return Ok(None);
         }
-        let kind = match (
-            before_state.final_contribution(),
-            after_state.final_contribution(),
-        ) {
-            (None, Some(_)) => ClassTransitionKind::GainedFinalCount,
-            (Some(_), None) => ClassTransitionKind::LostFinalCount,
-            (Some(left), Some(right)) if left != right => ClassTransitionKind::ReassignedFinalCount,
+        let states = [
+            before.state(class, &gene_keys.before, &neighbors)?,
+            after.state(class, &gene_keys.after, &neighbors)?,
+        ];
+        let counted = states.each_ref().map(|state| {
+            state.counted().map(|gene| gene.comparison_gene_id.as_str())
+        });
+        let kind = match counted {
+            [None, Some(_)] => ClassTransitionKind::GainedFinalCount,
+            [Some(_), None] => ClassTransitionKind::LostFinalCount,
+            [Some(left), Some(right)] if left != right => ClassTransitionKind::ReassignedFinalCount,
             _ => ClassTransitionKind::ChangedWithoutFinalCountDelta,
         };
-        let causes: Vec<_> = causes.into_iter().collect();
-        transitions_by_class[class as usize] =
-            Some((before_state.clone(), after_state.clone(), causes.clone()));
-        class_transitions.push(ClassTransition {
+        let [before, after] = states;
+        Ok(Some(ClassTransition {
             cell: class_cells[class as usize],
             umi_class: class,
             kind,
             evidence: ClassEvidenceSummary {
-                molecule_records: direct[class as usize].molecule_records,
-                rows: direct[class as usize].rows,
-                changed_rows: direct[class as usize].changed_rows,
+                molecule_records: direct.molecule_records,
+                rows: direct.rows,
+                changed_rows: direct.changed_rows,
                 molecule_witnesses: 0,
-                omitted_molecule_witnesses: direct[class as usize].molecule_records,
+                omitted_molecule_witnesses: direct.molecule_records,
                 changed_row_witnesses: 0,
-                omitted_changed_row_witnesses: direct[class as usize].changed_rows,
+                omitted_changed_row_witnesses: direct.changed_rows,
             },
-            before: before_state,
-            after: after_state,
-            causes,
-        });
-    }
+            before,
+            after,
+            causes: causes.into_iter().collect(),
+        }))
+    };
+    let mut class_transitions: Vec<ClassTransition> = (0..x.n_classes)
+        .into_par_iter()
+        .filter_map(|class| transition(class).transpose())
+        .collect::<Result<_>>()?;
     class_transitions.sort_by_key(|transition| (transition.cell, transition.umi_class));
 
     let changed_molecule_records = class_transitions.iter().try_fold(0u64, |sum, transition| {
@@ -1345,12 +1410,8 @@ fn build_report(
         let Some(draft) = witness_candidates.remove(&transition.umi_class) else {
             continue;
         };
-        let Some((before_state, after_state, class_causes)) =
-            transitions_by_class[draft.class as usize].as_ref()
-        else {
-            continue;
-        };
-        let mut causes: BTreeSet<_> = class_causes
+        let mut causes: BTreeSet<_> = transition
+            .causes
             .iter()
             .copied()
             .filter(|cause| {
@@ -1389,8 +1450,8 @@ fn build_report(
             changed_rows: draft.changed_rows,
             changed_rows_total: draft.changed_rows_total,
             changed_rows_omitted,
-            before_class: before_state.clone(),
-            after_class: after_state.clone(),
+            before_class: transition.before.clone(),
+            after_class: transition.after.clone(),
             causes: causes.into_iter().collect(),
         });
     }
@@ -1416,6 +1477,8 @@ fn build_report(
         archive_identity,
         cell_barcodes: x.barcodes().names().collect(),
         gene_key_policy: options.gene_key_policy,
+        umi_filter: rule,
+        umi_filter_note: umi_filter_note(rule, x).map(Into::into),
         exactness: ExactnessBoundary {
             final_count_deltas_are_exact: true,
             class_state_ledger_is_complete: true,
@@ -1431,12 +1494,12 @@ fn build_report(
         molecule_witnesses_omitted,
         before: ReplaySummary {
             assigned_rows: before.assigned_rows,
-            selected_classes: before.selected_classes,
+            assigned_classes: before.assigned_classes,
             final_gene_umis: before.final_gene_umis,
         },
         after: ReplaySummary {
             assigned_rows: after.assigned_rows,
-            selected_classes: after.selected_classes,
+            assigned_classes: after.assigned_classes,
             final_gene_umis: after.final_gene_umis,
         },
         count_deltas,
@@ -1516,6 +1579,21 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
+
+    const BEST_GENE: CompareOptions = CompareOptions {
+        solo_strand: SoloStrand::Forward,
+        umi_filter: UmiFilter::BestGene,
+        gene_key_policy: GeneKeyPolicy::Unversioned,
+        max_molecule_witnesses: 10_000,
+        max_row_transitions_per_molecule: 32,
+    };
+
+    /// Comparison key, reads, and outcome for every gene of a class.
+    fn fates(state: &ClassState) -> Vec<(&str, u32, GeneOutcome)> {
+        let fate = |gene: &GeneState| (gene.reads, gene.outcome);
+        let genes = state.genes.iter().map(|gene| (gene.comparison_gene_id.as_str(), fate(gene)));
+        genes.map(|(key, (reads, outcome))| (key, reads, outcome)).collect()
+    }
 
     struct TestDir(PathBuf);
 
@@ -1646,12 +1724,13 @@ mod tests {
         before: &anno::Annotation,
         after: &anno::Annotation,
         policy: GeneKeyPolicy,
+        rule: UmiFilter,
     ) -> (Vec<CountDelta>, u64, u64, u64, u64) {
         let keys = ComparisonGeneKeys::new(before, after, policy).unwrap();
         let (before_counts, before_rows, before_total) =
-            replay_rows_stranded(x, before, SoloStrand::Forward);
+            replay_rows_stranded(x, before, SoloStrand::Forward, rule);
         let (after_counts, after_rows, after_total) =
-            replay_rows_stranded(x, after, SoloStrand::Forward);
+            replay_rows_stranded(x, after, SoloStrand::Forward, rule);
         let mut b = BTreeMap::<(u32, String), u32>::new();
         let mut a = BTreeMap::<(u32, String), u32>::new();
         for ((cell, gene), count) in before_counts {
@@ -1763,7 +1842,7 @@ mod tests {
         let archive = write_test_archive(&dir, "x.aie", &x, 500);
         let ab = compare_archive(&archive, &a, &b, CompareOptions::default()).unwrap();
         let ba = compare_archive(&archive, &b, &a, CompareOptions::default()).unwrap();
-        let (expected, br, bt, ar, at) = reference_deltas(&x, &a, &b, GeneKeyPolicy::Unversioned);
+        let (expected, br, bt, ar, at) = reference_deltas(&x, &a, &b, GeneKeyPolicy::Unversioned, UmiFilter::Starsolo);
 
         assert_eq!(ab.count_deltas, expected);
         assert_eq!(
@@ -1824,6 +1903,9 @@ mod tests {
             compare_archive(&archive, &a, &b, CompareOptions::default()).unwrap()
         });
         assert_eq!((found.before.final_gene_umis, found.after.final_gene_umis), (2, 2));
+        // Only the archive with global pairs lacks the order of neighbours.
+        assert!(expected.umi_filter_note.is_some() && found.umi_filter_note.is_none());
+        found.umi_filter_note = expected.umi_filter_note.clone();
         found.archive_identity = expected.archive_identity.clone();
         assert_eq!(found, expected);
     }
@@ -1839,9 +1921,9 @@ mod tests {
         // difference is that equal support is resolved by each annotation's local gene order.
         let x = extracted(vec![molecule(0, 100, 1), molecule(0, 300, 1)], vec![], 1);
         let archive = write_test_archive(&dir, "x.aie", &x, 500);
-        let report = compare_archive(&archive, &before, &after, CompareOptions::default()).unwrap();
+        let report = compare_archive(&archive, &before, &after, BEST_GENE).unwrap();
         let (expected, before_rows, before_total, after_rows, after_total) =
-            reference_deltas(&x, &before, &after, GeneKeyPolicy::Unversioned);
+            reference_deltas(&x, &before, &after, GeneKeyPolicy::Unversioned, UmiFilter::BestGene);
 
         assert_eq!(report.count_deltas, expected);
         assert_eq!(report.before.assigned_rows, before_rows);
@@ -1857,12 +1939,9 @@ mod tests {
         assert_eq!(report.class_transitions.len(), 1);
         let transition = &report.class_transitions[0];
         assert_eq!(transition.kind, ClassTransitionKind::ReassignedFinalCount);
-        assert_eq!(
-            transition.before.gene_support,
-            transition.after.gene_support
-        );
-        assert_eq!(transition.before.selected_weight, 1);
-        assert_eq!(transition.after.selected_weight, 1);
+        use GeneOutcome::{Counted, Tie};
+        assert_eq!(fates(&transition.before), [("GA", 1, Counted), ("GB", 1, Tie)]);
+        assert_eq!(fates(&transition.after), [("GA", 1, Tie), ("GB", 1, Counted)]);
         assert_eq!(transition.evidence.changed_rows, 0);
         assert!(transition
             .causes
@@ -1877,6 +1956,12 @@ mod tests {
             .causes
             .contains(&TransitionCause::ClassSupportChanged));
         assert!(report.molecule_witnesses.is_empty());
+
+        // STARsolo's rule counts such a UMI for neither gene, in whichever order they come.
+        let report = compare_archive(&archive, &before, &after, CompareOptions::default()).unwrap();
+        assert_eq!((report.before.final_gene_umis, report.after.final_gene_umis), (0, 0));
+        assert_eq!(report.before.assigned_classes, 1);
+        assert!(report.count_deltas.is_empty() && report.class_transitions.is_empty());
     }
 
     #[test]
@@ -1922,8 +2007,125 @@ mod tests {
         assert!(class1
             .causes
             .contains(&TransitionCause::CollapseOutcomeChanged));
-        assert_eq!(class1.before.canonical_class, Some(0));
-        assert_eq!(class1.after.canonical_class, Some(1));
+        let [before, after] = [&class1.before.genes[0], &class1.after.genes[0]];
+        assert_eq!((before.outcome, before.merged_into), (GeneOutcome::Merged, Some(0)));
+        assert_eq!((after.outcome, after.merged_into), (GeneOutcome::Counted, None));
+        assert_eq!((&before.neighbors, &after.neighbors), (&vec![0], &vec![]));
+        assert_eq!(class0.before.genes[0].received_reads, 1);
+    }
+
+    /// STARsolo corrects UMIs within every gene, so one UMI can go different ways.
+    #[test]
+    fn reads_of_a_umi_in_two_genes_go_different_ways() {
+        use GeneOutcome::{Counted, FewerOwnReads, FewerReads, Merged, Tie};
+        let dir = TestDir::new("two-ways");
+        let gene_a = exon("chr1", 101, 180, "GA", "TA");
+        let gene_b = exon("chr1", 301, 380, "GB", "TB");
+        let before = annotation(&dir, "before.gtf", &format!("{gene_a}{gene_b}"));
+        let after = annotation(&dir, "after.gtf", &gene_a);
+        let state = |mols: Vec<MolRec>, edges: Vec<(u32, u32)>, n_classes: u32| {
+            let x = extracted(mols, edges, n_classes);
+            let archive = write_test_archive(&dir, &format!("{n_classes}.aie"), &x, 500);
+            let report =
+                compare_archive(&archive, &before, &after, CompareOptions::default()).unwrap();
+            std::fs::remove_file(archive).unwrap();
+            let (expected, _, bt, _, at) = reference_deltas(
+                &x,
+                &before,
+                &after,
+                GeneKeyPolicy::Unversioned,
+                UmiFilter::Starsolo,
+            );
+            assert_eq!(report.count_deltas, expected);
+            assert_eq!((report.before.final_gene_umis, report.after.final_gene_umis), (bt, at));
+            report.class_transitions
+        };
+
+        // UMI 0 has three reads in GA and one in GB, and UMI 1 has five reads in GB.
+        let mols = vec![molecule(0, 100, 3), molecule(0, 300, 1), molecule(1, 300, 5)];
+        let changed = state(mols, vec![(0, 1)], 2);
+        assert_eq!(fates(&changed[0].before), [("GA", 3, Counted), ("GB", 1, Merged)]);
+        assert_eq!(changed[0].before.genes[1].merged_into, Some(1));
+        assert_eq!(changed[0].before.genes[0].neighbors, [0u32; 0]);
+        assert_eq!(changed[0].before.genes[1].neighbors, [1]);
+        assert_eq!(changed[0].kind, ClassTransitionKind::ChangedWithoutFinalCountDelta);
+        assert_eq!(changed[1].before.genes[0].received_reads, 1);
+        assert_eq!(changed[1].kind, ClassTransitionKind::LostFinalCount);
+
+        // With as many reads in both genes, UMI 0 counts for GA only if GB is unknown.
+        let changed = state(vec![molecule(0, 100, 2), molecule(0, 300, 2)], vec![], 1);
+        assert_eq!(fates(&changed[0].before), [("GA", 2, Tie), ("GB", 2, Tie)]);
+        assert_eq!(fates(&changed[0].after), [("GA", 2, Counted)]);
+        assert_eq!(changed[0].kind, ClassTransitionKind::GainedFinalCount);
+
+        // UMI 0 has most reads in GB, but only because UMI 1 adds two to its own two.
+        let mols = vec![molecule(0, 100, 3), molecule(0, 300, 2), molecule(1, 300, 2)];
+        let changed = state(mols, vec![(0, 1)], 2);
+        assert_eq!(fates(&changed[0].before), [("GA", 3, FewerReads), ("GB", 2, FewerOwnReads)]);
+        assert_eq!(fates(&changed[0].after), [("GA", 3, Counted)]);
+    }
+
+    /// Neighbouring UMIs in several overlapping genes, by both rules.
+    #[test]
+    fn ledger_and_counts_agree_with_replay_on_crowded_cells() {
+        let dir = TestDir::new("crowded");
+        let genes = |names: &[&str]| -> String {
+            let exon_of = |(i, name): (usize, &&str)| {
+                exon("chr1", 100 * i as u32 + 1, 100 * i as u32 + 90, name, &format!("T{name}{i}"))
+            };
+            names.iter().enumerate().map(exon_of).collect()
+        };
+        let before = annotation(&dir, "before.gtf", &genes(&["GA", "GB", "GC", "GD"]));
+        let after = annotation(&dir, "after.gtf", &genes(&["GC", "GB", "GB", "GE"]));
+        let mut state = 7u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % n
+        };
+        let mut seen = BTreeSet::new();
+        for round in 0..40 {
+            let mut mols: Vec<MolRec> = (0..12)
+                .flat_map(|class| [(class, 0), (class, 1)])
+                .map(|(class, _)| (class, 100 * random(4) + 10 + random(30), 1 + random(4)))
+                .map(|(class, pos, reads)| molecule(class, pos, reads))
+                .collect();
+            mols.sort_by_key(|m| m.anchor());
+            // Classes are numbered in order of appearance.
+            let mut numbers = BTreeMap::new();
+            for m in &mut mols {
+                let next = numbers.len() as u32;
+                m.umi_class = *numbers.entry(m.umi_class).or_insert(next);
+            }
+            let edges: BTreeSet<(u32, u32)> =
+                (0..14).map(|_| (random(12), random(12))).filter(|(a, b)| a < b).collect();
+            let x = extracted(mols, edges.into_iter().collect(), 12);
+            let archive = write_test_archive(&dir, &format!("{round}.aie"), &x, 500);
+            for rule in [UmiFilter::Starsolo, UmiFilter::BestGene] {
+                let options = CompareOptions { umi_filter: rule, ..CompareOptions::default() };
+                let report = compare_archive(&archive, &before, &after, options).unwrap();
+                let (expected, br, bt, ar, at) =
+                    reference_deltas(&x, &before, &after, GeneKeyPolicy::Unversioned, rule);
+                assert_eq!(report.count_deltas, expected);
+                let totals = [&report.before, &report.after]
+                    .map(|side| (side.assigned_rows, side.final_gene_umis));
+                assert_eq!(totals, [(br, bt), (ar, at)]);
+                // The changed classes account for every changed count.
+                let mut deltas = BTreeMap::<&str, i64>::new();
+                for transition in &report.class_transitions {
+                    for (state, sign) in [(&transition.before, -1), (&transition.after, 1)] {
+                        seen.extend(state.genes.iter().map(|g| format!("{rule:?} {:?}", g.outcome)));
+                        if let Some(gene) = state.counted() {
+                            *deltas.entry(&gene.comparison_gene_id).or_default() += sign;
+                        }
+                    }
+                }
+                deltas.retain(|_, delta| *delta != 0);
+                let expected: BTreeMap<&str, i64> =
+                    expected.iter().map(|d| (d.comparison_gene_id.as_str(), d.delta)).collect();
+                assert_eq!(deltas, expected);
+            }
+        }
+        assert_eq!(seen.len(), 5 + 4, "all outcomes occur, except for single bases: {seen:?}");
     }
 
     #[test]
@@ -2010,12 +2212,12 @@ mod tests {
         let options = CompareOptions {
             max_molecule_witnesses: 1,
             max_row_transitions_per_molecule: 1,
-            ..CompareOptions::default()
+            ..BEST_GENE
         };
         let report = compare_archive(&archive, &before, &after, options).unwrap();
         let repeated = compare_archive(&archive, &before, &after, options).unwrap();
         let (expected, br, bt, ar, at) =
-            reference_deltas(&x, &before, &after, GeneKeyPolicy::Unversioned);
+            reference_deltas(&x, &before, &after, GeneKeyPolicy::Unversioned, UmiFilter::BestGene);
 
         assert_eq!(report, repeated);
         assert_eq!(report.decoded_chunks, 4);
@@ -2034,16 +2236,9 @@ mod tests {
             .iter()
             .find(|t| t.umi_class == 0)
             .unwrap();
-        assert_eq!(
-            class0.before.selected_comparison_gene_id.as_deref(),
-            Some("GA")
-        );
-        assert_eq!(class0.before.selected_weight, 6);
-        assert_eq!(
-            class0.after.selected_comparison_gene_id.as_deref(),
-            Some("GB")
-        );
-        assert_eq!(class0.after.selected_weight, 4);
+        use GeneOutcome::{Counted, FewerReads};
+        assert_eq!(fates(&class0.before), [("GA", 6, Counted), ("GB", 4, FewerReads)]);
+        assert_eq!(fates(&class0.after), [("GB", 4, Counted)]);
         assert_eq!(report.changed_molecule_records, 2);
         assert_eq!(report.molecule_witnesses.len(), 1);
         assert_eq!(report.molecule_witnesses_omitted, 1);
@@ -2105,7 +2300,13 @@ mod tests {
 
         let report = compare_archive(&archive, &before, &after, options).unwrap();
         let repeated = compare_archive(&archive, &before, &after, options).unwrap();
-        let (expected, ..) = reference_deltas(&x, &before, &after, GeneKeyPolicy::Unversioned);
+        let (expected, ..) = reference_deltas(
+            &x,
+            &before,
+            &after,
+            GeneKeyPolicy::Unversioned,
+            UmiFilter::Starsolo,
+        );
 
         assert_eq!(report, repeated);
         assert_eq!(report.count_deltas, expected);

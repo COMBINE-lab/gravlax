@@ -1030,11 +1030,11 @@ steps:
     assert_eq!(
         comparison["output_schema_ids"],
         serde_json::json!([
-            "gravlax.annotation.compare.v1",
+            "gravlax.annotation.compare.v2",
             "gravlax.annotation.compare.count-deltas.v1",
-            "gravlax.annotation.compare.class-transitions.v1",
+            "gravlax.annotation.compare.class-transitions.v2",
             "gravlax.annotation.compare.contributing-causes.v1",
-            "gravlax.annotation.compare.witnesses.v1"
+            "gravlax.annotation.compare.witnesses.v2"
         ])
     );
     assert_eq!(
