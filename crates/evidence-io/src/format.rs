@@ -959,6 +959,20 @@ impl<'a> Cursor<'a> {
         let v = self.varint()?;
         Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
     }
+    /// Step over `n` varints without reading their values.
+    pub fn skip_varints(&mut self, mut n: usize) -> Result<()> {
+        const LAST: u64 = 0x8080_8080_8080_8080;
+        // Eight bytes end at most eight varints.
+        while n >= 8 {
+            let Some((word, _)) = self.buf[self.pos..].split_first_chunk() else { break };
+            n -= (!u64::from_le_bytes(*word) & LAST).count_ones() as usize;
+            self.pos += 8;
+        }
+        while n > 0 {
+            n -= usize::from(self.byte()? < 0x80);
+        }
+        Ok(())
+    }
     pub fn byte(&mut self) -> Result<u8> {
         let Some(&b) = self.buf.get(self.pos) else { bail!("byte past end") };
         self.pos += 1;
@@ -985,6 +999,23 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
     use crate::archive::{put_svarint, put_varint};
+
+    #[test]
+    fn skipped_varints_are_those_that_reading_passes() {
+        let values: Vec<u64> = (0..200).map(|i| (i * i) << (i % 5 * 9)).collect();
+        let mut bytes = Vec::new();
+        values.iter().for_each(|&value| put_varint(&mut bytes, value));
+        for (n, &next) in values.iter().enumerate() {
+            let (mut skipping, mut reading) = (Cursor::new(&bytes), Cursor::new(&bytes));
+            skipping.skip_varints(n).unwrap();
+            (0..n).for_each(|_| assert!(reading.varint().is_ok()));
+            assert_eq!(skipping.position(), reading.position());
+            assert_eq!(skipping.varint().unwrap(), next);
+        }
+        assert!(Cursor::new(&bytes).skip_varints(values.len()).is_ok());
+        assert!(Cursor::new(&bytes).skip_varints(values.len() + 1).is_err());
+        assert!(Cursor::new(&bytes[..bytes.len() - 1]).skip_varints(values.len()).is_err());
+    }
 
     #[derive(Clone, Debug)]
     struct TestEntryLayout {

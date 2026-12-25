@@ -3240,6 +3240,20 @@ pub(crate) fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
     std::str::from_utf8(s).is_ok()
 }
 
+/// Put parts one after the other. Copying them in parallel saves waiting for fresh memory.
+pub(crate) fn concat<T: Copy + Default + Send + Sync>(parts: Vec<Vec<T>>) -> Vec<T> {
+    let mut all = vec![T::default(); parts.iter().map(Vec::len).sum()];
+    let mut rest = all.as_mut_slice();
+    let mut places = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (place, after) = rest.split_at_mut(part.len());
+        places.push((place, part));
+        rest = after;
+    }
+    places.into_par_iter().for_each(|(place, part)| place.copy_from_slice(&part));
+    all
+}
+
 pub(crate) type ReplayTuple = (u32, u32, u32, u32); // (cell, class, gene, weight)
 pub(crate) const REPLAY_SHARDS: usize = 256;
 
@@ -3526,7 +3540,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
 
         stats.umi_classes = u64::from(x.n_classes);
         stats.assigned_umi_classes = counted_shards.iter().map(|(_, n)| *n).sum();
-        let counts: Vec<_> = counted_shards.into_iter().flat_map(|(rows, _)| rows).collect();
+        let counts = concat(counted_shards.into_iter().map(|(rows, _)| rows).collect());
         let total = counts.iter().map(|(_, n)| u64::from(*n)).sum();
         Ok((counts, stats, total))
     }

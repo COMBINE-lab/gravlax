@@ -46,6 +46,7 @@ use gravlax_output::{
 use hashbrown::HashMap as HbMap;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1469,9 +1470,21 @@ fn write_features(writer: &mut dyn Write, anno: &anno::Annotation) -> Result<()>
     Ok(())
 }
 
-/// The barcodes that make up the columns of a matrix, one per line.
-fn listed_barcodes(text: &str) -> Vec<&str> {
-    text.par_lines().map(str::trim).filter(|line| !line.is_empty()).collect()
+/// The columns of a matrix.
+struct Columns<'a> {
+    barcodes: Vec<&'a str>,
+    /// Column of every cell whose barcode is listed.
+    of_cells: Vec<Option<u32>>,
+}
+
+impl<'a> Columns<'a> {
+    /// `text` lists one barcode per line.
+    fn new(text: &'a str, x: &Extracted) -> Result<Self> {
+        let lines = text.par_lines().map(str::trim);
+        let barcodes: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        let of_cells = x.barcodes().columns(&barcodes)?;
+        Ok(Self { barcodes, of_cells })
+    }
 }
 
 /// Write the lists of genes and barcodes that a matrix refers to.
@@ -1497,18 +1510,16 @@ fn write_axes(
 fn matrix_entries<T: Copy + Ord + Send + Sync>(
     counts: &[((u32, u32), T)],
     x: &Extracted,
-    barcodes: &[&str],
+    columns: &Columns<'_>,
     ignore_unlisted: bool,
 ) -> Result<Vec<(u32, u32, T)>> {
-    let cells = x.barcodes();
-    let columns = cells.columns(barcodes)?;
     let entries: Vec<_> = counts
         .par_iter()
-        .map(|&((cell, gene), count)| Some((gene, columns[cell as usize]?, count)))
+        .map(|&((cell, gene), count)| Some((gene, columns.of_cells[cell as usize]?, count)))
         .collect();
     let unlisted = entries.iter().position(Option::is_none);
     if let Some(i) = unlisted.filter(|_| !ignore_unlisted) {
-        bail!("barcode {} not in output list", cells.text(counts[i].0 .0));
+        bail!("barcode {} not in output list", x.barcodes().text(counts[i].0 .0));
     }
     let mut entries: Vec<_> = entries.into_iter().flatten().collect();
     entries.par_sort_unstable();
@@ -1560,47 +1571,44 @@ fn entry_lines<T: Sync>(
 
 /// STARsolo Velocyto layout: features/barcodes plus spliced/unspliced/ambiguous.mtx sharing one
 /// (gene, cell) entry set. Uniform reporting hashes bytes during the existing write pass.
-#[allow(clippy::too_many_arguments)]
 fn emit_velocity(
     counts: &VelocityCounts,
     x: &Extracted,
     anno: &anno::Annotation,
-    barcodes: &PathBuf,
-    barcodes_text: Option<&str>,
-    out_dir: &PathBuf,
+    columns: &Columns<'_>,
+    out_dir: &Path,
     report: bool,
     ignore_unlisted: bool,
 ) -> Result<Option<ReplayArtifactManifest>> {
-    let owned_barcodes;
-    let bc_text = if let Some(text) = barcodes_text {
-        text
-    } else {
-        owned_barcodes = std::fs::read_to_string(barcodes)?;
-        &owned_barcodes
-    };
-    let out_barcodes = listed_barcodes(bc_text);
+    let barcodes = &columns.barcodes;
     std::fs::create_dir_all(out_dir)?;
-    let (files, entries) = rayon::join(
-        || write_axes(anno, &out_barcodes, out_dir, report),
-        || matrix_entries(counts, x, &out_barcodes, ignore_unlisted),
-    );
-    let (mut files, entries) = (files?, entries?);
     let matrix_names = ["spliced.mtx", "unspliced.mtx", "ambiguous.mtx"];
-    let matrices: Vec<_> = matrix_names
-        .par_iter()
-        .enumerate()
-        .map(|(component, name)| {
-            let blocks = entry_lines(&entries, |(gene, cell, (n, _))| (*gene, *cell, n[component]));
-            write_output(out_dir, name, report, |writer| {
-                write_matrix(writer, anno, out_barcodes.len(), entries.len(), &blocks)
-            })
-        })
-        .collect::<Result<_>>()?;
+    let write_counts = || -> Result<_> {
+        let entries = matrix_entries(counts, x, columns, ignore_unlisted)?;
+        let write = |component: usize| match matrix_names.get(component) {
+            Some(name) => {
+                let blocks =
+                    entry_lines(&entries, |(gene, cell, (n, _))| (*gene, *cell, n[component]));
+                write_output(out_dir, name, report, |writer| {
+                    write_matrix(writer, anno, barcodes.len(), entries.len(), &blocks)
+                })
+            }
+            None => {
+                let blocks = entry_lines(&entries, |(gene, cell, (_, complete))| {
+                    (*gene, *cell, u32::from(*complete))
+                });
+                let name = "entries.complete.tsv";
+                write_output(out_dir, name, report, |writer| write_blocks(writer, &blocks))
+            }
+        };
+        let files: Vec<_> =
+            (0..=matrix_names.len()).into_par_iter().map(write).collect::<Result<_>>()?;
+        Ok((files, entries.len()))
+    };
+    let (axes, written) =
+        rayon::join(|| write_axes(anno, barcodes, out_dir, report), write_counts);
+    let (mut files, (matrices, n_entries)) = (axes?, written?);
     files.extend(matrices.into_iter().flatten());
-    let blocks =
-        entry_lines(&entries, |(gene, cell, (_, complete))| (*gene, *cell, u32::from(*complete)));
-    let name = "entries.complete.tsv";
-    files.extend(write_output(out_dir, name, report, |writer| write_blocks(writer, &blocks))?);
     Ok(report.then(|| {
         let matrices: Vec<MexManifest> = matrix_names
             .iter()
@@ -1610,8 +1618,8 @@ fn emit_velocity(
                 features: "features.tsv".into(),
                 barcodes: "barcodes.tsv".into(),
                 feature_count: anno.gene_ids.len(),
-                barcode_count: out_barcodes.len(),
-                nonzero_count: entries.len(),
+                barcode_count: barcodes.len(),
+                nonzero_count: n_entries,
                 index_base: 1,
                 value_type: "integer".into(),
             })
@@ -1629,36 +1637,29 @@ fn emit_velocity(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_matrix(
     counts: &[((u32, u32), u32)],
     x: &Extracted,
     anno: &anno::Annotation,
-    barcodes: &PathBuf,
-    barcodes_text: Option<&str>,
-    out_dir: &PathBuf,
+    columns: &Columns<'_>,
+    out_dir: &Path,
     report: bool,
     ignore_unlisted: bool,
 ) -> Result<Option<ReplayArtifactManifest>> {
-    let owned_barcodes;
-    let bc_text = if let Some(text) = barcodes_text {
-        text
-    } else {
-        owned_barcodes = std::fs::read_to_string(barcodes)?;
-        &owned_barcodes
-    };
-    let out_barcodes = listed_barcodes(bc_text);
+    let barcodes = &columns.barcodes;
     std::fs::create_dir_all(out_dir)?;
-    let (files, entries) = rayon::join(
-        || write_axes(anno, &out_barcodes, out_dir, report),
-        || matrix_entries(counts, x, &out_barcodes, ignore_unlisted),
-    );
-    let (mut files, entries) = (files?, entries?);
-    let blocks = entry_lines(&entries, |t| *t);
-    let write = |writer: &mut dyn Write| {
-        write_matrix(writer, anno, out_barcodes.len(), entries.len(), &blocks)
+    let write_counts = || -> Result<_> {
+        let entries = matrix_entries(counts, x, columns, ignore_unlisted)?;
+        let blocks = entry_lines(&entries, |t| *t);
+        let file = write_output(out_dir, "matrix.mtx", report, |writer| {
+            write_matrix(writer, anno, barcodes.len(), entries.len(), &blocks)
+        })?;
+        Ok((file, entries.len()))
     };
-    files.extend(write_output(out_dir, "matrix.mtx", report, write)?);
+    let (axes, written) =
+        rayon::join(|| write_axes(anno, barcodes, out_dir, report), write_counts);
+    let (mut files, (matrix, n_entries)) = (axes?, written?);
+    files.extend(matrix);
     Ok(report.then(|| {
         let primary = MexManifest {
             format: "matrix_market_coordinate".into(),
@@ -1666,8 +1667,8 @@ fn emit_matrix(
             features: "features.tsv".into(),
             barcodes: "barcodes.tsv".into(),
             feature_count: anno.gene_ids.len(),
-            barcode_count: out_barcodes.len(),
-            nonzero_count: entries.len(),
+            barcode_count: barcodes.len(),
+            nonzero_count: n_entries,
             index_base: 1,
             value_type: "integer".into(),
         };
@@ -2194,6 +2195,7 @@ struct VelocityRun<'a> {
     x: &'a Extracted,
     molecules: usize,
     anno: &'a anno::Annotation,
+    columns: &'a Columns<'a>,
     annotation_identity: Option<&'a DigestIdentity>,
     /// Of an archive, or of a BAM.
     archive_identity: Option<&'a ArchiveContentIdentity>,
@@ -2259,8 +2261,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             counts,
             run.x,
             run.anno,
-            &args.barcodes,
-            barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
+            run.columns,
             &args.out_dir,
             reporting,
             args.ignore_unlisted_barcodes,
@@ -2318,25 +2319,37 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         );
         Ok(())
     };
+    let read_barcodes = || match &barcode_snapshot {
+        Some((text, _)) => Ok(Cow::Borrowed(text.as_str())),
+        None => std::fs::read_to_string(&args.barcodes)
+            .map(Cow::Owned)
+            .with_context(|| format!("reading barcode list {}", args.barcodes.display())),
+    };
     let streaming =
         !args.from_bam && !args.from_molecule_bam && !args.eager && !args.audit_multigene;
     if streaming {
         let open = || (StreamingReplayArchive::open(&args.input), t0.elapsed().as_secs_f32());
-        let ((archive, t_open), annotation) =
-            rayon::join(open, || load_replay_annotation(&args.gtf, reporting));
+        let ((archive, t_open), (annotation, barcodes)) = rayon::join(open, || {
+            rayon::join(|| load_replay_annotation(&args.gtf, reporting), read_barcodes)
+        });
         let archive = archive?;
         if let Some(note) = umi_filter_note(args.umi_filter, &archive.x) {
             eprintln!("note: {note}");
         }
         let (anno, annotation_identity) = annotation?;
+        let barcodes = barcodes?;
+        let columns = || Columns::new(&barcodes, &archive.x);
         let t_anno = t0.elapsed().as_secs_f32();
         if args.velocity {
             let identity = reporting.then(|| archive_identity(&archive.reader)).transpose()?;
+            let (counts, columns) =
+                rayon::join(|| archive.velocity(&anno, solo_strand, args.umi_filter), columns);
             publish_velocity(VelocityRun {
-                counts: archive.velocity(&anno, solo_strand, args.umi_filter)?,
+                counts: counts?,
                 x: &archive.x,
                 molecules: archive.n_mols,
                 anno: &anno,
+                columns: &columns?,
                 annotation_identity: annotation_identity.as_ref(),
                 archive_identity: identity.as_ref(),
                 raw_identity: None,
@@ -2344,15 +2357,17 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             })?;
             exit_without_teardown();
         }
-        let (counts, assignment_stats, total) =
-            archive.replay(&anno, solo_strand, args.gene_full, args.umi_filter)?;
+        let (replayed, columns) = rayon::join(
+            || archive.replay(&anno, solo_strand, args.gene_full, args.umi_filter),
+            columns,
+        );
+        let (counts, assignment_stats, total) = replayed?;
         let t_replay = t0.elapsed().as_secs_f32();
         let artifact = emit_matrix(
             &counts,
             &archive.x,
             &anno,
-            &args.barcodes,
-            barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
+            &columns?,
             &args.out_dir,
             reporting,
             args.ignore_unlisted_barcodes,
@@ -2512,12 +2527,15 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     if let Some(note) = umi_filter_note(args.umi_filter, &x) {
         eprintln!("note: {note}");
     }
+    let barcodes = read_barcodes()?;
+    let columns = Columns::new(&barcodes, &x)?;
     if args.velocity {
         return publish_velocity(VelocityRun {
             counts: crate::velocity::velocity_rows(&x, &anno, solo_strand, args.umi_filter)?,
             x: &x,
             molecules: x.mols.len(),
             anno: &anno,
+            columns: &columns,
             annotation_identity: annotation_identity.as_ref(),
             archive_identity: decoded_archive_identity.as_ref(),
             raw_identity: raw_input_identity.as_ref(),
@@ -2531,8 +2549,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         &counts,
         &x,
         &anno,
-        &args.barcodes,
-        barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
+        &columns,
         &args.out_dir,
         reporting,
         args.ignore_unlisted_barcodes,
@@ -4527,7 +4544,7 @@ mod archive_input_stability_tests {
 
     #[test]
     fn cell_names_archive_roundtrips_and_replays_arbitrarily_formatted_barcodes() {
-        use super::{emit_matrix, read_archive, write_archive, SectionReader, StreamingReplayArchive};
+        use super::{emit_matrix, Columns, read_archive, write_archive, SectionReader, StreamingReplayArchive};
         use crate::rows::{MolChain, MolRec, PatAlt, SAME_SHAPE};
         use evidence_io::archive::Shape;
         use smallvec::smallvec;
@@ -4623,23 +4640,20 @@ mod archive_input_stability_tests {
         assert_eq!(total_e, 2);
 
         // Full barcode list succeeds; subset fails unless ignore_unlisted is true.
-        let bc_all = dir.join("barcodes_all.tsv");
-        std::fs::write(&bc_all, "ACGTTGCA_TGCATGCA_GGCCAATT\nACGTACGTACGT\n").unwrap();
+        let emit = |barcodes: &str, out: &std::path::Path, ignore_unlisted| {
+            let columns = Columns::new(barcodes, &streaming.x).unwrap();
+            emit_matrix(&counts_s, &streaming.x, &anno, &columns, out, false, ignore_unlisted)
+        };
         let out_all = dir.join("out_all");
-        emit_matrix(&counts_s, &streaming.x, &anno, &bc_all, None, &out_all, false, false).unwrap();
+        emit("ACGTTGCA_TGCATGCA_GGCCAATT\nACGTACGTACGT\n", &out_all, false).unwrap();
         let mtx = std::fs::read_to_string(out_all.join("matrix.mtx")).unwrap();
         assert!(mtx.contains("1 1 1\n"));
         assert!(mtx.contains("1 2 1\n"));
 
-        let bc_sub = dir.join("barcodes_sub.tsv");
-        std::fs::write(&bc_sub, "ACGTTGCA_TGCATGCA_GGCCAATT\n").unwrap();
-        let out_fail = dir.join("out_fail");
-        assert!(
-            emit_matrix(&counts_s, &streaming.x, &anno, &bc_sub, None, &out_fail, false, false)
-                .is_err()
-        );
+        let some = "ACGTTGCA_TGCATGCA_GGCCAATT\n";
+        assert!(emit(some, &dir.join("out_fail"), false).is_err());
         let out_ok = dir.join("out_ok");
-        emit_matrix(&counts_s, &streaming.x, &anno, &bc_sub, None, &out_ok, false, true).unwrap();
+        emit(some, &out_ok, true).unwrap();
         let mtx_sub = std::fs::read_to_string(out_ok.join("matrix.mtx")).unwrap();
         assert!(mtx_sub.contains("1 1 1\n"));
         assert!(!mtx_sub.contains("1 2 1\n"));
