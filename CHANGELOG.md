@@ -73,26 +73,30 @@ without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
   in full.
 - Dense genomic chunks are split at 262,144 records (`--chunk-records`), which
   evens out the work of threads. `--compression-tuning` is accepted and ignored.
-- Decoding takes more computation than before. Gene replay needs 26 to 28% more
-  CPU time than from an older archive. Region queries of PBMC 5k take 0.07 to
-  0.18 s with four threads instead of 0.04 to 0.13 s, and `gq` queries that scan
-  a whole archive on one thread take 1.5 to 1.6 times as long. With
-  `--parallel-decode`, such scans take about as long as they did before.
+- Decoding takes more computation than before. Gene replay needs about half more
+  CPU time than from an older archive, for example 8.5 instead of 5.8 s for PBMC
+  1k. That is about as much as Gravlax 0.2.3 needed. Region queries of PBMC 5k
+  take 0.07 to 0.18 s with four threads instead of 0.04 to 0.13 s, and `gq`
+  queries that scan a whole archive on one thread take 1.5 to 1.6 times as long.
+  With `--parallel-decode`, such scans take about as long as they did before.
 
 ### Ingest and replay
 
 - Ingest reads the BAM once and in parallel, and reduces groups of cells
   independently. With 24 threads, PBMC 5k takes 21 s instead of 383 s, and
   5.4 GB instead of 34 GB. Archive bytes do not depend on the number of threads.
-- `replay-rows` is 1.7 to 4 times faster, also from older archives. With 24
-  threads and a GTF, Gene counts take 1.2 s instead of 4.9 s for PBMC 1k and
-  3.6 s instead of 9.1 s for PBMC 5k. With a compiled annotation they take 1.0 s
-  instead of 2.0 s and 3.6 s instead of 6.2 s. The rule `best-gene` takes about
-  0.1 and 0.5 s less. Threads now assign the molecules
-  of a chunk right after decoding it, and matrices are sorted and formatted in
-  parallel.
+- `replay-rows` is 3 to 5 times faster, also from older archives. With 24
+  threads and a GTF, Gene counts take 1.0 s instead of 4.9 s for PBMC 1k and
+  2.6 s instead of 9.1 s for PBMC 5k. With a compiled annotation they take 0.6 s
+  instead of 2.0 s and 2.1 s instead of 6.2 s. Threads now assign the molecules
+  of a chunk right after decoding it. Reads on the same strand with the same
+  junctions, whose ends lie between the same exon boundaries, have the same
+  genes and transcripts, which are looked up only once. Archives are opened, and
+  matrices sorted and formatted, in parallel.
 - `replay-rows --velocity` streams chunks like the other models. On PBMC 5k it
-  takes 6.9 s and 9 GB instead of 145 s and 43 GB.
+  takes 3.9 s and 9 GB instead of 145 s and 43 GB.
+- Compiled annotations load 2.5 times faster for replay, which does not need the
+  identifiers of transcripts and exons in them.
 - `replay-rows --from-bam` uses the reader of `ingest-archive`: 4.8 s instead of
   64 s for PBMC 1k.
 - GTF annotations load almost five times faster.
