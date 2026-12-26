@@ -58,6 +58,8 @@ pub(crate) struct ExtractOptions {
     pub(crate) tile_bp: u32,
     /// Split a tile once it holds this many records (0 never splits).
     pub(crate) max_chunk_records: usize,
+    /// Also keep the molecules whose barcode cannot be corrected to the whitelist, on their own.
+    pub(crate) keep_uncorrected: bool,
 }
 
 impl Default for ExtractOptions {
@@ -70,12 +72,15 @@ impl Default for ExtractOptions {
             class_chroms: false,
             tile_bp: 4_000_000,
             max_chunk_records: 1 << 20,
+            keep_uncorrected: false,
         }
     }
 }
 
 pub(crate) struct Extraction {
     pub(crate) evidence: MoleculeStore,
+    /// Molecules with uncorrected barcodes, if they were asked for.
+    pub(crate) uncorrected: Option<MoleculeStore>,
     pub(crate) identity: Option<ConsumedFileIdentity>,
     pub(crate) programs: Vec<BamProgram>,
 }
@@ -206,13 +211,16 @@ pub(crate) fn extract(
 
     let (cells, tags) = match barcodes {
         BarcodeMode::Whitelist(whitelist) => (
-            CellResolver::whitelist(&whitelist),
+            CellResolver::whitelist(&whitelist, options.keep_uncorrected),
             TagNames {
                 cell: *b"CR",
                 umi: *b"UR",
                 qual: Some(*b"CY"),
             },
         ),
+        BarcodeMode::BamTags { .. } if options.keep_uncorrected => {
+            bail!("uncorrected barcodes can only be kept when correcting to a whitelist")
+        }
         BarcodeMode::BamTags {
             cb_tag,
             ub_tag,
@@ -323,8 +331,9 @@ pub(crate) fn extract(
         locus_gap: options.locus_gap,
         all_geometries: options.all_geometries,
         class_chroms: options.class_chroms,
+        first_uncorrected: shared.cells.first_uncorrected(),
     };
-    let parts: Vec<Reduced> = in_order(partitions, |p| {
+    let parts: Vec<(Reduced, Option<Reduced>)> = in_order(partitions, |p| {
         unique.with(p, |unique| {
             joined.with(p, |multi| reduce::reduce(p as u32, unique, multi, &context))
         })
@@ -332,9 +341,44 @@ pub(crate) fn extract(
     drop((unique, joined, rank, pattern_rank));
     clock.stage("reduce");
 
-    // Common cells get small ids; equally common cells are ordered by barcode.
-    let umi_len = shared.umi_len.load(Ordering::Relaxed);
-    let names: CellNames = shared.cells.finish();
+    let mut dictionaries = store::Dictionaries {
+        chrom_names,
+        chains,
+        patterns,
+        packed_cells: Vec::new(),
+        cell_names: None,
+        umi_len: shared.umi_len.load(Ordering::Relaxed),
+    };
+    let (names, uncorrected_names) = shared.cells.finish();
+    let (parts, uncorrected): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    let uncorrected = uncorrected_names
+        .map(|names| {
+            let mut dictionaries = dictionaries.clone();
+            let parts: Vec<Reduced> = uncorrected.into_iter().flatten().collect();
+            let cell_ids = number_cells(&parts, names, &mut dictionaries);
+            let max = options.max_chunk_records;
+            MoleculeStore::arrange(parts, cell_ids, dictionaries, &tiles, max)
+        })
+        .transpose()?;
+    let cell_ids = number_cells(&parts, names, &mut dictionaries);
+    let max = options.max_chunk_records;
+    let evidence = MoleculeStore::arrange(parts, cell_ids, dictionaries, &tiles, max)?;
+    clock.stage("arrange");
+    Ok(Extraction {
+        evidence,
+        uncorrected,
+        identity,
+        programs,
+    })
+}
+
+/// Choose the archive ids of each partition's cells and list their barcodes. Common cells get
+/// small ids; equally common cells are ordered by barcode.
+fn number_cells(
+    parts: &[Reduced],
+    names: CellNames,
+    dictionaries: &mut store::Dictionaries,
+) -> Vec<Vec<u32>> {
     let mut order: Vec<(std::cmp::Reverse<u32>, u32, u32, u32)> = parts
         .iter()
         .enumerate()
@@ -364,29 +408,9 @@ pub(crate) fn extract(
             (None, text) => cell_names.extend(text),
         }
     }
-    drop(order);
-    let dictionaries = store::Dictionaries {
-        chrom_names,
-        chains,
-        patterns,
-        packed_cells,
-        cell_names: matches!(names, CellNames::Text { .. }).then_some(cell_names),
-        umi_len,
-    };
-    drop(names);
-    let evidence = MoleculeStore::arrange(
-        parts,
-        cell_ids,
-        dictionaries,
-        &tiles,
-        options.max_chunk_records,
-    )?;
-    clock.stage("arrange");
-    Ok(Extraction {
-        evidence,
-        identity,
-        programs,
-    })
+    dictionaries.packed_cells = packed_cells;
+    dictionaries.cell_names = matches!(names, CellNames::Text { .. }).then_some(cell_names);
+    cell_ids
 }
 
 /// Prints stage times when `AIE_TIMING` is set.

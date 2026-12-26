@@ -1722,7 +1722,8 @@ fn resolve_resource_identity(kind: ResourceKind, path: &Path) -> Result<(u64, Re
             .with_context(|| format!("reading archive metadata from {}", path.display()))?;
         let reader = evidence_io::format::SectionReader::open(path)
             .with_context(|| format!("reading archive identity from {}", path.display()))?;
-        if let Some(commitment) = reader.content_commitment() {
+        // A step may use any part of the file.
+        if let Some(commitment) = reader.file_commitment() {
             let after = fs::metadata(path)
                 .with_context(|| format!("re-reading archive metadata from {}", path.display()))?;
             ensure_file_unchanged(&before, &after, path)?;

@@ -25,14 +25,14 @@ use evidence_io::alignment_provenance::{
 };
 use crate::velocity::VelocityCounts;
 use evidence_io::chunk::{ColumnBits, COLUMNS};
-use evidence_io::format::{SectionReader, SectionWriter};
+use evidence_io::format::{SectionReader, SectionWriter, UNCORRECTED_PREFIX};
 #[allow(unused_imports)]
 pub use read::{
     read_archive, read_chunk_index, read_dicts, ChunkInfo, Dicts, JunctionPosting, LazyArchive,
     MoleculeIdentity, TerminalTailRecord,
 };
-pub(crate) use read::{is_chain_block, read_archive_with_identity, read_edges};
-use read::StreamingReplayArchive;
+pub(crate) use read::{is_chain_block, open_part, read_archive_with_identity, read_edges};
+use read::{read_archive_from_reader, StreamingReplayArchive};
 #[cfg(test)]
 pub(crate) use write::write_archive;
 use write::{write_archive_sections, WriteOptions};
@@ -177,6 +177,12 @@ pub struct IngestArgs {
     /// (matches STARsolo `--soloCBwhitelist None` behavior for Drop-seq).
     #[arg(long)]
     pub reject_n_cb: bool,
+    /// Also keep the molecules whose cell barcode cannot be corrected to the whitelist, under the
+    /// barcode as it was read. They go into a region of their own behind the other molecules, with
+    /// checksums of its own, and are only used on request: `replay-rows --uncorrected`,
+    /// `query --uncorrected`, `split-archive`.
+    #[arg(long)]
+    pub keep_uncorrected: bool,
     /// How the archive keeps which UMIs of a cell are neighbours, that is, close enough to be
     /// sequencing errors of each other.
     #[arg(long, value_enum, default_value_t = UmiCodecArg::CellHybrid)]
@@ -324,8 +330,13 @@ pub struct ReplayRowsArgs {
     #[arg(long, default_value_t = 1)]
     pub umi_hamming: u8,
     /// Barcode list defining output column order (for example, STARsolo raw barcodes.tsv).
-    #[arg(long)]
-    pub barcodes: PathBuf,
+    /// Without it, `--uncorrected` gives every barcode a column, in alphabetical order.
+    #[arg(long, required_unless_present = "uncorrected")]
+    pub barcodes: Option<PathBuf>,
+    /// Count the molecules with uncorrected barcodes instead of the others, from an archive that was
+    /// made with `ingest-archive --keep-uncorrected`.
+    #[arg(long, conflicts_with_all = ["from_bam", "from_molecule_bam"])]
+    pub uncorrected: bool,
     /// Skip archive/BAM cells absent from `--barcodes` instead of failing (useful for unwhitelisted
     /// protocols such as Drop-seq or filtered barcode lists).
     #[arg(long)]
@@ -1487,6 +1498,13 @@ impl<'a> Columns<'a> {
     }
 }
 
+/// The barcodes of all cells, one per line in alphabetical order.
+fn all_barcodes(x: &Extracted) -> String {
+    let mut names: Vec<String> = x.barcodes().names().collect();
+    names.par_sort_unstable();
+    names.join("\n")
+}
+
 /// Write the lists of genes and barcodes that a matrix refers to.
 fn write_axes(
     anno: &anno::Annotation,
@@ -1732,6 +1750,9 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             Some((cb_tag, ub_tag))
         }
     };
+    if args.keep_uncorrected && args.barcode_source != BarcodeSourceArg::Whitelist {
+        bail!("--keep-uncorrected requires --whitelist: barcodes from BAM tags are not corrected");
+    }
     let reporting = preflight_artifact_report(&args.report, &[&args.out])?;
     if reporting {
         path_parameter(&args.bam)?;
@@ -1775,6 +1796,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             class_chroms: umi_cfg.needs_class_chroms(),
             tile_bp: chunk_bp,
             max_chunk_records: args.chunk_records,
+            keep_uncorrected: args.keep_uncorrected,
         },
     )?;
     let extracted_identity = extraction.required_identity()?;
@@ -1782,6 +1804,14 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     let mut store = extraction.evidence;
     let umis = store.umi_evidence(umi_cfg)?;
     store.drop_umis();
+    let uncorrected = extraction
+        .uncorrected
+        .map(|mut store| -> Result<_> {
+            let umis = store.umi_evidence(umi_cfg)?;
+            store.drop_umis();
+            Ok((store, umis))
+        })
+        .transpose()?;
     crate::allocator::release_free_memory();
     let bam_identity = FileContentIdentity {
         scheme: "full-file-blake3-v1",
@@ -1802,6 +1832,14 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         store.n_classes,
         t0.elapsed().as_secs_f32()
     );
+    if let Some((store, _)) = &uncorrected {
+        eprintln!(
+            "uncorrected barcodes: {} molecules of {} barcodes, {} classes",
+            store.n_records,
+            store.n_cells(),
+            store.n_classes
+        );
+    }
     if let UmiEvidence::Hybrid(section) = &umis {
         let s = &section.stats;
         eprintln!(
@@ -1987,18 +2025,32 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         alignment_provenance: Some(&manifest),
         junction_catalogue_bytes: junction_catalogue_bytes.as_deref(),
         genome_reference_binding: genome_reference_binding.as_ref(),
+        uncorrected: false,
+    };
+    let write = |writer| -> Result<_> {
+        let (mut writer, written) = write_archive_sections(&store, &umis, writer, &options)?;
+        if let Some((store, umis)) = &uncorrected {
+            let options = WriteOptions {
+                uncorrected: true,
+                ..options
+            };
+            writer.begin_uncorrected()?;
+            writer = write_archive_sections(store, umis, writer, &options)?.0;
+        }
+        Ok((writer, written))
     };
     let (acct, written, output_identity) = if reporting {
         let (temporary, writer) = temporary_ingest_writer(&args.out, args.zstd_level)?;
         let staging_guard = writer.try_clone_file()?;
         let result = (|| -> Result<_> {
-            let (writer, written) = write_archive_sections(&store, &umis, writer, &options)?;
+            let (writer, written) = write(writer)?;
             let (accounting, output_file, commitment) = writer.finish_with_file()?;
             let output_reader = SectionReader::from_file(output_file.try_clone()?)?;
             if output_reader.content_commitment() != Some(commitment) {
                 bail!("finished ingest archive differs from its computed root commitment");
             }
             let identity = archive_identity(&output_reader)?;
+            let uncorrected = UncorrectedSummary::of(&output_reader)?;
             let outcome = install_open_file_no_clobber(
                 &output_file,
                 &temporary,
@@ -2008,7 +2060,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             for warning in outcome.warnings {
                 eprintln!("warning: {warning}");
             }
-            Ok((accounting, written, Some(identity)))
+            Ok((accounting, written, Some((identity, uncorrected))))
         })();
         if result.is_err() {
             warn_on_failed_staging_cleanup(&temporary, &staging_guard);
@@ -2016,13 +2068,19 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         result?
     } else {
         let writer = SectionWriter::create(&args.out, args.zstd_level)?;
-        let (writer, written) = write_archive_sections(&store, &umis, writer, &options)?;
+        let (writer, written) = write(writer)?;
         (writer.finish()?, written, None)
     };
-    let total: u64 = acct.iter().map(|(_, _, c)| *c).sum();
+    let main = acct
+        .iter()
+        .position(|section| section.0.starts_with(UNCORRECTED_PREFIX))
+        .unwrap_or(acct.len());
+    let (main_acct, uncorrected_acct) = acct.split_at(main);
+    let bytes = |acct: &[(String, u64, u64)]| acct.iter().map(|(_, _, c)| *c).sum::<u64>();
+    let total = bytes(main_acct);
     if !reporting {
         println!("{:<14} {:>12} {:>12}", "section", "raw", "zstd");
-        for (n, r, c) in &acct {
+        for (n, r, c) in main_acct {
             println!("{n:<14} {r:>12} {c:>12}");
         }
         print_columns(&written.columns);
@@ -2034,6 +2092,16 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             8.0 * total as f64 / store.n_records.max(1) as f64,
             store.n_records
         );
+        if let Some((store, _)) = &uncorrected {
+            println!(
+                "{:<14} {:>12} {:>12}  (uncorrected barcodes: {} molecules in {} more sections)",
+                "REGION",
+                "",
+                bytes(uncorrected_acct),
+                store.n_records,
+                uncorrected_acct.len()
+            );
+        }
         println!(
             "wrote {} ({} bytes)",
             args.out.display(),
@@ -2042,7 +2110,8 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         return Ok(());
     }
 
-    let output_identity = output_identity.expect("reporting ingest captured held output identity");
+    let (output_identity, uncorrected_summary) =
+        output_identity.expect("reporting ingest captured held output identity");
     let mut inputs = BTreeMap::new();
     inputs.insert("bam", bam_identity);
     if let Some((_, identity)) = whitelist_snapshot {
@@ -2051,7 +2120,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     if let Some(identity) = genome_file_identity {
         inputs.insert("genome", identity);
     }
-    let raw_section_bytes = acct.iter().try_fold(0u64, |sum, (_, raw, _)| {
+    let raw_section_bytes = main_acct.iter().try_fold(0u64, |sum, (_, raw, _)| {
         sum.checked_add(*raw)
             .context("raw section byte count overflow")
     })?;
@@ -2075,6 +2144,8 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         terminal_tail_status: &'static str,
         terminal_tail: Option<&'a TerminalTailMetadata>,
         genome_reference_binding: Option<&'a GenomeReferenceBinding>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uncorrected_barcodes: Option<&'a UncorrectedSummary>,
     }
     let summary = IngestSummary {
         inputs: &inputs,
@@ -2085,7 +2156,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         splice_chains: store.chains.len() as u64,
         patterns: store.patterns.len() as u64,
         umi_classes: store.n_classes as u64,
-        sections: acct.len() as u64,
+        sections: main_acct.len() as u64,
         raw_section_bytes,
         compressed_payload_bytes: total,
         bits_per_molecule: 8.0 * total as f64 / store.n_records.max(1) as f64,
@@ -2099,6 +2170,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         },
         terminal_tail: written.terminal_tails.as_ref(),
         genome_reference_binding: genome_reference_binding.as_ref(),
+        uncorrected_barcodes: uncorrected_summary.as_ref(),
     };
     let mut parameters = BTreeMap::new();
     parameters.insert("bam".into(), path_parameter(&args.bam)?);
@@ -2113,6 +2185,9 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         parameters.insert("cb_tag".into(), serde_json::json!(args.cb_tag));
         parameters.insert("ub_tag".into(), serde_json::json!(args.ub_tag));
         parameters.insert("reject_n_cb".into(), serde_json::json!(args.reject_n_cb));
+    }
+    if args.keep_uncorrected {
+        parameters.insert("keep_uncorrected".into(), serde_json::json!(true));
     }
     parameters.insert("output".into(), output_path_parameter(&args.out)?);
     parameters.insert("locus_gap".into(), serde_json::json!(args.locus_gap));
@@ -2209,7 +2284,9 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     if reporting {
         path_parameter(&args.input)?;
         path_parameter(&args.gtf)?;
-        path_parameter(&args.barcodes)?;
+        if let Some(barcodes) = &args.barcodes {
+            path_parameter(barcodes)?;
+        }
         if let Some(whitelist) = &args.whitelist {
             path_parameter(whitelist)?;
         }
@@ -2223,10 +2300,9 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     } else {
         None
     };
-    let barcode_snapshot = if reporting && !args.audit_multigene {
-        Some(stable_utf8_file(&args.barcodes)?)
-    } else {
-        None
+    let barcode_snapshot = match &args.barcodes {
+        Some(barcodes) if reporting && !args.audit_multigene => Some(stable_utf8_file(barcodes)?),
+        _ => None,
     };
     let umi_cfg = if args.from_bam {
         resolve_umi_extract_config(args.umi_codec, args.umi_edges, args.umi_hamming)?
@@ -2319,16 +2395,22 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         );
         Ok(())
     };
-    let read_barcodes = || match &barcode_snapshot {
-        Some((text, _)) => Ok(Cow::Borrowed(text.as_str())),
-        None => std::fs::read_to_string(&args.barcodes)
-            .map(Cow::Owned)
-            .with_context(|| format!("reading barcode list {}", args.barcodes.display())),
+    // `None` stands for all barcodes of the input.
+    let read_barcodes = || match (&barcode_snapshot, &args.barcodes) {
+        (Some((text, _)), _) => Ok(Some(Cow::Borrowed(text.as_str()))),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map(|text| Some(Cow::Owned(text)))
+            .with_context(|| format!("reading barcode list {}", path.display())),
+        (None, None) => Ok(None),
     };
+    let open_input = || open_part(&args.input, args.uncorrected);
     let streaming =
         !args.from_bam && !args.from_molecule_bam && !args.eager && !args.audit_multigene;
     if streaming {
-        let open = || (StreamingReplayArchive::open(&args.input), t0.elapsed().as_secs_f32());
+        let open = || {
+            let archive = open_input().and_then(StreamingReplayArchive::from_reader);
+            (archive, t0.elapsed().as_secs_f32())
+        };
         let ((archive, t_open), (annotation, barcodes)) = rayon::join(open, || {
             rayon::join(|| load_replay_annotation(&args.gtf, reporting), read_barcodes)
         });
@@ -2337,7 +2419,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             eprintln!("note: {note}");
         }
         let (anno, annotation_identity) = annotation?;
-        let barcodes = barcodes?;
+        let barcodes = barcodes?.unwrap_or_else(|| Cow::Owned(all_barcodes(&archive.x)));
         let columns = || Columns::new(&barcodes, &archive.x);
         let t_anno = t0.elapsed().as_secs_f32();
         if args.velocity {
@@ -2461,11 +2543,11 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             bail!("--whitelist requires --from-bam");
         }
         if reporting {
-            let (extracted, identity) = read_archive_with_identity(&args.input)?;
+            let (extracted, identity) = read_archive_with_identity(open_input()?)?;
             decoded_archive_identity = Some(identity);
             extracted
         } else {
-            read_archive(&args.input)?
+            read_archive_from_reader(&mut open_input()?)?
         }
     };
     let t_load = t0.elapsed().as_secs_f32();
@@ -2527,7 +2609,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     if let Some(note) = umi_filter_note(args.umi_filter, &x) {
         eprintln!("note: {note}");
     }
-    let barcodes = read_barcodes()?;
+    let barcodes = read_barcodes()?.unwrap_or_else(|| Cow::Owned(all_barcodes(&x)));
     let columns = Columns::new(&barcodes, &x)?;
     if args.velocity {
         return publish_velocity(VelocityRun {
@@ -2640,6 +2722,23 @@ pub struct SealArchiveArgs {
 }
 
 #[derive(Parser)]
+#[command(group = clap::ArgGroup::new("parts").required(true).multiple(true))]
+pub struct SplitArchiveArgs {
+    /// Archive that was made with `ingest-archive --keep-uncorrected`.
+    pub archive: PathBuf,
+    /// New archive of the molecules whose barcode is in the whitelist or was corrected to it. It is
+    /// the archive that ingest makes without `--keep-uncorrected`.
+    #[arg(long, group = "parts")]
+    pub corrected: Option<PathBuf>,
+    /// New archive of the molecules with uncorrected barcodes. All commands accept it.
+    #[arg(long, group = "parts")]
+    pub uncorrected: Option<PathBuf>,
+    /// Emit one versioned JSON record instead of a human-readable summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Parser)]
 pub struct InspectArchiveArgs {
     pub archive: PathBuf,
     /// Read and verify every compressed payload. Normal inspection authenticates only the v2
@@ -2685,6 +2784,73 @@ pub(crate) struct ArchiveContentIdentity {
     pub(crate) file_bytes: u64,
     pub(crate) native_identity: DigestIdentity,
     pub(crate) encoded_sections_identity: DigestIdentity,
+}
+
+/// The molecules with uncorrected barcodes that a file has besides the others.
+#[derive(Clone, Debug, Serialize)]
+struct UncorrectedSummary {
+    archive: ArchiveContentIdentity,
+    molecules: u64,
+    barcodes: u64,
+    sections: u64,
+    compressed_payload_bytes: u64,
+    whole_file: WholeFile,
+}
+
+/// Both parts of a file together.
+#[derive(Clone, Debug, Serialize)]
+struct WholeFile {
+    file_bytes: u64,
+    native_identity: DigestIdentity,
+}
+
+impl UncorrectedSummary {
+    fn of(file: &SectionReader) -> Result<Option<Self>> {
+        let (Some(mut reader), Some(root)) = (file.uncorrected()?, file.file_commitment()) else {
+            return Ok(None);
+        };
+        let meta: serde_json::Value = serde_json::from_slice(&reader.read("meta")?)?;
+        if !has_uncorrected_barcodes(&meta) {
+            bail!("the region of uncorrected barcodes does not declare them");
+        }
+        Ok(Some(Self {
+            archive: archive_identity(&reader)?,
+            molecules: required_meta_u64(&meta, "mols")?,
+            barcodes: required_meta_u64(&meta, "cells")?,
+            sections: reader.entries().len() as u64,
+            compressed_payload_bytes: reader.entries().iter().map(|entry| entry.3).sum(),
+            whole_file: WholeFile {
+                file_bytes: file.file_metadata()?.len(),
+                native_identity: DigestIdentity {
+                    scheme: "aie-directory-root-v2",
+                    blake3: root.to_hex(),
+                },
+            },
+        }))
+    }
+}
+
+/// Whether the cell barcodes of an archive are those that could not be corrected.
+pub(crate) fn has_uncorrected_barcodes(meta: &serde_json::Value) -> bool {
+    meta["cell_barcodes"] == "uncorrected"
+}
+
+fn required_meta_u64(meta: &serde_json::Value, field: &str) -> Result<u64> {
+    let value = meta.get(field).and_then(serde_json::Value::as_u64);
+    value.with_context(|| format!("archive metadata lacks {field}"))
+}
+
+/// Name, raw and compressed length of all sections of a file.
+fn file_sections(reader: &SectionReader) -> Result<Vec<(String, u64, u64)>> {
+    let list = |reader: &SectionReader, prefix: &str| -> Vec<_> {
+        let entries = reader.entries().iter();
+        entries.map(|(name, _, raw, comp)| (format!("{prefix}{name}"), *raw, *comp)).collect()
+    };
+    let mut sections = list(reader, "");
+    if let Some(region) = reader.uncorrected()? {
+        sections.extend(list(&region, UNCORRECTED_PREFIX));
+    }
+    Ok(sections)
 }
 
 impl ArchiveContentIdentity {
@@ -3182,7 +3348,7 @@ fn archive_identity(reader: &SectionReader) -> Result<ArchiveContentIdentity> {
     }
     Ok(ArchiveContentIdentity {
         format_version: version,
-        file_bytes: after.len(),
+        file_bytes: reader.archive_bytes()?,
         native_identity: DigestIdentity {
             scheme: native_scheme,
             blake3: digest_hex(native_digest),
@@ -3458,7 +3624,12 @@ fn replay_report_context(
     let mut parameters = BTreeMap::new();
     parameters.insert("input".into(), path_parameter(&args.input)?);
     parameters.insert("annotation".into(), path_parameter(&args.gtf)?);
-    parameters.insert("barcodes".into(), path_parameter(&args.barcodes)?);
+    if let Some(barcodes) = &args.barcodes {
+        parameters.insert("barcodes".into(), path_parameter(barcodes)?);
+    }
+    if args.uncorrected {
+        parameters.insert("uncorrected".into(), serde_json::json!(true));
+    }
     parameters.insert(
         "output_directory".into(),
         output_path_parameter(&args.out_dir)?,
@@ -3561,7 +3732,7 @@ fn emit_stamp_report(
     output: &ArchiveContentIdentity,
     genome_file: &FileContentIdentity,
     genome_signature: &evidence_io::genome::GenomeSig,
-    sections: &[(String, u64, u64, u64)],
+    sections: &[(String, u64, u64)],
 ) -> Result<()> {
     #[derive(Serialize)]
     struct StampSummary<'a> {
@@ -3583,7 +3754,7 @@ fn emit_stamp_report(
         compressed_sections_copied_without_reencoding: if changed {
             sections
                 .iter()
-                .filter(|(name, _, _, _)| name != "meta")
+                .filter(|(name, _, _)| name.rsplit('/').next() != Some("meta"))
                 .count() as u64
         } else {
             sections.len() as u64
@@ -3615,7 +3786,7 @@ fn emit_stamp_report(
             &summary,
         )?;
         bundle.write_table("sections", &schema, None, |table| {
-            for (name, _, raw, compressed) in sections {
+            for (name, raw, compressed) in sections {
                 table.write_row_with(|row| {
                     row.string(name)?;
                     row.uint64(*raw)?;
@@ -4000,7 +4171,7 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
     let inspection_before = file.metadata()?;
     let mut reader = SectionReader::from_file(file)?;
     let version = reader.archive_version();
-    let file_bytes = reader.file_metadata()?.len();
+    let file_bytes = reader.archive_bytes()?;
     let section_count = reader.entries().len();
     let compressed_payload_bytes = reader.entries().iter().try_fold(0u64, |sum, entry| {
         sum.checked_add(entry.3)
@@ -4045,6 +4216,14 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
     };
     let (alignment_provenance, terminal_tail, genome_reference_binding) =
         archive_capabilities(&mut reader, &meta, true)?;
+    let uncorrected = UncorrectedSummary::of(&reader)?;
+    if let Some(mut region) = reader.uncorrected()? {
+        if args.verify_content {
+            region.verify_all_payloads()?;
+        }
+        let meta = serde_json::from_slice(&region.read("meta")?)?;
+        archive_capabilities(&mut region, &meta, true)?;
+    }
     let molecular_evidence_schema = meta
         .get("evidence_schema")
         .and_then(serde_json::Value::as_str);
@@ -4071,7 +4250,7 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
             bail!("archive changed while its complete content was being inspected");
         }
     }
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": "gravlax.archive.identity.v1",
         "archive": args.archive,
         "format_version": version,
@@ -4099,6 +4278,12 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
         },
         "elapsed_seconds": started.elapsed().as_secs_f64(),
     });
+    if let Some(uncorrected) = &uncorrected {
+        value["uncorrected_barcodes"] = serde_json::to_value(uncorrected)?;
+    }
+    if has_uncorrected_barcodes(&meta) {
+        value["molecular_evidence"]["cell_barcodes"] = "uncorrected".into();
+    }
     if uniform {
         let archive_identity = ArchiveContentIdentity {
             format_version: version,
@@ -4128,6 +4313,10 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
             terminal_tail: Option<&'a TerminalTailMetadata>,
             genome_reference_binding_status: &'static str,
             genome_reference_binding: Option<&'a GenomeReferenceBinding>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cell_barcodes: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            uncorrected_barcodes: Option<&'a UncorrectedSummary>,
         }
         let summary = InspectSummary {
             archive: &archive_identity,
@@ -4144,7 +4333,10 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
             terminal_tail: terminal_tail.as_ref(),
             genome_reference_binding_status,
             genome_reference_binding: genome_reference_binding.as_ref(),
+            cell_barcodes: has_uncorrected_barcodes(&meta).then_some("uncorrected"),
+            uncorrected_barcodes: uncorrected.as_ref(),
         };
+        let sections = file_sections(&reader)?;
         let mut parameters = BTreeMap::new();
         parameters.insert("archive".into(), path_parameter(&args.archive)?);
         parameters.insert(
@@ -4180,7 +4372,7 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
                 Ok(())
             })?;
             bundle.write_table("sections", &schema, None, |table| {
-                for (name, _, raw, compressed) in reader.entries() {
+                for (name, raw, compressed) in &sections {
                     table.write_row_with(|row| {
                         row.string(name)?;
                         row.uint64(*raw)?;
@@ -4241,11 +4433,34 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
         } else {
             println!("genome reference binding: legacy/unattributed");
         }
+        if has_uncorrected_barcodes(&meta) {
+            println!("cell barcodes: uncorrected (not in the whitelist, as they were read)");
+        }
+        if let Some(region) = &uncorrected {
+            println!(
+                "uncorrected barcodes: {} molecules of {} barcodes in {} further sections and {} bytes",
+                region.molecules, region.barcodes, region.sections, region.compressed_payload_bytes
+            );
+            println!("  native identity: {}", region.archive.provenance_identity());
+            let encoded = &region.archive.encoded_sections_identity;
+            println!("  encoded sections: {}:{}", encoded.scheme, encoded.blake3);
+            let WholeFile {
+                file_bytes,
+                native_identity: root,
+            } = &region.whole_file;
+            println!("  file with both parts: {file_bytes} bytes, {}:{}", root.scheme, root.blake3);
+        }
         if args.verify_content {
             if version == evidence_io::format::VERSION {
                 println!(
                     "verified all committed compressed payloads ({identity_content_bytes_read} bytes)"
                 );
+                if let Some(region) = &uncorrected {
+                    println!(
+                        "verified all payloads of the uncorrected barcodes ({} bytes)",
+                        region.compressed_payload_bytes
+                    );
+                }
             } else {
                 println!(
                     "completed a {identity_content_bytes_read}-byte full-file identity scan and decoded all {compressed_payload_bytes} compressed payload bytes"
@@ -4256,6 +4471,99 @@ pub fn run_inspect_archive(args: InspectArchiveArgs) -> Result<()> {
         } else {
             println!("legacy identity required a complete {identity_content_bytes_read}-byte scan");
         }
+    }
+    Ok(())
+}
+
+/// Copy the sections that a reader shows as they are, except for `meta` if it is given.
+fn copy_sections(
+    from: &SectionReader,
+    to: &mut SectionWriter,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<()> {
+    for name in from.names() {
+        match meta {
+            Some(meta) if name == "meta" => to.section(name, &serde_json::to_vec(meta)?)?,
+            _ => {
+                let (compressed, raw_len) = from.read_compressed_at(name)?;
+                to.section_precompressed(name, raw_len as u64, &compressed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the parts of an archive to files of their own. Payloads are verified and copied; each file
+/// has the identity that its part already has.
+pub fn run_split_archive(args: SplitArchiveArgs) -> Result<()> {
+    let outputs = [&args.corrected, &args.uncorrected];
+    for out in outputs.into_iter().flatten() {
+        if std::fs::symlink_metadata(out).is_ok() {
+            bail!("refusing to overwrite {}", out.display());
+        }
+    }
+    if args.corrected == args.uncorrected {
+        bail!("--corrected and --uncorrected must name different files");
+    }
+    let source = open_part(&args.archive, false)?;
+    let region = open_part(&args.archive, true)?;
+    let before = source.file_metadata()?;
+    let mut parts = BTreeMap::new();
+    for (name, out, part) in [
+        ("corrected", &args.corrected, &source),
+        ("uncorrected", &args.uncorrected, &region),
+    ] {
+        let Some(out) = out else { continue };
+        let (temporary, mut writer) = temporary_section_writer(out, "split-tmp", 0)?;
+        let staging_guard = writer.try_clone_file()?;
+        let result = (|| -> Result<_> {
+            copy_sections(part, &mut writer, None)?;
+            let (_, file, commitment) = writer.finish_with_file()?;
+            let written = SectionReader::from_file(file.try_clone()?)?;
+            if part.content_commitment() != Some(commitment)
+                || written.content_commitment() != Some(commitment)
+            {
+                bail!("the {name} part differs from its commitment in the source archive");
+            }
+            validate_archive_input(&source, &before, &args.archive)?;
+            let outcome = install_open_file_no_clobber(
+                &file,
+                &temporary,
+                out,
+                Durability::FileAndDirectory,
+            )?;
+            for warning in outcome.warnings {
+                eprintln!("warning: {warning}");
+            }
+            archive_identity(&written)
+        })();
+        if result.is_err() {
+            warn_on_failed_staging_cleanup(&temporary, &staging_guard);
+        }
+        parts.insert(name, (out, result?));
+    }
+    if args.json {
+        let parts: BTreeMap<_, _> = parts
+            .iter()
+            .map(|(name, (out, identity))| {
+                (name, serde_json::json!({"output": out, "archive": identity}))
+            })
+            .collect();
+        let value = serde_json::json!({
+            "schema": "gravlax.archive.split.v1",
+            "input": args.archive,
+            "parts": parts,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    for (name, (out, identity)) in parts {
+        println!(
+            "wrote the molecules with {name} barcodes to {} ({} bytes, {})",
+            out.display(),
+            identity.file_bytes,
+            identity.provenance_identity()
+        );
     }
     Ok(())
 }
@@ -4317,7 +4625,7 @@ pub fn run_stamp_genome(args: StampGenomeArgs) -> Result<()> {
     if let Some(prev) = meta.get("genome_sig") {
         let prev: evidence_io::genome::GenomeSig = serde_json::from_value(prev.clone())?;
         if prev.digest == sig.digest && !binding_changed {
-            let sections = r.entries().to_vec();
+            let sections = file_sections(&r)?;
             if let Some(out) = args.out.as_deref() {
                 let mut source = r.try_clone_file()?;
                 source.seek(SeekFrom::Start(0))?;
@@ -4383,15 +4691,17 @@ pub fn run_stamp_genome(args: StampGenomeArgs) -> Result<()> {
     let (tmp, mut w) = temporary_stamp_writer(&out)?;
     let staging_guard = w.try_clone_file()?;
     let stamp_result = (|| -> Result<_> {
-        let entries: Vec<(String, u64, u64, u64)> = r.entries().to_vec();
-        for (name, _, raw_len, _) in &entries {
-            if name == "meta" {
-                w.section("meta", serde_json::to_string(&meta)?.as_bytes())?;
-            } else {
-                let (comp, rl) = r.read_compressed(name)?;
-                debug_assert_eq!(rl as u64, *raw_len);
-                w.section_precompressed(name, *raw_len, &comp)?;
+        copy_sections(&r, &mut w, Some(&meta))?;
+        if let Some(mut region) = r.uncorrected()? {
+            let mut region_meta: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&region.read("meta")?)?;
+            for field in ["genome_sig", "genome_reference_binding"] {
+                if let Some(value) = meta.get(field) {
+                    region_meta.insert(field.into(), value.clone());
+                }
             }
+            w.begin_uncorrected()?;
+            copy_sections(&region, &mut w, Some(&region_meta))?;
         }
         let (_accounting, output_file, commitment) = w.finish_with_file()?;
         validate_archive_input(&r, &source_before, &args.archive)?;
@@ -4402,7 +4712,7 @@ pub fn run_stamp_genome(args: StampGenomeArgs) -> Result<()> {
         let output_identity = reporting
             .then(|| archive_identity(&output_reader))
             .transpose()?;
-        let sections = reporting.then(|| output_reader.entries().to_vec());
+        let sections = reporting.then(|| file_sections(&output_reader)).transpose()?;
         if args.out.is_some() {
             let outcome = install_open_file_no_clobber(
                 &output_file,

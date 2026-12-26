@@ -185,6 +185,8 @@ pub(super) struct ReduceContext<'a> {
     pub(super) locus_gap: u32,
     pub(super) all_geometries: bool,
     pub(super) class_chroms: bool,
+    /// The first cell whose barcode is uncorrected, if there are any.
+    pub(super) first_uncorrected: Option<u32>,
 }
 
 /// A record before it knows its class.
@@ -209,12 +211,13 @@ struct Drafts {
     patterns: Vec<(u32, u32)>,
 }
 
+/// Reduce a partition. Cells with uncorrected barcodes have their own records and classes.
 pub(super) fn reduce(
     partition: u32,
     unique: &Pieces<'_>,
     multi: &Pieces<'_>,
     cx: &ReduceContext<'_>,
-) -> Result<Reduced> {
+) -> Result<(Reduced, Option<Reduced>)> {
     let mut reads: Vec<UniqueRead> = Vec::new();
     for bytes in unique {
         let mut items = ItemReader::new(bytes);
@@ -234,6 +237,21 @@ pub(super) fn reduce(
             joined.push(read);
         }
     }
+    let uncorrected = cx.first_uncorrected.map(|first| {
+        let (kept, unique) = reads.drain(..).partition(|r| r.cell < first);
+        reads = kept;
+        let (kept, multi) = joined.drain(..).partition(|r| r.cell < first);
+        joined = kept;
+        reduce_cells(unique, multi, cx)
+    });
+    Ok((reduce_cells(reads, joined, cx)?, uncorrected.transpose()?))
+}
+
+fn reduce_cells(
+    mut reads: Vec<UniqueRead>,
+    mut joined: Vec<JoinedRead>,
+    cx: &ReduceContext<'_>,
+) -> Result<Reduced> {
     let key = |chrom: u32, cell: u32| (chrom as u64) << 32 | cell as u64;
     reads.sort_unstable_by_key(|r| {
         (

@@ -942,7 +942,10 @@ impl LazyArchive {
     }
 
     pub fn open(path: &Path) -> Result<LazyArchive> {
-        let mut r = SectionReader::open(path)?;
+        Self::from_reader(SectionReader::open(path)?)
+    }
+
+    pub fn from_reader(mut r: SectionReader) -> Result<LazyArchive> {
         let meta: serde_json::Value = serde_json::from_slice(&r.read("meta")?)?;
         check_layout(&meta)?;
         let (_, terminal_tail, _) = archive_capabilities(&mut r, &meta, false)?;
@@ -1426,7 +1429,10 @@ pub(super) struct StreamingReplayArchive {
 
 impl StreamingReplayArchive {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let mut reader = SectionReader::open(path)?;
+        Self::from_reader(SectionReader::open(path)?)
+    }
+
+    pub(super) fn from_reader(mut reader: SectionReader) -> Result<Self> {
         let mut dicts = read_dicts(&mut reader)?;
         let chunks = read_chunk_index(&mut reader)?;
         let edges = read_edges(&mut reader)?;
@@ -1557,6 +1563,21 @@ impl StreamingReplayArchive {
     }
 }
 
+/// Open an archive, or the molecules with uncorrected barcodes in the same file.
+pub(crate) fn open_part(path: &Path, uncorrected: bool) -> Result<SectionReader> {
+    let reader = SectionReader::open(path)?;
+    if !uncorrected {
+        return Ok(reader);
+    }
+    reader.uncorrected()?.with_context(|| {
+        format!(
+            "{} holds no molecules with uncorrected barcodes; `aie ingest-archive \
+             --keep-uncorrected` keeps them",
+            path.display()
+        )
+    })
+}
+
 pub fn read_archive(path: &Path) -> Result<Extracted> {
     let mut r = SectionReader::open(path)?;
     read_archive_from_reader(&mut r)
@@ -1565,15 +1586,14 @@ pub fn read_archive(path: &Path) -> Result<Extracted> {
 /// Decode the complete archive and bind provenance to that exact open reader. Rooted v2 identity
 /// is directory-only; the additional legacy full-file scan occurs only on this opt-in path.
 pub(crate) fn read_archive_with_identity(
-    path: &Path,
+    mut reader: SectionReader,
 ) -> Result<(Extracted, ArchiveContentIdentity)> {
-    let mut reader = SectionReader::open(path)?;
     let extracted = read_archive_from_reader(&mut reader)?;
     let identity = archive_identity(&reader)?;
     Ok((extracted, identity))
 }
 
-fn read_archive_from_reader(r: &mut SectionReader) -> Result<Extracted> {
+pub(super) fn read_archive_from_reader(r: &mut SectionReader) -> Result<Extracted> {
     let mut dicts = read_dicts(r)?;
     let chunks = read_chunk_index(r)?;
     let edges = read_edges(r)?;

@@ -104,16 +104,49 @@ pub(crate) enum CellResolver {
     Whitelist {
         wl: Whitelist,
         exact: Vec<AtomicU32>,
+        /// Raw barcodes that cannot be corrected, if they are kept. Their ids follow the whitelist's.
+        uncorrected: Option<Interner<u8>>,
     },
     /// Barcodes assigned upstream, taken verbatim. Cell ids are interner ids.
     Names { names: Interner<u8>, reject_n: bool },
 }
 
 impl CellResolver {
-    pub(crate) fn whitelist(barcodes: &FxHashSet<u32>) -> Self {
+    pub(crate) fn whitelist(barcodes: &FxHashSet<u32>, keep_uncorrected: bool) -> Self {
         let wl = Whitelist::new(barcodes);
         let exact = (0..wl.keys.len()).map(|_| AtomicU32::new(0)).collect();
-        Self::Whitelist { wl, exact }
+        Self::Whitelist {
+            wl,
+            exact,
+            uncorrected: keep_uncorrected.then(Interner::new),
+        }
+    }
+
+    /// The first cell id of uncorrected barcodes, if they are kept.
+    pub(crate) fn first_uncorrected(&self) -> Option<u32> {
+        match self {
+            Self::Whitelist {
+                wl,
+                uncorrected: Some(_),
+                ..
+            } => Some(wl.keys.len() as u32),
+            _ => None,
+        }
+    }
+
+    /// Cell id of a barcode that cannot be corrected, if such barcodes are kept.
+    fn keep(&self, raw: &[u8]) -> Option<u32> {
+        let Self::Whitelist {
+            wl,
+            uncorrected: Some(names),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let id = crate::rows::is_valid_bam_tag_cb(raw, false).then(|| names.intern(raw))?;
+        let id = id.checked_add(wl.keys.len() as u32);
+        Some(id.expect("distinct barcodes do not exhaust 32-bit cell ids"))
     }
 
     pub(crate) fn names(reject_n: bool) -> Self {
@@ -152,8 +185,9 @@ impl CellResolver {
                 if let Some(index) = self.exact(raw) {
                     return Resolution::Cell(index);
                 }
+                let uncorrected = |raw| self.keep(raw).map_or(Resolution::Reject, Resolution::Cell);
                 let Ok(raw) = <&[u8; 16]>::try_from(raw) else {
-                    return Resolution::Reject;
+                    return uncorrected(raw);
                 };
                 let (mut first, mut several) = (None, false);
                 candidates(wl, raw, |index, _| {
@@ -161,7 +195,7 @@ impl CellResolver {
                     first.get_or_insert(index);
                 });
                 match first {
-                    None => Resolution::Reject,
+                    None => uncorrected(raw),
                     Some(index) if !several => Resolution::Cell(index),
                     Some(_) => {
                         // A missing quality counts as Phred 20.
@@ -181,7 +215,7 @@ impl CellResolver {
 
     /// Resolve a waiting barcode. Call only after every slice has been counted.
     pub(crate) fn resolve_pending(&self, pending: &Pending) -> Option<u32> {
-        let Self::Whitelist { wl, exact } = self else {
+        let Self::Whitelist { wl, exact, .. } = self else {
             return None;
         };
         let (mut total, mut best) = (0f64, (0u32, 0f64));
@@ -196,16 +230,28 @@ impl CellResolver {
                 best = (index, weight);
             }
         });
-        (best.1 / total > POSTERIOR).then_some(best.0)
+        let corrected = (best.1 / total > POSTERIOR).then_some(best.0);
+        corrected.or_else(|| self.keep(&pending.raw))
     }
 
-    pub(crate) fn finish(self) -> CellNames {
-        match self {
-            Self::Whitelist { wl, .. } => CellNames::Packed(wl.keys),
-            Self::Names { names, .. } => {
-                let (sorted, rank) = names.into_sorted();
-                CellNames::Text { sorted, rank }
+    /// Barcodes of the cells, and of those that stay uncorrected if they are kept.
+    pub(crate) fn finish(self) -> (CellNames, Option<CellNames>) {
+        let text = |names: Interner<u8>, first| {
+            let (sorted, rank) = names.into_sorted();
+            CellNames::Text {
+                sorted,
+                rank,
+                first,
             }
+        };
+        match self {
+            Self::Whitelist {
+                wl, uncorrected, ..
+            } => {
+                let uncorrected = uncorrected.map(|names| text(names, wl.keys.len() as u32));
+                (CellNames::Packed(wl.keys), uncorrected)
+            }
+            Self::Names { names, .. } => (text(names, 0), None),
         }
     }
 }
@@ -213,7 +259,12 @@ impl CellResolver {
 /// Barcodes behind the provisional cell ids.
 pub(crate) enum CellNames {
     Packed(Vec<u32>),
-    Text { sorted: Sorted<u8>, rank: Vec<u32> },
+    Text {
+        sorted: Sorted<u8>,
+        rank: Vec<u32>,
+        /// Provisional id of the first of these cells.
+        first: u32,
+    },
 }
 
 impl CellNames {
@@ -221,7 +272,7 @@ impl CellNames {
     pub(crate) fn order(&self, cell: u32) -> u32 {
         match self {
             Self::Packed(_) => cell,
-            Self::Text { rank, .. } => rank[cell as usize],
+            Self::Text { rank, first, .. } => rank[(cell - first) as usize],
         }
     }
 
@@ -235,8 +286,8 @@ impl CellNames {
     pub(crate) fn text(&self, cell: u32) -> Option<String> {
         match self {
             Self::Packed(_) => None,
-            Self::Text { sorted, rank } => {
-                let bytes = sorted.get(rank[cell as usize] as usize);
+            Self::Text { sorted, .. } => {
+                let bytes = sorted.get(self.order(cell) as usize);
                 Some(String::from_utf8(bytes.to_vec()).expect("barcode text was validated"))
             }
         }
@@ -298,7 +349,7 @@ mod tests {
             }
         }
         let reference = BcCorrector::new(set.clone(), counts);
-        let resolver = CellResolver::whitelist(&set);
+        let resolver = CellResolver::whitelist(&set, false);
         for (raw, _) in &reads {
             resolver.count_exact(resolver.exact(raw).as_slice());
         }
@@ -317,8 +368,9 @@ mod tests {
             })
             .collect();
         assert!(waited > 100 && accepted > 10, "{waited} {accepted}");
-        let names = resolver.finish();
-        for ((raw, qual), cell) in reads.iter().zip(outcomes) {
+        let (names, none) = resolver.finish();
+        assert!(none.is_none());
+        for ((raw, qual), &cell) in reads.iter().zip(&outcomes) {
             assert_eq!(
                 cell.map(|c| names.packed(c).unwrap()),
                 reference.correct(raw, qual.as_deref()),
@@ -326,5 +378,37 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+
+        // Keeping the others changes no correction, and leaves them as they are.
+        let resolver = CellResolver::whitelist(&set, true);
+        for (raw, _) in &reads {
+            resolver.count_exact(resolver.exact(raw).as_slice());
+        }
+        let first = resolver.first_uncorrected().unwrap();
+        let kept: Vec<Option<u32>> = reads
+            .iter()
+            .map(|(raw, qual)| match resolver.resolve(raw, qual.as_deref()) {
+                Resolution::Cell(cell) => Some(cell),
+                Resolution::Reject => None,
+                Resolution::Wait(pending) => resolver.resolve_pending(&pending),
+            })
+            .collect();
+        let (_, uncorrected) = resolver.finish();
+        let uncorrected = uncorrected.unwrap();
+        let mut orders = Vec::new();
+        for (((raw, _), cell), kept) in reads.iter().zip(outcomes).zip(kept) {
+            match (cell, kept) {
+                (Some(cell), kept) => assert_eq!(kept, Some(cell)),
+                (None, Some(kept)) => {
+                    assert!(kept >= first);
+                    assert_eq!(uncorrected.text(kept).unwrap().as_bytes(), raw);
+                    orders.push((raw, uncorrected.order(kept)));
+                }
+                (None, None) => assert!(raw.is_empty()),
+            }
+        }
+        assert!(orders.len() > 100);
+        orders.sort();
+        assert!(orders.is_sorted_by_key(|o| o.1));
     }
 }
