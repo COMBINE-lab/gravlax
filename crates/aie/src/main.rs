@@ -22,6 +22,7 @@ mod gated;
 mod gq;
 mod graph;
 mod ingestcmd;
+mod lookup;
 mod moleculebam;
 mod pathbench;
 mod plancmd;

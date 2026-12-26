@@ -25,6 +25,7 @@
 use anyhow::{bail, Context, Result};
 use evidence_io::archive::put_varint;
 use evidence_io::format::Cursor;
+use rayon::prelude::*;
 
 pub const SECTION: &str = "umi.hybrid";
 /// Names of the versions in `meta`.
@@ -350,12 +351,17 @@ fn encode_order(umis: &[u32], groups: &[(u32, u32)]) -> Vec<u8> {
 }
 
 /// Read what [`encode_order`] wrote for one cell. Sets the rank of every member in its group.
-fn decode_order(c: &mut Cursor<'_>, groups: &[(u32, u32)], ranks: &mut [u32]) -> Result<()> {
+/// Length of what [`encode_order`] returns.
+fn order_bytes(groups: &[(u32, u32)]) -> usize {
     let bits: usize = groups
         .chunk_by(|a, b| a.0 == b.0)
         .map(|group| (0..group.len()).map(|n| place_bits(n) as usize).sum::<usize>())
         .sum();
-    let (mut bits, mut sorted) = (BitReader::new(c.take(bits.div_ceil(8))?), Vec::new());
+    bits.div_ceil(8)
+}
+
+fn decode_order(bytes: &[u8], groups: &[(u32, u32)], ranks: &mut [u32]) -> Result<()> {
+    let (mut bits, mut sorted) = (BitReader::new(bytes), Vec::new());
     for group in groups.chunk_by(|a, b| a.0 == b.0) {
         sorted.clear();
         for &(_, member) in group {
@@ -608,6 +614,152 @@ impl HybridEncoder {
     }
 }
 
+/// Number the classes of every cell from 0. Returns the numbers and how many there are per cell.
+fn number_classes(cell_of_class: &[u32], n_cells: usize) -> Result<(Vec<u32>, Vec<u32>)> {
+    if let Some(class) = cell_of_class.par_iter().position_any(|&cell| cell as usize >= n_cells) {
+        bail!("cell_of_class[{class}] = {} >= {n_cells}", cell_of_class[class]);
+    }
+    // Threads number a part of the classes each, and need to know how many of a cell come before.
+    let n = cell_of_class.len();
+    let parts = (n / n_cells.max(1)).clamp(1, rayon::current_num_threads());
+    let part = n.div_ceil(parts).max(1);
+    let mut starts: Vec<Vec<u32>> = cell_of_class
+        .par_chunks(part)
+        .map(|cells| {
+            let mut counts = vec![0; n_cells];
+            cells.iter().for_each(|&cell| counts[cell as usize] += 1);
+            counts
+        })
+        .collect();
+    let mut totals = vec![0; n_cells];
+    for counts in &mut starts {
+        counts.par_iter_mut().zip(&mut totals).with_min_len(1 << 14).for_each(|(count, total)| {
+            *total += std::mem::replace(count, *total);
+        });
+    }
+    let mut numbers = vec![0; n];
+    let numbered = numbers.par_chunks_mut(part).zip(cell_of_class.par_chunks(part));
+    numbered.zip(starts).for_each(|((numbers, cells), mut next)| {
+        for (number, &cell) in numbers.iter_mut().zip(cells) {
+            let next = &mut next[cell as usize];
+            *number = *next;
+            *next += 1;
+        }
+    });
+    Ok((numbers, totals))
+}
+
+/// Cells that threads take at a time. Archives number cells by size, so the first ones hold most of
+/// the UMIs and should not end up in one task.
+const TASK_CELLS: usize = 64;
+
+/// The part of a section that belongs to one cell.
+struct EncodedCell<'a> {
+    classes: usize,
+    mode: u8,
+    bytes: &'a [u8],
+}
+
+impl<'a> EncodedCell<'a> {
+    /// Step over the next cell of `raw`. Checks where it ends, but not what it says.
+    fn read(raw: &'a [u8], c: &mut Cursor<'_>, classes: usize, umi_len: u8) -> Result<Self> {
+        let mode = c.byte()?;
+        let start = c.position();
+        let width = 2 * usize::from(umi_len);
+        match mode {
+            0 => {}
+            1 => {
+                let numbers = usize::try_from(c.varint()?).ok().and_then(|n| n.checked_mul(2));
+                c.skip_varints(numbers.context("umi.hybrid cell edge count overflow")?)?;
+            }
+            2 => {
+                c.take((classes * width).div_ceil(8))?;
+            }
+            3 => {
+                let flags = c.take(classes.div_ceil(8))?;
+                let n_err = (0..classes).filter(|&i| is_flagged(flags, i)).count();
+                c.take(((classes - n_err) * width).div_ceil(8))?;
+                c.take((n_err * 12).div_ceil(8))?;
+            }
+            other => bail!("unknown umi.hybrid cell mode tag {other}"),
+        }
+        Ok(Self { classes, mode, bytes: &raw[start..c.position()] })
+    }
+
+    /// `edges` is a buffer.
+    fn decode(&self, umi_len: u8, edges: &mut Vec<(u32, u32)>) -> Result<CellUmiData> {
+        let (m, width) = (self.classes, 2 * u32::from(umi_len));
+        let mut c = Cursor::new(self.bytes);
+        Ok(match self.mode {
+            0 => CellUmiData::Empty,
+            1 => {
+                edges.clear();
+                let (mut last_u, mut last_v) = (0u32, 0u32);
+                for i in 0..c.varint()? {
+                    let du = u32::try_from(c.varint()?).context("edge du overflow")?;
+                    let u = last_u.checked_add(du).context("edge u overflow")?;
+                    let dv = u32::try_from(c.varint()?).context("edge dv overflow")?;
+                    let after = if du == 0 && i > 0 { last_v } else { u };
+                    let v = after.checked_add(dv).and_then(|v| v.checked_add(1));
+                    let v = v.context("edge v overflow")?;
+                    if v as usize >= m {
+                        bail!("umi.hybrid local edge ({u}, {v}) exceeds cell size {m}");
+                    }
+                    edges.push((u, v));
+                    (last_u, last_v) = (u, v);
+                }
+                let mut off = vec![0u32; m + 1];
+                for &(a, b) in &*edges {
+                    off[a as usize + 1] += 1;
+                    off[b as usize + 1] += 1;
+                }
+                for i in 0..m {
+                    off[i + 1] += off[i];
+                }
+                let mut next = off[..m].to_vec();
+                let mut nbrs = vec![0u32; off[m] as usize];
+                for &(a, b) in &*edges {
+                    for (from, to) in [(a, b), (b, a)] {
+                        nbrs[next[from as usize] as usize] = to;
+                        next[from as usize] += 1;
+                    }
+                }
+                CellUmiData::LocalAdj { off, nbrs }
+            }
+            2 => {
+                let mut umis = BitReader::new(self.bytes);
+                CellUmiData::ConcreteUmis((0..m).map(|_| umis.read(width)).collect::<Result<_>>()?)
+            }
+            _ => {
+                let flags = c.take(m.div_ceil(8))?;
+                let n_err = (0..m).filter(|&i| is_flagged(flags, i)).count();
+                let mut raw = BitReader::new(c.take(((m - n_err) * width as usize).div_ceil(8))?);
+                let mut derived = BitReader::new(c.take((n_err * 12).div_ceil(8))?);
+                let mut umis = Vec::with_capacity(m);
+                for i in 0..m {
+                    if !is_flagged(flags, i) {
+                        umis.push(raw.read(width)?);
+                        continue;
+                    }
+                    let code = derived.read(12)?;
+                    let delta = ((code & 0x3F) + 1) as usize;
+                    let pos = (code >> 6) & 0xF;
+                    let alt_xor = ((code >> 10) & 0x3) + 1;
+                    if delta > i {
+                        bail!("umi.hybrid delta {delta} exceeds index {i}");
+                    }
+                    umis.push(umis[i - delta] ^ (alt_xor << (2 * pos)));
+                }
+                CellUmiData::ConcreteUmis(umis)
+            }
+        })
+    }
+}
+
+fn is_flagged(flags: &[u8], i: usize) -> bool {
+    (flags[i >> 3] >> (i & 7)) & 1 != 0
+}
+
 /// Decoded per-cell UMI adjacency representation used during replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellUmiData {
@@ -704,20 +856,32 @@ impl HybridUmiStore {
     /// their UMI sequences. `None` if the archive does not have it.
     pub fn sequence_order(&self) -> Result<Option<SequenceOrder<'_>>> {
         let Some(sequences) = &self.sequences else { return Ok(None) };
-        let mut c = Cursor::new(&sequences.order);
-        let ranks = self
+        let groups: Vec<_> = self
             .cells
-            .iter()
+            .par_iter()
+            .with_max_len(TASK_CELLS)
             .map(|cell| {
-                let CellUmiData::LocalAdj { off, .. } = cell else { return Ok(Vec::new()) };
-                let mut ranks = vec![0; off.len() - 1];
-                decode_order(&mut c, &groups(ranks.len(), cell.listed_edges()), &mut ranks)?;
-                Ok(ranks)
+                let CellUmiData::LocalAdj { off, .. } = cell else { return (Vec::new(), 0) };
+                let groups = groups(off.len() - 1, cell.listed_edges());
+                let bytes = order_bytes(&groups);
+                (groups, bytes)
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        let mut c = Cursor::new(&sequences.order);
+        let orders: Vec<_> = groups.iter().map(|(_, bytes)| c.take(*bytes)).collect::<Result<_>>()?;
         if !c.is_empty() {
             bail!("order of neighbouring UMIs has trailing bytes");
         }
+        let ranks = (&self.cells, groups, orders)
+            .into_par_iter()
+            .with_max_len(TASK_CELLS)
+            .map(|(cell, (groups, _), order)| {
+                let CellUmiData::LocalAdj { off, .. } = cell else { return Ok(Vec::new()) };
+                let mut ranks = vec![0; off.len() - 1];
+                decode_order(order, &groups, &mut ranks)?;
+                Ok(ranks)
+            })
+            .collect::<Result<_>>()?;
         Ok(Some(SequenceOrder { store: self, ranks }))
     }
 
@@ -836,134 +1000,39 @@ impl HybridUmiStore {
         }
 
         let nc = cell_of_class.len();
-        let mut cell_counts = vec![0u32; n_cells];
-        let mut local_id_of_class = vec![0u32; nc];
-        for cls in 0..nc {
-            let cell = cell_of_class[cls] as usize;
-            if cell >= n_cells {
-                bail!("cell_of_class[{cls}] = {cell} >= {n_cells}");
-            }
-            local_id_of_class[cls] = cell_counts[cell];
-            cell_counts[cell] += 1;
-        }
-
-        let width = 2 * umi_len as u32;
+        let (local_id_of_class, cell_counts) = number_classes(cell_of_class, n_cells)?;
+        let encoded: Vec<EncodedCell<'_>> = cell_counts
+            .iter()
+            .map(|&classes| EncodedCell::read(raw, &mut c, classes as usize, umi_len))
+            .collect::<Result<_>>()?;
+        let cells: Vec<CellUmiData> = encoded
+            .par_iter()
+            .with_max_len(TASK_CELLS)
+            .map_init(Vec::new, |edges, cell| cell.decode(umi_len, edges))
+            .collect::<Result<_>>()?;
         let mut stats = HybridUmiStats {
             umi_len,
             hamming_d,
             edge_scope: edge_scope.as_str().to_string(),
             ..Default::default()
         };
-        let mut cells = Vec::with_capacity(n_cells);
-        let mut edge_scratch: Vec<(u32, u32)> = Vec::new();
-
-        for &classes in &cell_counts {
-            let m = classes as usize;
-            let mode = c.byte()?;
-            match mode {
-                0 => {
+        for (cell, data) in encoded.iter().zip(&cells) {
+            let classes = cell.classes as u64;
+            match data {
+                CellUmiData::Empty => {
                     stats.cells_empty += 1;
-                    stats.classes_empty += m as u64;
-                    cells.push(CellUmiData::Empty);
+                    stats.classes_empty += classes;
                 }
-                1 => {
-                    let n_edges =
-                        usize::try_from(c.varint()?).context("umi.hybrid cell edge count overflow")?;
-                    edge_scratch.clear();
-                    edge_scratch.reserve(n_edges);
-                    let mut last_u = 0u32;
-                    let mut last_v = 0u32;
-                    for i in 0..n_edges {
-                        let du = u32::try_from(c.varint()?).context("edge du overflow")?;
-                        let u = last_u.checked_add(du).context("edge u overflow")?;
-                        let dv = u32::try_from(c.varint()?).context("edge dv overflow")?;
-                        let v = if du == 0 && i > 0 {
-                            last_v
-                                .checked_add(dv)
-                                .and_then(|x| x.checked_add(1))
-                                .context("edge v overflow")?
-                        } else {
-                            u.checked_add(dv)
-                                .and_then(|x| x.checked_add(1))
-                                .context("edge v overflow")?
-                        };
-                        if (v as usize) >= m {
-                            bail!("umi.hybrid local edge ({u}, {v}) exceeds cell size {m}");
-                        }
-                        edge_scratch.push((u, v));
-                        last_u = u;
-                        last_v = v;
-                    }
-                    let mut off = vec![0u32; m + 1];
-                    for &(a, b) in &edge_scratch {
-                        off[a as usize + 1] += 1;
-                        off[b as usize + 1] += 1;
-                    }
-                    for i in 0..m {
-                        off[i + 1] += off[i];
-                    }
-                    let mut cpos = off[..m].to_vec();
-                    let mut nbrs = vec![0u32; *off.last().unwrap() as usize];
-                    for &(a, b) in &edge_scratch {
-                        nbrs[cpos[a as usize] as usize] = b;
-                        cpos[a as usize] += 1;
-                        nbrs[cpos[b as usize] as usize] = a;
-                        cpos[b as usize] += 1;
-                    }
+                CellUmiData::LocalAdj { nbrs, .. } => {
                     stats.cells_local_edges += 1;
-                    stats.classes_local_edges += m as u64;
-                    stats.stored_local_edges += n_edges as u64;
-                    cells.push(CellUmiData::LocalAdj { off, nbrs });
+                    stats.classes_local_edges += classes;
+                    stats.stored_local_edges += nbrs.len() as u64 / 2;
                 }
-                2 => {
-                    let n_bytes = (m * width as usize).div_ceil(8);
-                    let slice = c.take(n_bytes)?;
-                    let mut br = BitReader::new(slice);
-                    let mut umis = Vec::with_capacity(m);
-                    for _ in 0..m {
-                        umis.push(br.read(width)?);
-                    }
-                    stats.cells_concrete_raw += 1;
-                    stats.classes_concrete_umis += m as u64;
-                    cells.push(CellUmiData::ConcreteUmis(umis));
+                CellUmiData::ConcreteUmis(_) => {
+                    stats.cells_concrete_raw += u64::from(cell.mode == 2);
+                    stats.cells_concrete_delta += u64::from(cell.mode == 3);
+                    stats.classes_concrete_umis += classes;
                 }
-                3 => {
-                    let flag_bytes = m.div_ceil(8);
-                    let flags = c.take(flag_bytes)?;
-                    let mut n_err = 0usize;
-                    for i in 0..m {
-                        if (flags[i >> 3] >> (i & 7)) & 1 != 0 {
-                            n_err += 1;
-                        }
-                    }
-                    let n_raw = m - n_err;
-                    let raw_bytes = (n_raw * width as usize).div_ceil(8);
-                    let err_bytes = (n_err * 12).div_ceil(8);
-                    let raw_slice = c.take(raw_bytes)?;
-                    let err_slice = c.take(err_bytes)?;
-                    let mut raw_br = BitReader::new(raw_slice);
-                    let mut err_br = BitReader::new(err_slice);
-                    let mut umis = Vec::with_capacity(m);
-                    for i in 0..m {
-                        if (flags[i >> 3] >> (i & 7)) & 1 != 0 {
-                            let code = err_br.read(12)?;
-                            let delta = ((code & 0x3F) + 1) as usize;
-                            let pos = (code >> 6) & 0xF;
-                            let alt_xor = ((code >> 10) & 0x3) + 1;
-                            if delta > i {
-                                bail!("umi.hybrid delta {delta} exceeds index {i}");
-                            }
-                            let parent = umis[i - delta];
-                            umis.push(parent ^ (alt_xor << (2 * pos)));
-                        } else {
-                            umis.push(raw_br.read(width)?);
-                        }
-                    }
-                    stats.cells_concrete_delta += 1;
-                    stats.classes_concrete_umis += m as u64;
-                    cells.push(CellUmiData::ConcreteUmis(umis));
-                }
-                other => bail!("unknown umi.hybrid cell mode tag {other}"),
             }
         }
         let sequences = if version == 2 {
@@ -1230,6 +1299,28 @@ mod tests {
                 assert_eq!(canon_hyb, canon_ref, "canon mismatch cell={cid} d={d}");
             }
         }
+    }
+
+    #[test]
+    fn classes_are_numbered_in_order_by_any_number_of_threads() {
+        let mut rng = Lcg(7);
+        for (n, n_cells) in [(0, 0), (0, 3), (1, 1), (5, 40), (1000, 7), (5000, 1)] {
+            let cells: Vec<u32> = (0..n).map(|_| rng.next_u32() % n_cells as u32).collect();
+            let mut counts = vec![0; n_cells];
+            let expected: Vec<u32> = cells
+                .iter()
+                .map(|&cell| {
+                    counts[cell as usize] += 1;
+                    counts[cell as usize] - 1
+                })
+                .collect();
+            for threads in [1, 3, 16] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let numbered = pool.install(|| number_classes(&cells, n_cells)).unwrap();
+                assert_eq!(numbered, (expected.clone(), counts.clone()));
+            }
+        }
+        assert!(number_classes(&[0, 2], 2).is_err());
     }
 
     #[test]

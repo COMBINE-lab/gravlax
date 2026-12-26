@@ -13,14 +13,14 @@
 //! gene separately, drops those whose UMI does not count for their gene, and leaves reads without
 //! a gene as they are, which [`UmiFilter::Starsolo`] does as well.
 
+use crate::lookup::{GeneScratch, Read, TranscriptLookup, TranscriptScratch};
 use crate::rows::{
-    placement_from_parts_into, Assigned, Correction, Dictionary, Extracted, MolRec,
-    ReplayRowsAccumulator, Row, RowScratch, UmiFilter, REPLAY_SHARDS, TASK_RECORDS,
+    Assigned, Correction, Dictionary, Extracted, MolRec, ReplayRowsAccumulator, Row, UmiFilter,
+    REPLAY_SHARDS, TASK_RECORDS,
 };
 use anno::assign::{VB_CONCORDANT, VB_EXONINTRON, VB_INTRON, VB_SPAN};
 use anyhow::Result;
 use evidence_io::archive::put_varint;
-use evidence_io::{Placement, Strand};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -215,41 +215,13 @@ fn classify(transcripts: &[(u32, u8)], anno: &anno::Annotation) -> Option<(u32, 
     Some((gene, kind))
 }
 
+#[derive(Default)]
 struct Scratch {
-    place: Placement,
-    overlapping: Vec<u32>,
-    /// Of the read looked at last, which the next record often repeats.
-    read: Transcripts,
-    last: Option<(u32, u32, u32, bool)>,
+    transcripts: TranscriptScratch,
     record: Transcripts,
     /// The gene of every read of a record.
     genes: Vec<Option<u32>>,
-    rows: RowScratch,
-}
-
-impl Default for Scratch {
-    fn default() -> Self {
-        let place = Placement {
-            chrom: 0,
-            strand: Strand::Forward,
-            blocks: Vec::new(),
-            junctions: Vec::new(),
-            nm: 0,
-            score: 0,
-            nh: 1,
-            clip: (0, 0),
-        };
-        let (overlapping, read, record) = (Vec::new(), Vec::new(), Vec::new());
-        Self {
-            place,
-            overlapping,
-            read,
-            last: None,
-            record,
-            genes: Vec::new(),
-            rows: RowScratch::default(),
-        }
-    }
+    rows: GeneScratch,
 }
 
 /// The genes of the reads of some records, and their transcripts by shard.
@@ -262,7 +234,7 @@ pub(crate) struct VelocityAccumulator<'a> {
     anno: &'a anno::Annotation,
     /// Annotation chromosome of every archive chromosome.
     chroms: Vec<Option<u32>>,
-    solo_strand: anno::assign::SoloStrand,
+    transcripts: TranscriptLookup<'a>,
     umi_filter: UmiFilter,
     /// Cells are spread over the shards by their number. Every part of the records adds a piece.
     shards: Vec<Vec<Evidence>>,
@@ -285,7 +257,7 @@ impl<'a> VelocityAccumulator<'a> {
                 .iter()
                 .map(|n| anno.chrom_ids.get(n).copied())
                 .collect(),
-            solo_strand,
+            transcripts: TranscriptLookup::new(anno, solo_strand),
             umi_filter,
             shards: (0..REPLAY_SHARDS).map(|_| Vec::new()).collect(),
         }
@@ -316,9 +288,7 @@ impl<'a> VelocityAccumulator<'a> {
 
     fn collect(&self, mols: &[MolRec], x: Dictionary<'_>, scratch: &mut Scratch) -> Vec<Evidence> {
         let mut shards: Vec<Evidence> = (0..REPLAY_SHARDS).map(|_| Evidence::default()).collect();
-        // Ids of another chunk mean something else.
-        scratch.last = None;
-        scratch.rows = RowScratch::default();
+        scratch.transcripts.clear();
         for m in mols {
             // A chain keeps its two outermost reads, so it lacks any read between them.
             let complete = m.chains.iter().all(|c| c.reps.len() < 2 || c.weight <= 2);
@@ -382,59 +352,31 @@ impl<'a> VelocityAccumulator<'a> {
         let Some(&Some(chrom)) = self.chroms.get(m.chrom as usize) else {
             return false;
         };
+        let Scratch { transcripts, record, genes, .. } = scratch;
         let mut found = false;
         for (i, &(pos, shape)) in m.chains.iter().flat_map(|c| &c.reps).enumerate() {
-            if gene.is_some_and(|gene| scratch.genes[i] != gene) {
+            if gene.is_some_and(|gene| genes[i] != gene) {
                 continue;
             }
-            self.read((m.chrom, pos, shape, m.strand_rev), chrom, x, scratch);
-            if scratch.read.is_empty() {
+            let shape = &x.shapes[shape as usize];
+            let read = Read { chrom, pos, reverse: m.strand_rev, shape };
+            let compatible = self.transcripts.transcripts(read, transcripts);
+            if compatible.is_empty() {
                 // STAR passes no such read on to its Velocyto stage.
                 continue;
             }
             if found {
-                intersect(&mut scratch.record, &scratch.read);
+                intersect(record, compatible);
             } else {
-                scratch.record.clone_from(&scratch.read);
+                record.clear();
+                record.extend_from_slice(compatible);
                 found = true;
             }
-            if scratch.record.is_empty() {
+            if record.is_empty() {
                 break;
             }
         }
         found
-    }
-
-    /// Set `scratch.read` to the transcripts compatible with one read.
-    fn read(
-        &self,
-        read: (u32, u32, u32, bool),
-        anno_chrom: u32,
-        x: Dictionary<'_>,
-        scratch: &mut Scratch,
-    ) {
-        if scratch.last.replace(read) == Some(read) {
-            return;
-        }
-        let (chrom, pos, shape, strand_rev) = read;
-        let Scratch {
-            place,
-            overlapping,
-            read: out,
-            ..
-        } = scratch;
-        placement_from_parts_into(place, chrom, pos, strand_rev, &x.shapes[shape as usize], 1);
-        self.anno
-            .overlapping_into(anno_chrom, place.start(), place.end(), overlapping);
-        out.clear();
-        for &t in overlapping.iter() {
-            let transcript = &self.anno.transcripts[t as usize];
-            if self.solo_strand.accepts(strand_rev, transcript.strand_rev) {
-                let overlap = anno::assign::align_vs_transcript_min_overlap(place, transcript);
-                out.extend(overlap.map(|kind| (t, anno::assign::velocyto_bits(kind))));
-            }
-        }
-        out.sort_unstable();
     }
 
     /// The counts, and the number of UMIs in them.

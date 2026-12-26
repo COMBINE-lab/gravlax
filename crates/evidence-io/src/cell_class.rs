@@ -58,6 +58,12 @@ impl Bits {
     }
 
     pub fn extend(&mut self, other: &Bits, range: Range<usize>) {
+        if self.len % 64 == 0 && range == (0..other.len) {
+            // Bits beyond the length are zero, so whole words can be taken over.
+            self.words.extend_from_slice(&other.words);
+            self.len += other.len;
+            return;
+        }
         range.for_each(|i| self.push(other.get(i)));
     }
 }

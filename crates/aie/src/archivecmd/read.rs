@@ -8,7 +8,7 @@ use super::{
     v2, ArchiveContentIdentity, COC_BLOCK,
 };
 use crate::barcodes::Barcodes;
-use crate::rows::{Extracted, MolRec, ReplayCounts, ReplayRowsAccumulator, UmiFilter};
+use crate::rows::{concat, Extracted, MolRec, ReplayCounts, ReplayRowsAccumulator, UmiFilter};
 use crate::shapes::{merge, ChunkRecords, Expander};
 use crate::umicodec::HybridUmiStore;
 use crate::velocity::{VelocityAccumulator, VelocityCounts};
@@ -127,6 +127,19 @@ fn is_native(reader: &SectionReader) -> bool {
     reader.has("models")
 }
 
+/// Both dictionaries of the native layout.
+fn read_native_dictionaries(reader: &SectionReader) -> Result<(ChainDict, PatternDict)> {
+    let raw = |section: &str| {
+        let (bytes, raw_len) = reader.read_compressed_at(section)?;
+        decompress(&bytes, raw_len)
+    };
+    let (chains, patterns) = rayon::join(
+        || ChainDict::read(&raw("chains")?),
+        || PatternDict::read(&raw("patterns")?),
+    );
+    Ok((chains?, patterns?))
+}
+
 /// Cells of UMI classes, decoded block by block when first needed.
 struct ClassBlocks {
     n_classes: u32,
@@ -204,6 +217,20 @@ impl ClassBlocks {
                     .par_iter()
                     .try_for_each(|&block| self.cells(reader, codec, block as usize).map(|_| ()))
             })
+    }
+
+    /// The cell of every class, and which classes begin a run.
+    fn read(self, reader: &SectionReader, codec: &Codec) -> Result<(Vec<u32>, Bits)> {
+        let all: Vec<u32> = (0..self.blocks.len() as u32).collect();
+        self.load(reader, codec, &all)?;
+        let mut cells = Vec::with_capacity(self.blocks.len());
+        let mut starts = Bits::default();
+        for block in self.blocks {
+            let block = block.into_inner().expect("every block was decoded");
+            starts.extend(&block.starts, 0..block.starts.len());
+            cells.push(block.cells.into_inner().expect("cells were decoded"));
+        }
+        Ok((concat(cells), starts))
     }
 
     fn block(&self, reader: &SectionReader, codec: &Codec, index: usize) -> Result<&ClassBlock> {
@@ -640,26 +667,29 @@ pub fn read_dicts(r: &mut SectionReader) -> Result<Dicts> {
         .collect();
     let (cells, cell_names) = read_barcodes(r, &meta)?;
     let mut codec = Codec::open(r, cells.len() as u32)?;
-    codec.load(r, true)?;
     let n_classes = required_meta_u32(&meta, "classes")?;
-    let blocks = ClassBlocks::new(n_classes, &codec);
-    let all: Vec<u32> = (0..blocks.blocks.len() as u32).collect();
-    blocks.load(r, &codec, &all)?;
-    let mut cell_of_class = Vec::with_capacity(n_classes as usize);
-    let mut starts = Bits::default();
-    for block in blocks.blocks {
-        let block = block.into_inner().expect("every block was decoded");
-        cell_of_class.extend(block.cells.into_inner().expect("cells were decoded"));
-        starts.extend(&block.starts, 0..block.starts.len());
-    }
-    let umi_hybrid = match meta.get("umi_encoding").and_then(serde_json::Value::as_str) {
+    let umis = match meta.get("umi_encoding").and_then(serde_json::Value::as_str) {
         None => None,
         Some(enc) if crate::umicodec::ENCODING_IDS.contains(&enc) => {
-            let raw = r.read(crate::umicodec::SECTION)?;
-            Some(HybridUmiStore::decode(&raw, cells.len(), &cell_of_class)?)
+            Some(r.read(crate::umicodec::SECTION)?)
         }
         Some(other) => bail!("unsupported umi_encoding {other:?}"),
     };
+    let reader = &*r;
+    let classes = || -> Result<_> {
+        let (cell_of_class, starts) = ClassBlocks::new(n_classes, &codec).read(reader, &codec)?;
+        let umis = umis.map(|raw| HybridUmiStore::decode(&raw, cells.len(), &cell_of_class));
+        Ok((cell_of_class, starts, umis.transpose()?))
+    };
+    let dictionaries = || is_native(reader).then(|| read_native_dictionaries(reader)).transpose();
+    let (dictionaries, classes) = rayon::join(dictionaries, classes);
+    let (dictionaries, (cell_of_class, starts, umi_hybrid)) = (dictionaries?, classes?);
+    match (&mut codec, dictionaries) {
+        (Codec::V3(native), Some((chains, patterns))) => {
+            (native.chains, native.patterns) = (Some(chains), Some(patterns));
+        }
+        (codec, _) => codec.load(r, true)?,
+    }
     Ok(Dicts {
         cells,
         cell_names,

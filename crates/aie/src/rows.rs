@@ -14,6 +14,7 @@
 //! share by construction. The substitution has been benchmarked against value-based collapse.
 
 use crate::barcodes::Barcodes;
+use crate::lookup::{GeneLookup, GeneScratch, Genes, Read as LookupRead};
 use crate::shapes::ChunkRecords;
 use crate::umicodec::SequenceOrder;
 use anyhow::{bail, Context, Result};
@@ -3239,6 +3240,20 @@ pub(crate) fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
     std::str::from_utf8(s).is_ok()
 }
 
+/// Put parts one after the other. Copying them in parallel saves waiting for fresh memory.
+pub(crate) fn concat<T: Copy + Default + Send + Sync>(parts: Vec<Vec<T>>) -> Vec<T> {
+    let mut all = vec![T::default(); parts.iter().map(Vec::len).sum()];
+    let mut rest = all.as_mut_slice();
+    let mut places = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (place, after) = rest.split_at_mut(part.len());
+        places.push((place, part));
+        rest = after;
+    }
+    places.into_par_iter().for_each(|(place, part)| place.copy_from_slice(&part));
+    all
+}
+
 pub(crate) type ReplayTuple = (u32, u32, u32, u32); // (cell, class, gene, weight)
 pub(crate) const REPLAY_SHARDS: usize = 256;
 
@@ -3340,10 +3355,8 @@ impl UmiFilter {
 pub(crate) struct ReplayRowsAccumulator<'a> {
     /// Chromosome names and UMI evidence. Records bring their own dictionaries.
     x: &'a Extracted,
-    anno: &'a anno::Annotation,
     bam2anno: Vec<Option<u32>>,
-    solo_strand: anno::assign::SoloStrand,
-    gene_full: Option<anno::assign::GeneFullIndex>,
+    lookup: GeneLookup<'a>,
     /// Cells are spread over the shards by their number. Every part of the records adds a piece.
     shards: Vec<Vec<Vec<ReplayTuple>>>,
     stats: AssignmentStats,
@@ -3373,10 +3386,8 @@ impl<'a> ReplayRowsAccumulator<'a> {
             .collect();
         Self {
             x,
-            anno,
             bam2anno,
-            solo_strand,
-            gene_full: gene_full.then(|| anno::assign::GeneFullIndex::new(anno)),
+            lookup: GeneLookup::new(anno, solo_strand, gene_full),
             shards: (0..REPLAY_SHARDS).map(|_| Vec::new()).collect(),
             stats: AssignmentStats::default(),
             umi_filter: UmiFilter::default(),
@@ -3388,19 +3399,25 @@ impl<'a> ReplayRowsAccumulator<'a> {
     }
 
     /// The gene that a read counts for: the only one that it is compatible with.
-    pub(crate) fn gene(&self, r: &Row, x: Dictionary<'_>, s: &mut RowScratch) -> Option<u32> {
-        row_genes_model(
-            r,
-            x,
-            self.anno,
-            &self.bam2anno,
-            MmMissing::SkipAlt,
-            self.solo_strand,
-            self.gene_full.as_ref(),
-            s,
-        )?;
-        let &[gene] = s.genes.as_slice() else { return None };
-        Some(gene)
+    pub(crate) fn gene(&self, r: &Row, x: Dictionary<'_>, s: &mut GeneScratch) -> Option<u32> {
+        // Alternatives on chromosomes that the annotation does not have are left out.
+        let mut genes_at = |chrom: u32, pos, reverse, shape: u32| {
+            let Some(&Some(chrom)) = self.bam2anno.get(chrom as usize) else { return Genes::None };
+            self.lookup.genes(LookupRead { chrom, pos, reverse, shape: &x.shapes[shape as usize] }, s)
+        };
+        if r.pattern == u32::MAX {
+            return genes_at(r.chrom, r.pos, r.strand_rev, r.shape).only();
+        }
+        let mut genes = Genes::None;
+        for alt in &x.patterns[r.pattern as usize] {
+            let pos = (i64::from(r.pos) + alt.offset) as u32;
+            let shape = if alt.shape == SAME_SHAPE { r.shape } else { alt.shape };
+            genes = genes.union(genes_at(alt.chrom, pos, r.strand_rev != alt.strand_flip, shape));
+            if genes == Genes::Many {
+                break;
+            }
+        }
+        genes.only()
     }
 
     /// See [`UmiFilter::ignores`].
@@ -3411,7 +3428,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
     /// Find the genes of the reads of some records.
     pub(crate) fn assign(&self, mols: &[MolRec], x: Dictionary<'_>) -> Vec<Assigned> {
         mols.par_chunks(TASK_RECORDS)
-            .map_init(RowScratch::default, |s, part| self.classify(part, x, s))
+            .map_init(GeneScratch::default, |s, part| self.classify(part, x, s))
             .collect()
     }
 
@@ -3419,12 +3436,11 @@ impl<'a> ReplayRowsAccumulator<'a> {
         &self,
         mols: &[MolRec],
         x: Dictionary<'_>,
-        s: &mut RowScratch,
+        s: &mut GeneScratch,
     ) -> Assigned {
         let mut shards: Vec<Vec<ReplayTuple>> = (0..REPLAY_SHARDS).map(|_| Vec::new()).collect();
         let mut stats = AssignmentStats::default();
-        // Ids of another chunk mean something else.
-        s.last_key = None;
+        s.clear();
         for m in mols {
             stats.molecule_records += 1;
             let mut assigned = false;
@@ -3524,7 +3540,7 @@ impl<'a> ReplayRowsAccumulator<'a> {
 
         stats.umi_classes = u64::from(x.n_classes);
         stats.assigned_umi_classes = counted_shards.iter().map(|(_, n)| *n).sum();
-        let counts: Vec<_> = counted_shards.into_iter().flat_map(|(rows, _)| rows).collect();
+        let counts = concat(counted_shards.into_iter().map(|(rows, _)| rows).collect());
         let total = counts.iter().map(|(_, n)| u64::from(*n)).sum();
         Ok((counts, stats, total))
     }

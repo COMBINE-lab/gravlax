@@ -40,10 +40,10 @@ sufficient. Two design choices account for the observed fidelity:
 
 Every thread decodes one chunk at a time, assigns its molecules to genes, and
 releases it again; UMIs are counted per cell when all assignments are in. This
-needs 2.3–4.1× less memory than decoding the whole archive first (`--eager`),
+needs 2.8–5.0× less memory than decoding the whole archive first (`--eager`),
 and less time, with byte-identical output. With 24 threads and a compiled
-annotation, Gene replay takes 1.0 s for 66.6M reads and 3.6 s for 383.9M. That
-is 83–131× faster than function-matched, counts-only STARsolo across the three
+annotation, Gene replay takes 0.6 s for 66.6M reads and 2.1 s for 383.9M. That
+is 142–222× faster than function-matched, counts-only STARsolo across the three
 evaluated datasets at equal thread budgets.
 
 Annotations can also be compiled once into a deterministic, checksummed `.aic`
@@ -52,13 +52,13 @@ evaluated GENCODE v49 artifact is 170 MB (5.1% of its 3.32 GB source GTF).
 On an annotation-marked junction query in an evaluated PBMC archive, it reduces
 median wall time from 1.10 s to 0.44 s. The results are the same; the JSON
 differs only in the recorded path and checksum of the annotation. Whole Gene
-replay remains byte-identical and falls from 1.23 s to 1.01 s.
+replay remains byte-identical and falls from 0.99 s to 0.59 s.
 
 A second function-matched comparison isolates the storage abstraction from
 SAM/BAM tags: a CRAM containing the same post-correction molecule placements
 and UMI graph is 3.4–3.8× larger than `.aie`, and streaming its records back
-through quantification is 11–23× slower across the four human/mouse datasets.
-Decoding it with samtools alone takes 4–12 times as long as the whole replay
+through quantification is 13–33× slower across the four human/mouse datasets.
+Decoding it with samtools alone takes 6–13 times as long as the whole replay
 from `.aie`. This is the fair context for the compact-index claim; the 12–18×
 ratio to tag-preserving CRAM compares different retained information.
 
