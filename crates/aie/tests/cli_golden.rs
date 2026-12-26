@@ -245,19 +245,19 @@ fn write_fixture_bam(path: &Path) {
         .build();
     let records = [
         // Two positions for one UMI exercise the two-representative reduction.
-        tagged_record("u1a", 101, "AAAAAAAAAAAA", Flags::empty(), 1),
-        tagged_record("u1b", 121, "AAAAAAAAAAAA", Flags::empty(), 1),
+        tagged_record("u1a", 101, "AAAAAAAAAAAG", Flags::empty(), 1),
+        tagged_record("u1b", 121, "AAAAAAAAAAAG", Flags::empty(), 1),
         // A one-mismatch neighbour exercises preservation of the archive UMI graph.
         tagged_record("u1c", 101, "AAAAAAAAAAAC", Flags::empty(), 1),
-        tagged_record("u2", 151, "CCCCCCCCCCCC", Flags::empty(), 1),
+        tagged_record("u2", 151, "CCCCCCCCCCCG", Flags::empty(), 1),
         // Primary + secondary exercise the multimapper pattern streams.
-        tagged_record("mm1", 201, "GGGGGGGGGGGG", Flags::empty(), 3),
+        tagged_record("mm1", 201, "GGGGGGGGGGGA", Flags::empty(), 3),
         // Duplicate anchor geometry occurs in real STAR output; the archive intentionally
         // preserves the duplicate alternative without assigning it a separate identity.
-        tagged_record("mm1", 201, "GGGGGGGGGGGG", Flags::SECONDARY, 3),
-        tagged_record("mm1", 401, "GGGGGGGGGGGG", Flags::SECONDARY, 3),
+        tagged_record("mm1", 201, "GGGGGGGGGGGA", Flags::SECONDARY, 3),
+        tagged_record("mm1", 401, "GGGGGGGGGGGA", Flags::SECONDARY, 3),
         // Same UMI beyond a physical chunk boundary: streaming must merge the class globally.
-        tagged_record("u1far", 1_100_101, "AAAAAAAAAAAA", Flags::empty(), 1),
+        tagged_record("u1far", 1_100_101, "AAAAAAAAAAAG", Flags::empty(), 1),
     ];
 
     let file = std::fs::File::create(path).unwrap();
@@ -3934,8 +3934,9 @@ fn collection_routes_exact_queries_and_guards_archive_identity() {
         uniform_junction["data"]["summary"]["planning"]["fallback_archives"],
         2
     );
+    // Routes accelerate archives with a shape dictionary; these have none.
     assert_eq!(
-        routed_uniform_junction["data"]["summary"]["planning"]["routed_archives"],
+        routed_uniform_junction["data"]["summary"]["planning"]["fallback_archives"],
         2
     );
     let uniform_samples = uniform_table(&uniform_junction, "samples");
@@ -4134,7 +4135,7 @@ fn collection_routes_exact_queries_and_guards_archive_identity() {
         "gravlax.collection.inspect.result.v1"
     );
     assert_eq!(uniform_table(&inspect, "archives").len(), 2);
-    assert!(!uniform_table(&inspect, "shape_route_blocks").is_empty());
+    assert!(uniform_table(&inspect, "shape_route_blocks").is_empty());
 
     let occupied = scratch.0.join("occupied-result.json");
     std::fs::write(&occupied, b"keep\n").unwrap();

@@ -49,7 +49,7 @@ jobs:
             rustflags: '-Ctarget-cpu=x86-64'
             allocator: system
             features: ''
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             rustflags: '-Ctarget-cpu=apple-m1'
             allocator: system
@@ -64,19 +64,15 @@ jobs:
             rustflags: '-Ctarget-cpu=x86-64 -Ctarget-feature=+crt-static'
             allocator: system
             features: ''
+          # This target always uses mimalloc.
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             rustflags: '-Ctarget-cpu=x86-64 -Ctarget-feature=+crt-static -Clink-self-contained=yes'
-            allocator: system
+            allocator: mimalloc
             features: ''
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
             rustflags: '-Ctarget-cpu=x86-64 -Ctarget-feature=+crt-static'
-            allocator: mimalloc
-            features: mimalloc
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
-            rustflags: '-Ctarget-cpu=x86-64 -Ctarget-feature=+crt-static -Clink-self-contained=yes'
             allocator: mimalloc
             features: mimalloc
     steps:

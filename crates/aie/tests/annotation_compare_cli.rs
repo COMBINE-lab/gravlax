@@ -138,14 +138,15 @@ fn write_fixture_bam(path: &Path) {
         )
         .build();
     let records = [
-        tagged_record("u1a", 101, "AAAAAAAAAAAA", Flags::empty(), 1),
-        tagged_record("u1b", 121, "AAAAAAAAAAAA", Flags::empty(), 1),
-        tagged_record("u1c", 101, "AAAAAAAAAAAC", Flags::empty(), 1),
+        tagged_record("u1a", 101, "ACGTACGTACGT", Flags::empty(), 1),
+        tagged_record("u1b", 121, "ACGTACGTACGT", Flags::empty(), 1),
+        tagged_record("u1c", 101, "ACGTACGTACGA", Flags::empty(), 1),
+        // STARsolo ignores UMIs that repeat a single base.
         tagged_record("u2", 151, "CCCCCCCCCCCC", Flags::empty(), 1),
-        tagged_record("mm1", 201, "GGGGGGGGGGGG", Flags::empty(), 3),
-        tagged_record("mm1", 201, "GGGGGGGGGGGG", Flags::SECONDARY, 3),
-        tagged_record("mm1", 401, "GGGGGGGGGGGG", Flags::SECONDARY, 3),
-        tagged_record("far", 1_100_101, "TTTTTTTTTTTT", Flags::empty(), 1),
+        tagged_record("mm1", 201, "GGGTTTGGGTTT", Flags::empty(), 3),
+        tagged_record("mm1", 201, "GGGTTTGGGTTT", Flags::SECONDARY, 3),
+        tagged_record("mm1", 401, "GGGTTTGGGTTT", Flags::SECONDARY, 3),
+        tagged_record("far", 1_100_101, "TTGCATTGCATT", Flags::empty(), 1),
     ];
     let file = std::fs::File::create(path).unwrap();
     let mut writer = bam::io::Writer::new(file);
@@ -178,6 +179,7 @@ fn help_exposes_the_paired_comparison_contract() {
         "--annotation-b <B>",
         "--annotation-a-digest <DIGEST>",
         "--gene-key <GENE_KEY>",
+        "--umi-filter <UMI_FILTER>",
         "--max-molecule-witnesses",
         "--allow-identical",
         "count-deltas",
@@ -199,7 +201,7 @@ fn json_tsv_and_text_are_pure_and_preserve_exactness_semantics() {
     assert_eq!(json_output.stdout.first(), Some(&b'{'));
     let value: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
     assert_eq!(value["$schema"], "gravlax.result-envelope.v1");
-    assert_eq!(value["result_schema"], "gravlax.annotation.compare.v1");
+    assert_eq!(value["result_schema"], "gravlax.annotation.compare.v2");
     assert_eq!(value["data"]["summary"]["archive_passes"], 1);
     assert_eq!(
         value["data"]["semantics"]["final_count_deltas_are_exact"],
@@ -238,13 +240,13 @@ fn json_tsv_and_text_are_pure_and_preserve_exactness_semantics() {
         ("count_deltas", "gravlax.annotation.compare.count-deltas.v1"),
         (
             "class_transitions",
-            "gravlax.annotation.compare.class-transitions.v1",
+            "gravlax.annotation.compare.class-transitions.v2",
         ),
         (
             "contributing_causes",
             "gravlax.annotation.compare.contributing-causes.v1",
         ),
-        ("witnesses", "gravlax.annotation.compare.witnesses.v1"),
+        ("witnesses", "gravlax.annotation.compare.witnesses.v2"),
     ] {
         assert_eq!(value["data"][name]["schema"]["id"], schema);
         assert!(value["data"][name]["rows"].is_array());
@@ -255,6 +257,24 @@ fn json_tsv_and_text_are_pure_and_preserve_exactness_semantics() {
             .any(|field| field["name"] == "cell_barcode"));
     }
     assert_eq!(value["data"]["count_deltas"]["rows"][0][1], BARCODE);
+    assert_eq!(value["data"]["summary"]["umi_filter"], "starsolo");
+    assert_eq!(value["provenance"]["parameters"]["umi_filter"], "starsolo");
+    // The single-base UMI has a new gene, but counts for neither.
+    let transitions = value["data"]["class_transitions"]["rows"].as_array().unwrap();
+    let ignored: Vec<_> =
+        transitions.iter().filter(|row| row[9][0]["outcome"] == "single_base").collect();
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(ignored[0][3], "changed_without_final_count_delta");
+    assert!(ignored[0][7].is_null() && ignored[0][10].is_null());
+    let mut best_gene = fixture.command();
+    best_gene.args(["--umi-filter", "best-gene", "--format", "json"]);
+    let best_gene = best_gene.output().unwrap();
+    assert_success(&best_gene);
+    let best_gene: serde_json::Value = serde_json::from_slice(&best_gene.stdout).unwrap();
+    let total = |report: &serde_json::Value| {
+        report["data"]["summary"]["annotation_a_final_gene_umis"].as_u64().unwrap()
+    };
+    assert_eq!(total(&best_gene), total(&value) + 1);
 
     let mut tsv_command = fixture.command();
     tsv_command.args(["--format", "tsv", "--table", "count-deltas"]);
@@ -360,7 +380,7 @@ fn identical_digest_gate_and_atomic_output_failures_leave_no_partial() {
         serde_json::from_slice(&std::fs::read(&installed).unwrap()).unwrap();
     assert_eq!(
         installed_value["result_schema"],
-        "gravlax.annotation.compare.v1"
+        "gravlax.annotation.compare.v2"
     );
     assert!(!std::fs::read_dir(&fixture.root).unwrap().any(|entry| entry
         .unwrap()

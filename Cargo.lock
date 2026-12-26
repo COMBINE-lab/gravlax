@@ -510,6 +510,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "smallvec",
  "zstd",
 ]
 
@@ -518,6 +519,8 @@ name = "gravlax-ingest"
 version = "0.2.3"
 dependencies = [
  "anyhow",
+ "blake3",
+ "flate2",
  "gravlax-evidence-io",
  "noodles-bam",
  "noodles-sam",

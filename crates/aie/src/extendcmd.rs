@@ -11,7 +11,8 @@
 //! not explainable as oligo(dT) internal priming on an A-rich tract. The output GTF feeds
 //! straight back into `replay-rows`: discover → extend → replay, no realignment.
 
-use crate::archivecmd::{decode_chunk, read_chunk_index, LazyArchive};
+use crate::archivecmd::{read_chunk_index, LazyArchive};
+use crate::shapes::ChunkRecords;
 use crate::querycmd::{call_sites, SiteCall};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -565,7 +566,6 @@ pub fn run(args: Args) -> Result<()> {
     }
     let chunks = read_chunk_index(la.reader())?;
     let chrom_names = la.chrom_names.clone();
-    let shapes = la.shapes()?.to_vec();
     // Per archive chrom: corridor list sorted by cor_lo with running max cor_hi.
     let mut cors: Vec<Vec<usize>> = vec![Vec::new(); chrom_names.len()];
     for (i, g) in genes.iter().enumerate() {
@@ -581,14 +581,13 @@ pub fn run(args: Args) -> Result<()> {
         let mut run = 0u32;
         maxhi.push(list.iter().map(|&i| { run = run.max(genes[i].cor_hi); run }).collect());
     }
-    for (ci, c) in chunks.iter().enumerate() {
-        let list = &cors[c.chrom as usize];
-        if list.is_empty() {
-            continue;
-        }
-        let mh = &maxhi[c.chrom as usize];
-        let raw = la.reader().read(&format!("c{ci}"))?;
-        for m in decode_chunk(&raw, c, None, &la.rans_tables)? {
+    let selected: Vec<usize> =
+        (0..chunks.len()).filter(|&ci| !cors[chunks[ci].chrom as usize].is_empty()).collect();
+    la.scan(&chunks, &selected, |la, ci, ChunkRecords { mols, shapes, .. }| {
+        let list = &cors[chunks[ci].chrom as usize];
+        let mh = &maxhi[chunks[ci].chrom as usize];
+        la.prefetch_coc(mols.iter().map(|m| m.umi_class))?;
+        for m in mols {
             // Evidence span of the molecule (reps and mm anchors), as discover computes it.
             let (mut lo, mut hi) = (u32::MAX, 0u32);
             for (pos, sh) in m.chains.iter().flat_map(|ch| ch.reps.iter()) {
@@ -639,7 +638,8 @@ pub fn run(args: Args) -> Result<()> {
                 genes[gi].pts.push((tp, m.strand_rev, cell, m.umi_class));
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Per gene: sites, internal-priming filter, coverage walk, verdict.
     let mut exts: Vec<Ext> = Vec::new();

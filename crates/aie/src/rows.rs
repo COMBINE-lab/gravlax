@@ -1,9 +1,9 @@
 //! The shared row abstraction both replay paths run on.
 //!
-//! `extract_rows` turns the ingest BAM into the evidence stored by the archive: each junction chain
-//! has two span-extreme representatives and a read count; each multimapper signature has an anchor
-//! and an interned paralog pattern; UMIs are represented as **classes and 1MM edges**, never
-//! values. `replay_rows` quantifies any annotation from those rows alone.
+//! [`crate::extract`] turns the ingest BAM into the evidence stored by the archive: each junction
+//! chain has two span-extreme representatives and a read count; each multimapper signature has an
+//! anchor and a paralog pattern; UMIs are represented as **classes and 1MM edges**, never values.
+//! `replay_rows` quantifies any annotation from those rows alone.
 //!
 //! Both the BAM-backed and archive-backed replay commands call these same functions, so the
 //! archive regression reduces to: serialize → deserialize → identical rows → identical matrix.
@@ -13,17 +13,14 @@
 //! ties break on **class id** (global first-occurrence order in the ingest scan), which both paths
 //! share by construction. The substitution has been benchmarked against value-based collapse.
 
-use crate::build::{load_whitelist, to_ops, BcCorrector};
+use crate::barcodes::Barcodes;
+use crate::shapes::ChunkRecords;
+use crate::umicodec::SequenceOrder;
 use anyhow::{bail, Context, Result};
 use evidence_io::alignment_provenance::{BamProgram, ProvenanceStatus};
 use evidence_io::archive::Shape;
 use evidence_io::terminal_tail::TerminalTailSignal;
 use evidence_io::{umi, Block, Junction, Placement, Strand};
-use ingest::cigar::Op;
-use ingest::placement_from_alignment;
-use noodles_bam as bam;
-use noodles_sam::alignment::record::data::field::Value;
-use noodles_sam::alignment::record::Flags;
 use rayon::prelude::*;
 // Hash-map policy: the hot replay pipeline is hash-free (sorted runs + CSR adjacency); the maps
 // that remain here are rustc-hash FxHashMap — whose iteration order is deterministic run-to-run —
@@ -33,7 +30,8 @@ use rayon::prelude::*;
 // paths would make outputs nondeterministic, not just different.
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::cmp::{Ordering, Reverse};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -48,7 +46,7 @@ pub(crate) struct ConsumedFileIdentity {
     pub(crate) bytes: u64,
 }
 
-fn stable_file_metadata(before: &std::fs::Metadata, after: &std::fs::Metadata) -> Result<bool> {
+pub(crate) fn stable_file_metadata(before: &std::fs::Metadata, after: &std::fs::Metadata) -> Result<bool> {
     if !before.is_file()
         || !after.is_file()
         || before.len() != after.len()
@@ -180,13 +178,9 @@ pub struct PatAlt {
 pub const SAME_SHAPE: u32 = u32::MAX;
 
 type CellClass = (u32, u32);
-type TranscriptEvidence = Vec<(u32, u8)>;
-type VelocityMoleculeEvidence = (u32, u32, TranscriptEvidence, bool);
-type VelocityClassEvidence = (Option<TranscriptEvidence>, bool);
 type MultigeneClassEvidence = (bool, Option<Vec<u32>>);
 type EmRowEvidence = (u32, u32, SmallVec<[u32; 4]>, u32);
 
-pub type VelocityCounts = FxHashMap<(u32, u32), ([u32; 3], bool)>;
 pub type EmCalibrationRow = (String, [[u64; 2]; 10], f64, u64);
 
 /// One junction chain of a molecule: its read count and one or two span-extreme representatives.
@@ -245,14 +239,36 @@ pub struct Extracted {
 }
 
 impl Extracted {
-    /// Resolve a dense cell id to its string barcode, whether stored as explicit names or 16-bp packed u32.
-    #[allow(dead_code)]
-    pub fn cell_barcode_string(&self, cell: usize) -> String {
-        if let Some(names) = &self.cell_names {
-            names[cell].clone()
-        } else {
-            String::from_utf8(umi::unpack(self.cells[cell], 16)).unwrap_or_default()
+    pub(crate) fn barcodes(&self) -> Barcodes {
+        Barcodes::new(self.cells.clone(), self.cell_names.clone())
+    }
+
+    /// Pairs of UMI classes that are a sequencing error apart, whichever way the archive keeps
+    /// them. `edges` alone is empty for archives with per-cell UMI evidence.
+    pub(crate) fn umi_links(&self, cell_of_class: &[u32]) -> Cow<'_, [(u32, u32)]> {
+        match &self.umi_hybrid {
+            Some(hybrid) => Cow::Owned(hybrid.edges(cell_of_class)),
+            None => Cow::Borrowed(&self.edges),
         }
+    }
+}
+
+/// What the shape and pattern ids of records refer to.
+#[derive(Clone, Copy)]
+pub struct Dictionary<'a> {
+    pub shapes: &'a [Shape],
+    pub patterns: &'a [Vec<PatAlt>],
+}
+
+impl Extracted {
+    pub fn dictionary(&self) -> Dictionary<'_> {
+        Dictionary { shapes: &self.shapes, patterns: &self.patterns }
+    }
+}
+
+impl ChunkRecords {
+    pub fn dictionary(&self) -> Dictionary<'_> {
+        Dictionary { shapes: &self.shapes, patterns: &self.patterns }
     }
 }
 
@@ -266,6 +282,16 @@ pub enum UmiExtractConfig {
         hamming_d: u8,
         edge_scope: crate::umicodec::UmiEdgeScope,
     },
+}
+
+impl UmiExtractConfig {
+    /// Whether building this representation needs the chromosomes each UMI class touches.
+    pub(crate) fn needs_class_chroms(self) -> bool {
+        matches!(
+            self,
+            Self::CellHybrid { edge_scope: crate::umicodec::UmiEdgeScope::SameChrom, .. }
+        )
+    }
 }
 
 /// Source of cell barcodes and UMIs during BAM row extraction.
@@ -295,13 +321,6 @@ pub struct MoleculeTerminalTailEvents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedTerminalTails {
     pub molecules: Vec<MoleculeTerminalTailEvents>,
-}
-
-pub(crate) struct ArchiveExtraction {
-    pub(crate) evidence: Extracted,
-    pub(crate) terminal_tails: Option<ExtractedTerminalTails>,
-    pub(crate) bam_identity: ConsumedFileIdentity,
-    pub(crate) bam_programs: Vec<BamProgram>,
 }
 
 /// Canonical flat rows from molecule records. Both replay paths call this, so any serialization
@@ -345,176 +364,38 @@ pub fn flatten_unsorted(mols: &[MolRec]) -> Vec<Row> {
         .collect()
 }
 
-/// STARsolo Velocyto semantics from archive rows (port of `SoloFeature_countVelocyto.cpp` and
-/// `alignToTranscriptMinOverlap`). Unique evidence only (chains; multimapper
-/// molecules contribute nothing, as STAR streams only nAlignG==1 reads). Per (cell, class):
-/// transcript sets intersect across representatives with type-bit OR — and because classes are
-/// global (cell, value), a same-cell UMI at two loci intersects to empty and drops, exactly as
-/// STAR's cell-scoped `cuTrTypes[iCB][umi]` does. Known evidence substitution, measured not
-/// assumed: the two span extremes stand in for "all reads of the UMI".
-/// Returns ((cell, gene) → [spliced, unspliced, ambiguous], classes counted).
-/// Strand-parameterized velocity replay for chemistries such as 10x 5' R2-only whose cDNA
-/// alignments are antisense to the counted transcript.
-pub fn velocity_rows_stranded(
-    x: &Extracted,
-    anno: &anno::Annotation,
-    solo_strand: anno::assign::SoloStrand,
-) -> (VelocityCounts, u64) {
-    let bam2anno: Vec<Option<u32>> =
-        x.chrom_names.iter().map(|n| anno.chrom_ids.get(n).copied()).collect();
-
-    // Per molecule: the rep-intersected (transcript, bits) list, sorted by transcript, plus a
-    // completeness flag — a chain storing 2 extremes for >2 reads has missing middles, everything
-    // else carries every read (1 rep = identical placements at any weight). VELO-2's stratifier.
-    let per_mol: Vec<Option<VelocityMoleculeEvidence>> = x
-        .mols
-        .par_iter()
-        .map(|m| {
-            if m.chains.is_empty() {
-                return None;
-            }
-            let complete = m.chains.iter().all(|c| !(c.reps.len() == 2 && c.weight > 2));
-            let ac = (*bam2anno.get(m.chrom as usize)?)?;
-            let mut acc: Option<Vec<(u32, u8)>> = None;
-            for ch in &m.chains {
-                for (pos, shape) in &ch.reps {
-                    let p = placement_from_parts(m.chrom, *pos, m.strand_rev, &x.shapes[*shape as usize], 1);
-                    let mut cur: Vec<(u32, u8)> = Vec::new();
-                    for txi in anno.overlapping(ac, p.start(), p.end()) {
-                        let t = &anno.transcripts[txi as usize];
-                        if !solo_strand.accepts(m.strand_rev, t.strand_rev) {
-                            continue;
-                        }
-                        if let Some(v) = anno::assign::align_vs_transcript_min_overlap(&p, t) {
-                            cur.push((txi, anno::assign::velocyto_bits(v)));
-                        }
-                    }
-                    if cur.is_empty() {
-                        continue; // no compatible transcript: the read is absent from STAR's
-                                  // velocity stream and must NOT blank the UMI's intersection
-                    }
-                    cur.sort_unstable_by_key(|(t, _)| *t);
-                    acc = Some(match acc {
-                        None => cur,
-                        Some(old) => intersect_or(&old, &cur),
-                    });
-                    if acc.as_ref().unwrap().is_empty() {
-                        break; // a REAL conflict between non-empty sets kills the UMI, as in STAR
-                    }
-                }
-            }
-            // None = no velocity evidence at all (contributes nothing);
-            // Some(empty) = conflict-dead (kills the class).
-            acc.map(|trs| (m.cell, m.umi_class, trs, complete))
-        })
-        .collect();
-
-    // Class-level intersection across molecules (cell-scoped by construction of classes).
-    let mut per_class: FxHashMap<CellClass, VelocityClassEvidence> = FxHashMap::default();
-    for e in per_mol.into_iter().flatten() {
-        let (cell, cls, trs, complete) = e;
-        per_class
-            .entry((cell, cls))
-            .and_modify(|(old, cflag)| {
-                let merged = match old.take() {
-                    Some(o) => intersect_or(&o, &trs),
-                    None => Vec::new(),
-                };
-                *old = Some(merged);
-                *cflag &= complete;
-            })
-            .or_insert((Some(trs), complete));
-    }
-
-    // 1MM UMI correction: STAR velocity consumes the GENE feature's corrected UMIs, so apply
-    // exactly the merges Gene collapse performs (gene_canon_map) and nothing else — intronic-only
-    // UMIs were never in Gene's collapse and stay uncorrected (the first cut merged them too and
-    // lost 10% of unspliced mass; the second cut skipped merging and over-counted spliced).
-    let canon = gene_canon_map_stranded(x, anno, solo_strand);
-    let mut merged: FxHashMap<CellClass, VelocityClassEvidence> = FxHashMap::default();
-    for ((cell, cls), (trs, complete)) in per_class {
-        let Some(trs) = trs else { continue };
-        let cls_eff = canon.get(&(cell, cls)).copied().unwrap_or(cls);
-        merged
-            .entry((cell, cls_eff))
-            .and_modify(|(old, cflag)| {
-                let m2 = match old.take() {
-                    Some(o) => intersect_or(&o, &trs),
-                    None => Vec::new(),
-                };
-                *old = Some(m2);
-                *cflag &= complete;
-            })
-            .or_insert((Some(trs), complete));
-    }
-
-    let mut counts: VelocityCounts = FxHashMap::default();
-    let mut n_counted = 0u64;
-    for ((cell, _cls), (trs, complete)) in merged {
-        let trs = trs.unwrap_or_default();
-        if trs.is_empty() {
-            continue;
-        }
-        let gene = anno.transcripts[trs[0].0 as usize].gene;
-        if trs.iter().any(|(t, _)| anno.transcripts[*t as usize].gene != gene) {
-            continue; // multigene
-        }
-        use anno::assign::{VB_CONCORDANT, VB_EXONINTRON, VB_INTRON, VB_SPAN};
-        let (mut exon_m, mut intron_m, mut mixed_m) = (false, false, false);
-        let mut span_m = true;
-        for (_, b) in &trs {
-            let (i, e, x2, s) = (
-                b & VB_INTRON != 0,
-                b & VB_CONCORDANT != 0,
-                b & VB_EXONINTRON != 0,
-                b & VB_SPAN != 0,
-            );
-            mixed_m |= ((i && e) || x2) && !s;
-            span_m &= s;
-            exon_m |= e && !i && !x2;
-            intron_m |= i && !x2 && !e;
-        }
-        let comp = if exon_m && !intron_m && !mixed_m {
-            0 // spliced
-        } else if span_m || ((intron_m || mixed_m) && !exon_m) {
-            1 // unspliced
-        } else {
-            2 // ambiguous
-        };
-        let e = counts.entry((cell, gene)).or_insert(([0; 3], true));
-        e.0[comp] += 1;
-        e.1 &= complete;
-        n_counted += 1;
-    }
-    (counts, n_counted)
-}
-
 /// EM-0: STARsolo `--soloMultiMappers EM` semantics, ported from `SoloFeature_collapseUMIall.cpp`
 /// (lines 270–500, read on this host). Per cell: multi-gene UMIs are classes whose every row is
 /// multi-gene (a UMI seen among unique-mapped reads is skipped — our mixed classes — and UMIs are
 /// raw values, uncorrected — our classes); a UMI's candidate genes are the INTERSECTION of its
 /// reads' gene sets; EM initializes at unique+uniform, zeroes counts < 0.01 each iteration, and
-/// stops at max-abs-change < 0.01 or 100 iterations. Returns unique + EM-multimapper totals per
-/// (cell, gene) — the UniqueAndMult-EM matrix.
+/// stops at max-abs-change < 0.01 or 100 iterations. Unique counts follow [`UmiFilter::Starsolo`],
+/// and UMIs that repeat a single base are ignored here as well. Returns unique + EM-multimapper
+/// totals per (cell, gene) — the UniqueAndMult-EM matrix.
 pub fn em_star_matrix(
     x: &Extracted,
     anno: &anno::Annotation,
     gene_full: bool,
     solo_strand: anno::assign::SoloStrand,
-) -> FxHashMap<(u32, u32), f64> {
+) -> Result<FxHashMap<(u32, u32), f64>> {
     // Unique counts and ambiguous candidates must use the same counting model and strand.
-    let (unique_counts, _, _) = replay_rows_model(x, anno, solo_strand, gene_full);
+    let (unique_counts, _, _) =
+        replay_rows_model(x, anno, solo_strand, gene_full, UmiFilter::Starsolo)?;
+    let unique_counts: FxHashMap<_, _> = unique_counts.into_iter().collect();
     let gene_full = gene_full.then(|| anno::assign::GeneFullIndex::new(anno));
 
     let bam2anno: Vec<Option<u32>> =
         x.chrom_names.iter().map(|n| anno.chrom_ids.get(n).copied()).collect();
-    let rows = flatten(&x.mols);
+    let (rows, dictionary) = (flatten(&x.mols), x.dictionary());
     let per_row: Vec<Option<(u32, u32, Vec<u32>)>> = rows
         .par_iter()
         .map_init(RowScratch::default, |s, r| {
+            if x.umi_hybrid.as_ref().is_some_and(|umis| umis.is_homopolymer(r.umi_class)) {
+                return None;
+            }
             row_genes_model(
                 r,
-                x,
+                dictionary,
                 anno,
                 &bam2anno,
                 MmMissing::SkipAlt,
@@ -636,7 +517,7 @@ pub fn em_star_matrix(
             *out.entry(k).or_insert(0.0) += v;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Measure how much evidence never reaches the Gene matrix because of multi-gene ambiguity.
@@ -673,13 +554,13 @@ pub fn multigene_audit_summary_stranded(
         .iter()
         .map(|n| anno.chrom_ids.get(n).copied())
         .collect();
-    let rows = flatten(&x.mols);
+    let (rows, dictionary) = (flatten(&x.mols), x.dictionary());
     // Per row: number of concordant genes (unique rows) or union genes (mm rows), plus weight.
     let per_row: Vec<(u32, u32, usize, u32)> = rows
         .par_iter()
         .map_init(RowScratch::default, |s, r| {
             let ngenes = match row_genes_stranded(
-                r, x, anno, &bam2anno, MmMissing::SkipAlt, solo_strand, s,
+                r, dictionary, anno, &bam2anno, MmMissing::SkipAlt, solo_strand, s,
             ) {
                 Some(()) => s.genes.len(),
                 None => 0, // unique row on an unannotated chromosome counted as 0 genes
@@ -1119,11 +1000,13 @@ impl PackedEmAccumulator {
     fn classify(
         &self,
         mols: &[MolRec],
-        x: &Extracted,
+        x: Dictionary<'_>,
         anno: &anno::Annotation,
         s: &mut RowScratch,
     ) -> Vec<Vec<EmSupport>> {
         let mut shards: Vec<Vec<EmSupport>> = (0..EM_SHARDS).map(|_| Vec::new()).collect();
+        // Ids of another chunk mean something else.
+        s.last_key = None;
         for m in mols {
             let shard = m.cell as usize % EM_SHARDS;
             let mut handle = |r: Row| {
@@ -1193,17 +1076,16 @@ impl PackedEmAccumulator {
 
     pub(crate) fn add_archive_chunks(
         &mut self,
-        chunks: &[Vec<MolRec>],
-        x: &Extracted,
+        chunks: &[ChunkRecords],
         anno: &anno::Annotation,
     ) -> Result<()> {
-        let tasks: Vec<&[MolRec]> = chunks
+        let tasks: Vec<(&[MolRec], Dictionary<'_>)> = chunks
             .iter()
-            .flat_map(|chunk| chunk.chunks(1 << 16))
+            .flat_map(|c| c.mols.chunks(1 << 16).map(|mols| (mols, c.dictionary())))
             .collect();
         let mut parts: Vec<Vec<Vec<EmSupport>>> = tasks
             .into_par_iter()
-            .map_init(RowScratch::default, |s, part| {
+            .map_init(RowScratch::default, |s, (part, x)| {
                 self.classify(part, x, anno, s)
             })
             .collect();
@@ -2793,7 +2675,7 @@ pub fn em_experiment(
         .iter()
         .map(|n| anno.chrom_ids.get(n).copied())
         .collect();
-    let rows = flatten(&x.mols);
+    let (rows, dictionary) = (flatten(&x.mols), x.dictionary());
     // Per row: candidate genes + weight, tagged unique(1 gene) / multi(>1). DropRow preserves the
     // historical semantics: an mm alternative on an unannotated chromosome discards the row.
     // SmallVec: candidate lists are 1–2 genes for the overwhelming majority of rows — inline.
@@ -2807,7 +2689,7 @@ pub fn em_experiment(
             };
             row_genes_model(
                 r,
-                x,
+                dictionary,
                 anno,
                 &bam2anno,
                 missing,
@@ -3062,158 +2944,8 @@ pub fn em_experiment(
     None
 }
 
-/// The (cell, class) → canonical-class merges that the Gene collapse performs: replay_rows'
-/// assignment → aggregation → best-gene filter → tie-merge, replicated to return the merge map
-/// instead of counts (velocity needs the corrected-UMI identities, not the numbers). Only merged
-/// (non-root) classes appear in the map.
-/// Strand-parameterized Gene correction map, kept in lockstep with the Gene feature that supplies
-/// STAR velocity's corrected UMI identities.
-pub fn gene_canon_map_stranded(
-    x: &Extracted,
-    anno: &anno::Annotation,
-    solo_strand: anno::assign::SoloStrand,
-) -> FxHashMap<(u32, u32), u32> {
-    let bam2anno: Vec<Option<u32>> =
-        x.chrom_names.iter().map(|n| anno.chrom_ids.get(n).copied()).collect();
-    let rows = flatten(&x.mols);
-    let assigned: Vec<Option<(u32, u32, u32, u32)>> = rows
-        .par_iter()
-        .map_init(RowScratch::default, |s, r| {
-            row_genes_stranded(
-                r, x, anno, &bam2anno, MmMissing::SkipAlt, solo_strand, s,
-            )?;
-            match s.genes.as_slice() {
-                [g] => Some((r.cell, r.umi_class, *g, r.weight)),
-                _ => None,
-            }
-        })
-        .collect();
-
-    const NSH: usize = 64;
-    let mut shards: Vec<Vec<(u32, u32, u32, u32)>> = vec![Vec::new(); NSH];
-    for a in assigned.into_iter().flatten() {
-        shards[a.0 as usize % NSH].push(a);
-    }
-    let mut adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    if x.umi_hybrid.is_none() {
-        for (a, b) in &x.edges {
-            adj.entry(*a).or_default().push(*b);
-            adj.entry(*b).or_default().push(*a);
-        }
-    }
-    let umi_hybrid = x.umi_hybrid.as_ref();
-
-    shards
-        .into_par_iter()
-        .flat_map_iter(|shard| {
-            let mut per_cg: FxHashMap<(u32, u32), FxHashMap<u32, u32>> = FxHashMap::default();
-            let mut class_genes: FxHashMap<(u32, u32), FxHashMap<u32, u32>> = FxHashMap::default();
-            for (cell, cls, gene, w) in shard {
-                *per_cg.entry((cell, gene)).or_default().entry(cls).or_insert(0) += w;
-                *class_genes.entry((cell, cls)).or_default().entry(gene).or_insert(0) += w;
-            }
-            let mut best: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-            for ((cell, cls), genes) in &class_genes {
-                let b = genes.iter().max_by_key(|(g, c)| (**c, std::cmp::Reverse(**g))).map(|(g, _)| *g).unwrap();
-                best.insert((*cell, *cls), b);
-            }
-            let mut out: Vec<((u32, u32), u32)> = Vec::new();
-            let mut hyb_scratch = crate::umicodec::HybridCollapseScratch::default();
-            for ((cell, gene), cnts) in per_cg {
-                let kept: Vec<(u32, u32)> = cnts
-                    .into_iter()
-                    .filter(|(cls, _)| best.get(&(cell, *cls)) == Some(&gene))
-                    .collect();
-                if kept.is_empty() {
-                    continue;
-                }
-                let mut order = kept;
-                order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                if let Some(hyb) = umi_hybrid {
-                    hyb.collapse_gene_group(cell, &order, &mut hyb_scratch);
-                    for (idx, &(c, _)) in order.iter().enumerate() {
-                        let r = hyb_scratch.canon[idx] as usize;
-                        if r != idx {
-                            out.push(((cell, c), order[r].0));
-                        }
-                    }
-                    continue;
-                }
-                let rank: FxHashMap<u32, usize> =
-                    order.iter().enumerate().map(|(i, (c, _))| (*c, i)).collect();
-                let mut canon: FxHashMap<u32, u32> = FxHashMap::default();
-                for (idx, (c, _)) in order.iter().enumerate() {
-                    let mut tgt: Option<usize> = None;
-                    if let Some(nbs) = adj.get(c) {
-                        for nb in nbs {
-                            if let Some(&r2) = rank.get(nb) {
-                                if r2 < idx {
-                                    tgt = Some(tgt.map_or(r2, |t| t.min(r2)));
-                                }
-                            }
-                        }
-                    }
-                    match tgt {
-                        Some(r2) => {
-                            let cc = *canon.get(&order[r2].0).unwrap();
-                            canon.insert(*c, cc);
-                            out.push(((cell, *c), cc));
-                        }
-                        None => {
-                            canon.insert(*c, *c);
-                        }
-                    }
-                }
-            }
-            out
-        })
-        .collect()
-}
-
-/// Intersect two transcript-sorted (tr, bits) lists, OR-ing bits — `countVelocyto` lines 66–77.
-fn intersect_or(a: &[(u32, u8)], b: &[(u32, u8)]) -> Vec<(u32, u8)> {
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let mut j = 0usize;
-    for (t, ba) in a {
-        while j < b.len() && b[j].0 < *t {
-            j += 1;
-        }
-        if j == b.len() {
-            break;
-        }
-        if b[j].0 == *t {
-            out.push((*t, ba | b[j].1));
-        }
-    }
-    out
-}
-
-/// Reconstruct a placement from (chrom, pos, strand, shape). Junctions are the gaps between the
-/// shape's blocks — they were never stored separately, which is why shapes suffice.
-pub fn placement_from_parts(chrom: u32, pos: u32, strand_rev: bool, shape: &Shape, nh: u16) -> Placement {
-    let blocks: Vec<Block> = shape
-        .blocks
-        .iter()
-        .map(|&(off, len)| Block { start: pos + off, end: pos + off + len })
-        .collect();
-    let junctions: Vec<Junction> = blocks
-        .windows(2)
-        .map(|w| Junction { donor: w[0].end, acceptor: w[1].start })
-        .collect();
-    Placement {
-        chrom,
-        strand: if strand_rev { Strand::Reverse } else { Strand::Forward },
-        blocks,
-        junctions,
-        nm: 0,
-        score: 0,
-        nh,
-        clip: (0, 0),
-    }
-}
-
-/// In-place variant of [`placement_from_parts`]: reuses the caller's block/junction buffers, so
-/// the per-row classifiers pay zero allocations per placement.
+/// Reconstruct a placement from (chrom, pos, strand, shape), reusing the buffers of `p`. Junctions
+/// are the gaps between the shape's blocks; they were never stored separately.
 pub fn placement_from_parts_into(
     p: &mut Placement,
     chrom: u32,
@@ -3286,7 +3018,7 @@ enum MmMissing {
 /// on an unannotated chromosome, or (with `DropRow`) any mm alternative on one.
 fn row_genes_stranded(
     r: &Row,
-    x: &Extracted,
+    x: Dictionary<'_>,
     anno: &anno::Annotation,
     bam2anno: &[Option<u32>],
     mm_missing: MmMissing,
@@ -3299,7 +3031,7 @@ fn row_genes_stranded(
 #[allow(clippy::too_many_arguments)]
 fn row_genes_model(
     r: &Row,
-    x: &Extracted,
+    x: Dictionary<'_>,
     anno: &anno::Annotation,
     bam2anno: &[Option<u32>],
     mm_missing: MmMissing,
@@ -3393,165 +3125,7 @@ fn row_genes_model(
     Some(())
 }
 
-fn chain_hash(pos: u32, shape: &Shape) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
-    for w in shape.blocks.windows(2) {
-        (pos + w[0].0 + w[0].1, pos + w[1].0).hash(&mut h);
-    }
-    h.finish()
-}
-
-fn end_of(pos: u32, shape: &Shape) -> u32 {
-    shape.blocks.last().map(|&(o, l)| pos + o + l).unwrap_or(pos)
-}
-
-struct URead {
-    cell: u32,
-    umi: u32,
-    chrom: u32,
-    pos: u32,
-    strand_rev: bool,
-    shape: u32,
-}
-
-fn terminal_soft_clip(ops: &[Op], reverse: bool) -> usize {
-    let mut index = if reverse { 0 } else { ops.len() };
-    loop {
-        let op = if reverse {
-            let Some(op) = ops.get(index) else { return 0 };
-            index += 1;
-            op
-        } else {
-            let Some(next) = index.checked_sub(1) else {
-                return 0;
-            };
-            index = next;
-            &ops[index]
-        };
-        match op {
-            Op::HardClip(_) | Op::Pad(_) => continue,
-            Op::SoftClip(length) => return *length as usize,
-            _ => return 0,
-        }
-    }
-}
-
-/// Exact read-level signal. Qualification and duplicate ranking use the unsaturated counts; only
-/// the selected archive observable is saturated for its packed five-bit fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RawTerminalTailSignal {
-    clip_len: usize,
-    tail_bases: usize,
-    terminal_run: usize,
-}
-
-type ExtractRowsInnerOutput = (
-    Extracted,
-    Option<ConsumedFileIdentity>,
-    Option<ExtractedTerminalTails>,
-    Vec<BamProgram>,
-);
-type TerminalTailDedupKey = (u32, u32, bool, u32, u32);
-type TerminalTailDedupValue = (usize, RawTerminalTailSignal);
-
-impl RawTerminalTailSignal {
-    fn from_counts(clip_len: usize, tail_bases: usize, terminal_run: usize) -> Self {
-        Self {
-            clip_len,
-            tail_bases,
-            terminal_run,
-        }
-    }
-
-    fn positive(self) -> bool {
-        self.clip_len >= usize::from(evidence_io::terminal_tail::MIN_CLIP)
-            && (self.tail_bases as u128)
-                * u128::from(evidence_io::terminal_tail::MIN_TAIL_DENOMINATOR)
-                >= (self.clip_len as u128)
-                    * u128::from(evidence_io::terminal_tail::MIN_TAIL_NUMERATOR)
-            && self.terminal_run >= usize::from(evidence_io::terminal_tail::MIN_TERMINAL_RUN)
-    }
-
-    fn stronger_than(self, other: Self) -> bool {
-        let left = (self.tail_bases as u128) * (other.clip_len.max(1) as u128);
-        let right = (other.tail_bases as u128) * (self.clip_len.max(1) as u128);
-        (left, self.terminal_run, self.clip_len) > (right, other.terminal_run, other.clip_len)
-    }
-
-    fn stored(self) -> TerminalTailSignal {
-        TerminalTailSignal::saturated(self.clip_len, self.tail_bases, self.terminal_run)
-    }
-}
-
-fn terminal_tail_signal(
-    sequence: &bam::record::Sequence<'_>,
-    clip_len: usize,
-    reverse: bool,
-) -> Option<RawTerminalTailSignal> {
-    if clip_len == 0 || clip_len > sequence.len() {
-        return None;
-    }
-    let target = if reverse { b'T' } else { b'A' };
-    let start = if reverse {
-        0
-    } else {
-        sequence.len() - clip_len
-    };
-    let mut tail_bases = 0usize;
-    for index in start..start + clip_len {
-        tail_bases += usize::from(sequence.get(index)? == target);
-    }
-    let terminal_run = if reverse {
-        (0..clip_len)
-            .take_while(|&index| sequence.get(index) == Some(target))
-            .count()
-    } else {
-        (start..start + clip_len)
-            .rev()
-            .take_while(|&index| sequence.get(index) == Some(target))
-            .count()
-    };
-    let signal = RawTerminalTailSignal::from_counts(clip_len, tail_bases, terminal_run);
-    signal.positive().then_some(signal)
-}
-
-#[cfg(test)]
-mod terminal_tail_signal_tests {
-    use super::RawTerminalTailSignal;
-
-    #[test]
-    fn duplicate_ranking_uses_exact_signal_before_five_bit_storage() {
-        let longer = RawTerminalTailSignal {
-            clip_len: 40,
-            tail_bases: 36,
-            terminal_run: 10,
-        };
-        let purer = RawTerminalTailSignal {
-            clip_len: 31,
-            tail_bases: 29,
-            terminal_run: 20,
-        };
-        assert!(purer.stronger_than(longer));
-        assert!(!purer.stored().stronger_than(longer.stored()));
-        assert_eq!(purer.stored().clip_len, 31);
-        assert_eq!(purer.stored().tail_bases, 29);
-    }
-
-    #[test]
-    fn qualification_uses_exact_long_clip_fraction_before_bounded_storage() {
-        let false_positive_if_saturated = RawTerminalTailSignal::from_counts(300, 204, 4);
-        assert!(!false_positive_if_saturated.positive());
-
-        let qualifying = RawTerminalTailSignal::from_counts(300, 240, 4);
-        assert!(qualifying.positive());
-        assert_eq!(qualifying.stored().clip_len, 31);
-        assert_eq!(qualifying.stored().tail_bases, 31);
-        assert_eq!(qualifying.stored().terminal_run, 4);
-    }
-}
-
-fn bam_programs(header: &noodles_sam::Header) -> Result<Vec<BamProgram>> {
+pub(crate) fn bam_programs(header: &noodles_sam::Header) -> Result<Vec<BamProgram>> {
     use noodles_sam::header::record::value::map::program::tag;
 
     fn text(value: Option<&[u8]>, field: &str, id: &[u8]) -> Result<Option<String>> {
@@ -3609,161 +3183,10 @@ fn bam_programs(header: &noodles_sam::Header) -> Result<Vec<BamProgram>> {
         .collect()
 }
 
-/// BAM reader over a multithreaded BGZF decoder: block inflation runs on a worker pool while the
-/// caller parses records. Worker count is deliberately below the rayon cap — beyond ~8 the serial
-/// record-parsing consumer is the bottleneck, not decompression.
-fn open_bam_mt(
-    bam_path: &PathBuf,
-) -> Result<bam::io::Reader<noodles_bgzf::io::MultithreadedReader<std::fs::File>>> {
-    let file =
-        std::fs::File::open(bam_path).with_context(|| format!("opening {}", bam_path.display()))?;
-    Ok(bam_reader_mt(file))
-}
-
-fn bam_reader_mt(
-    file: File,
-) -> bam::io::Reader<noodles_bgzf::io::MultithreadedReader<std::fs::File>> {
-    let workers = std::num::NonZeroUsize::new(rayon::current_num_threads().clamp(1, 8)).unwrap();
-    bam::io::Reader::from(
-        noodles_bgzf::io::MultithreadedReader::with_worker_count(workers, file),
-    )
-}
-
-#[allow(dead_code)]
-pub fn extract_rows(bam_path: &PathBuf, whitelist: &PathBuf, locus_gap: u32) -> Result<Extracted> {
-    let wl = load_whitelist(whitelist)?;
-    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), UmiExtractConfig::GlobalEdges, locus_gap, false, false, false, false)?.0)
-}
-
-pub fn extract_rows_configured(
-    bam_path: &PathBuf,
-    whitelist: &PathBuf,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    geometry_fidelity: bool,
-) -> Result<Extracted> {
-    let wl = load_whitelist(whitelist)?;
-    Ok(extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), umi_cfg, locus_gap, false, false, false, geometry_fidelity)?.0)
-}
-
-pub fn extract_rows_bam_tags(
-    bam_path: &PathBuf,
-    cb_tag: [u8; 2],
-    ub_tag: [u8; 2],
-    reject_n_cb: bool,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    geometry_fidelity: bool,
-) -> Result<Extracted> {
-    Ok(extract_rows_inner(
-        bam_path,
-        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
-        umi_cfg,
-        locus_gap,
-        false,
-        false,
-        false,
-        geometry_fidelity,
-    )?
-    .0)
-}
-
-/// Reporting path: parse the exact whitelist snapshot supplied by the caller and derive the BAM
-/// identity from the same held file used by both extraction passes.
-pub(crate) fn extract_rows_with_identity(
-    bam_path: &PathBuf,
-    whitelist_text: &str,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    geometry_fidelity: bool,
-) -> Result<(Extracted, ConsumedFileIdentity)> {
-    let wl = parse_whitelist_text_strict(whitelist_text)?;
-    let (extracted, identity, _, _) =
-        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), umi_cfg, locus_gap, true, false, false, geometry_fidelity)?;
-    Ok((
-        extracted,
-        identity.expect("reporting extraction requested a BAM identity"),
-    ))
-}
-
-pub(crate) fn extract_rows_with_identity_bam_tags(
-    bam_path: &PathBuf,
-    cb_tag: [u8; 2],
-    ub_tag: [u8; 2],
-    reject_n_cb: bool,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    geometry_fidelity: bool,
-) -> Result<(Extracted, ConsumedFileIdentity)> {
-    let (extracted, identity, _, _) = extract_rows_inner(
-        bam_path,
-        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
-        umi_cfg,
-        locus_gap,
-        true,
-        false,
-        false,
-        geometry_fidelity,
-    )?;
-    Ok((
-        extracted,
-        identity.expect("reporting extraction requested a BAM identity"),
-    ))
-}
-
-/// Archive-ingest path: in addition to the core quotient, bind the exact consumed BAM and its
-/// `@PG` records and optionally retain the frozen terminal-tail observable.
-pub(crate) fn extract_rows_for_archive(
-    bam_path: &PathBuf,
-    whitelist_text: &str,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    terminal_tails: bool,
-    geometry_fidelity: bool,
-) -> Result<ArchiveExtraction> {
-    let wl = parse_whitelist_text_strict(whitelist_text)?;
-    let (evidence, identity, tails, programs) =
-        extract_rows_inner(bam_path, BarcodeMode::Whitelist(wl), umi_cfg, locus_gap, true, terminal_tails, true, geometry_fidelity)?;
-    Ok(ArchiveExtraction {
-        evidence,
-        terminal_tails: tails,
-        bam_identity: identity.expect("archive extraction requested a BAM identity"),
-        bam_programs: programs,
-    })
-}
-
-pub(crate) fn extract_rows_for_archive_bam_tags(
-    bam_path: &PathBuf,
-    cb_tag: [u8; 2],
-    ub_tag: [u8; 2],
-    reject_n_cb: bool,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    terminal_tails: bool,
-    geometry_fidelity: bool,
-) -> Result<ArchiveExtraction> {
-    let (evidence, identity, tails, programs) = extract_rows_inner(
-        bam_path,
-        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb },
-        umi_cfg,
-        locus_gap,
-        true,
-        terminal_tails,
-        true,
-        geometry_fidelity,
-    )?;
-    Ok(ArchiveExtraction {
-        evidence,
-        terminal_tails: tails,
-        bam_identity: identity.expect("archive extraction requested a BAM identity"),
-        bam_programs: programs,
-    })
-}
-
 /// Parse a snapshotted external cell-barcode scope without allowing the variable-width packed
 /// nucleotide representation to alias a short value to a 16 bp barcode. The legacy non-reporting
 /// extraction path intentionally retains `load_whitelist` behavior.
-fn parse_whitelist_text_strict(whitelist_text: &str) -> Result<FxHashSet<u32>> {
+pub(crate) fn parse_whitelist_text_strict(whitelist_text: &str) -> Result<FxHashSet<u32>> {
     let mut wl = FxHashSet::default();
     for (line_no, line) in whitelist_text.lines().enumerate() {
         let barcode = line.trim();
@@ -3803,7 +3226,7 @@ mod strict_whitelist_tests {
     }
 }
 
-fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
+pub(crate) fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
     if s.is_empty() || s == b"-" {
         return false;
     }
@@ -3816,787 +3239,11 @@ fn is_valid_bam_tag_cb(s: &[u8], reject_n_cb: bool) -> bool {
     std::str::from_utf8(s).is_ok()
 }
 
-fn extract_rows_inner(
-    bam_path: &PathBuf,
-    barcode_mode: BarcodeMode,
-    umi_cfg: UmiExtractConfig,
-    locus_gap: u32,
-    capture_identity: bool,
-    capture_terminal_tails: bool,
-    capture_bam_programs: bool,
-    geometry_fidelity: bool,
-) -> Result<ExtractRowsInnerOutput> {
-    let source = if capture_identity {
-        let file = File::open(bam_path)
-            .with_context(|| format!("opening {}", bam_path.display()))?;
-        let before = file.metadata()?;
-        if !before.is_file() {
-            bail!("raw alignment input is not a regular file: {}", bam_path.display());
-        }
-        Some((file, before))
-    } else {
-        None
-    };
+pub(crate) type ReplayTuple = (u32, u32, u32, u32); // (cell, class, gene, weight)
+pub(crate) const REPLAY_SHARDS: usize = 256;
 
-    // Pass 1 (whitelist mode only): exact-whitelist frequencies for the pseudocount corrector.
-    let (corrector, bam_tag_cfg, source) = match barcode_mode {
-        BarcodeMode::Whitelist(wl) => {
-            let mut freq: FxHashMap<u32, u32> = FxHashMap::default();
-            let source = {
-                let (mut r0, before) = match source {
-                    Some((file, before)) => (bam_reader_mt(file), Some(before)),
-                    None => (open_bam_mt(bam_path)?, None),
-                };
-                r0.read_header()?;
-                let mut rec = bam::Record::default();
-                while r0.read_record(&mut rec)? != 0 {
-                    let f = Flags::from(rec.flags().bits());
-                    if f.is_secondary() || f.is_supplementary() {
-                        continue;
-                    }
-                    for field in rec.data().iter() {
-                        let (tag, value) = field?;
-                        if <[u8; 2]>::from(tag) == *b"CR" {
-                            if let Value::String(s) = value {
-                                if let Some(pk) = umi::pack(s.as_ref()) {
-                                    if wl.contains(&pk) {
-                                        *freq.entry(pk).or_insert(0) += 1;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-                match before {
-                    Some(before) => {
-                        let mut bgzf = r0.into_inner();
-                        let mut file = bgzf.finish()?;
-                        file.rewind().with_context(|| {
-                            format!("rewinding {} for extraction pass 2", bam_path.display())
-                        })?;
-                        Some((file, before))
-                    }
-                    None => None,
-                }
-            };
-            (Some(BcCorrector::new(wl, freq)), None, source)
-        }
-        BarcodeMode::BamTags { cb_tag, ub_tag, reject_n_cb } => {
-            (None, Some((cb_tag, ub_tag, reject_n_cb)), source)
-        }
-    };
-
-    // Pass 2: all alignment records.
-    let (mut reader, source_before) = match source {
-        Some((file, before)) => (bam_reader_mt(file), Some(before)),
-        None => (open_bam_mt(bam_path)?, None),
-    };
-    let header = reader.read_header()?;
-    let bam_programs = if capture_bam_programs {
-        bam_programs(&header)?
-    } else {
-        Vec::new()
-    };
-    let chrom_names: Vec<String> = header
-        .reference_sequences()
-        .keys()
-        .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
-        .collect();
-
-    let mut cell_intern: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut cells: Vec<u32> = Vec::new();
-    let mut cell_name_intern: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
-    let mut cell_names_vec: Vec<String> = Vec::new();
-    let mut shape_intern: FxHashMap<Shape, u32> = FxHashMap::default();
-    let mut shapes: Vec<Shape> = Vec::new();
-    let mut bc_cache: FxHashMap<u64, Option<u32>> = FxHashMap::default();
-
-    let mut ureads: Vec<URead> = Vec::new();
-    type MmEntry = (Option<(u32, u32)>, Option<usize>, Vec<(u32, u32, bool, u32)>); // (cb,umi), prim idx, alts (chrom,pos,rev,shape)
-    type ChainKey = (u32, u64);
-    type ChainExtrema = (usize, usize, u32);
-    type MultimapSignature = (u32, u32, u32, u32);
-    type UmiMultimapSignatures = (u32, Vec<MultimapSignature>);
-    let mut mm: FxHashMap<u64, MmEntry> = FxHashMap::default();
-    type UniqueTailKey = (u32, u32, u32, u32, bool, u32);
-    let mut unique_tail_events: FxHashMap<UniqueTailKey, Vec<(u32, RawTerminalTailSignal)>> =
-        FxHashMap::default();
-
-    let mut observed_umi_len: u8 = 0;
-    let mut rec = bam::Record::default();
-    while reader.read_record(&mut rec)? != 0 {
-        let flags = Flags::from(rec.flags().bits());
-        if flags.is_supplementary() || flags.is_unmapped() {
-            continue;
-        }
-        let (mut cr_b, mut cy_b, mut ur, mut nh) = (None::<Vec<u8>>, None::<Vec<u8>>, None, 1u16);
-        let mut nh_is_explicit_one = false;
-        for field in rec.data().iter() {
-            let (tag, value) = field?;
-            let key = <[u8; 2]>::from(tag);
-            match value {
-                Value::String(s) => {
-                    if let Some((cb_tag, ub_tag, _)) = bam_tag_cfg {
-                        if key == cb_tag {
-                            cr_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref()));
-                        } else if key == ub_tag {
-                            let bytes = s.as_ref();
-                            if bytes != b"-" {
-                                ur = umi::pack(bytes);
-                                if ur.is_some() {
-                                    observed_umi_len = observed_umi_len.max(bytes.len() as u8);
-                                }
-                            }
-                        }
-                    } else {
-                        match &key {
-                            b"CR" => cr_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
-                            b"CY" => cy_b = Some(<[u8] as ToOwned>::to_owned(s.as_ref())),
-                            b"UR" => {
-                                let bytes = s.as_ref();
-                                ur = umi::pack(bytes);
-                                if ur.is_some() {
-                                    observed_umi_len = observed_umi_len.max(bytes.len() as u8);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                v => {
-                    if key == *b"NH" {
-                        let (value, is_one) = match v {
-                            Value::Int8(x) => (x as u16, x == 1),
-                            Value::UInt8(x) => (x as u16, x == 1),
-                            Value::Int16(x) => (x as u16, x == 1),
-                            Value::UInt16(x) => (x, x == 1),
-                            Value::Int32(x) => (x as u16, x == 1),
-                            Value::UInt32(x) => (x as u16, x == 1),
-                            _ => (1, false),
-                        };
-                        nh = value;
-                        nh_is_explicit_one = is_one;
-                    }
-                }
-            }
-        }
-        let chrom = rec.reference_sequence_id().transpose()?.unwrap_or(0) as u32;
-        let pos = rec
-            .alignment_start()
-            .transpose()?
-            .map(|p| usize::from(p) as u32 - 1)
-            .unwrap_or(0);
-        let ops = to_ops(rec.cigar().iter())?;
-        let pl =
-            placement_from_alignment(chrom, pos, flags.is_reverse_complemented(), &ops, 0, 0, nh);
-        let shape_id = {
-            let s = Shape::of(&pl);
-            match shape_intern.get(&s) {
-                Some(&id) => id,
-                None => {
-                    let id = shapes.len() as u32;
-                    shape_intern.insert(s.clone(), id);
-                    shapes.push(s);
-                    id
-                }
-            }
-        };
-
-        let mut resolve_bc = |crb: &Vec<u8>, cyb: &Option<Vec<u8>>| -> Option<u32> {
-            if let Some((_, _, reject_n_cb)) = bam_tag_cfg {
-                if !is_valid_bam_tag_cb(crb.as_slice(), reject_n_cb) {
-                    return None;
-                }
-                if let Some(&id) = cell_name_intern.get(crb.as_slice()) {
-                    return Some(id);
-                }
-                let id = cell_names_vec.len() as u32;
-                let s = String::from_utf8(crb.clone()).ok()?;
-                cell_name_intern.insert(crb.clone(), id);
-                cell_names_vec.push(s);
-                cells.push(id);
-                Some(id)
-            } else {
-                use std::hash::{Hash, Hasher};
-                let mut h = rustc_hash::FxHasher::default();
-                crb.hash(&mut h);
-                cyb.hash(&mut h);
-                *bc_cache
-                    .entry(h.finish())
-                    .or_insert_with(|| corrector.as_ref().unwrap().correct(crb, cyb.as_deref()))
-            }
-        };
-
-        if nh > 1 {
-            // The v1 tail section stores an exact cleavage coordinate but no association to one
-            // alternative in a multimapper pattern. A BAM-primary placement is not evidence that
-            // this is the true tail coordinate, so terminal extraction is intentionally NH=1 only.
-            let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = rustc_hash::FxHasher::default();
-                match rec.name() {
-                    Some(n) => {
-                        let nb: &[u8] = n.as_ref();
-                        nb.hash(&mut h);
-                    }
-                    None => (b"" as &[u8]).hash(&mut h),
-                }
-                h.finish()
-            };
-            let e = mm.entry(key).or_insert((None, None, Vec::new()));
-            if !flags.is_secondary() {
-                e.0 = match (&cr_b, ur) {
-                    (Some(crb), Some(u)) => resolve_bc(crb, &cy_b).map(|c| (c, u)),
-                    _ => None,
-                };
-                e.1 = Some(e.2.len());
-            }
-            e.2.push((chrom, pl.start(), flags.is_reverse_complemented(), shape_id));
-            continue;
-        }
-        if flags.is_secondary() {
-            continue;
-        }
-        let (Some(crb), Some(u)) = (&cr_b, ur) else {
-            continue;
-        };
-        let Some(resolved) = resolve_bc(crb, &cy_b) else {
-            continue;
-        };
-        let cell = if bam_tag_cfg.is_some() {
-            resolved
-        } else {
-            let next = cell_intern.len() as u32;
-            *cell_intern.entry(resolved).or_insert_with(|| {
-                cells.push(resolved);
-                next
-            })
-        };
-        if capture_terminal_tails && nh_is_explicit_one {
-            let clip_len = terminal_soft_clip(&ops, flags.is_reverse_complemented());
-            if let Some(signal) =
-                terminal_tail_signal(&rec.sequence(), clip_len, flags.is_reverse_complemented())
-            {
-                let anchor = if flags.is_reverse_complemented() {
-                    pl.start()
-                } else {
-                    pl.end()
-                };
-                unique_tail_events
-                    .entry((
-                        cell,
-                        u,
-                        chrom,
-                        pl.start(),
-                        flags.is_reverse_complemented(),
-                        shape_id,
-                    ))
-                    .or_default()
-                    .push((anchor, signal));
-            }
-        }
-        ureads.push(URead {
-            cell, umi: u, chrom, pos: pl.start(), strand_rev: flags.is_reverse_complemented(), shape: shape_id,
-        });
-    }
-
-    // All BAM records have now been reduced to owned row inputs. Hash the same held file while
-    // the CPU-heavy deterministic grouping below runs, and validate its pre-parse metadata at the
-    // end. This closes the report-only pathname race without changing the legacy extraction path.
-    let identity_thread = match source_before {
-        Some(before) => {
-            let mut bgzf = reader.into_inner();
-            let file = bgzf.finish()?;
-            let path = bam_path.clone();
-            Some(std::thread::spawn(move || {
-                identity_of_consumed_file(file, before, &path)
-            }))
-        }
-        None => None,
-    };
-
-    // Multimapper reads become (cell, umi, anchor, pattern) tuples; the pattern is interned.
-    let mut pattern_intern: FxHashMap<Vec<PatAlt>, u32> = FxHashMap::default();
-    let mut patterns: Vec<Vec<PatAlt>> = Vec::new();
-    struct MRead {
-        cell: u32,
-        umi: u32,
-        chrom: u32,
-        pos: u32,
-        strand_rev: bool,
-        shape: u32,
-        pattern: u32,
-    }
-    let mut mreads: Vec<MRead> = Vec::new();
-    for (_read_name_key, (cb, prim_idx, mut alternatives)) in mm.drain() {
-        let (Some((resolved_cell, u)), Some(pi)) = (cb, prim_idx) else {
-            continue;
-        };
-        let cell = if bam_tag_cfg.is_some() {
-            resolved_cell
-        } else {
-            let next = cell_intern.len() as u32;
-            *cell_intern.entry(resolved_cell).or_insert_with(|| {
-                cells.push(resolved_cell);
-                next
-            })
-        };
-        let (a_chrom, a_pos, a_rev, a_shape) = alternatives[pi];
-        alternatives.sort_unstable_by_key(|&(c, p, _, _)| (c, p));
-        let pat: Vec<PatAlt> = alternatives
-            .iter()
-            .map(|&(c, p, r, s)| PatAlt {
-                chrom: c,
-                offset: p as i64 - a_pos as i64,
-                strand_flip: r != a_rev,
-                shape: if s == a_shape { SAME_SHAPE } else { s },
-            })
-            .collect();
-        let pid = match pattern_intern.get(&pat) {
-            Some(&id) => id,
-            None => {
-                let id = patterns.len() as u32;
-                pattern_intern.insert(pat.clone(), id);
-                patterns.push(pat);
-                id
-            }
-        };
-        mreads.push(MRead { cell, umi: u, chrom: a_chrom, pos: a_pos, strand_rev: a_rev, shape: a_shape, pattern: pid });
-    }
-
-    // ---- Class assignment + chain reduction, per (cell, chrom, strand) in sorted order. ----
-    // Class ids are global, assigned in first-occurrence order of this deterministic scan; the
-    // same scan order is what the collapse's tie-break relies on.
-    ureads.sort_unstable_by_key(|r| (r.cell, r.chrom, r.strand_rev, r.pos));
-    mreads.sort_unstable_by_key(|r| (r.cell, r.chrom, r.strand_rev, r.pos));
-
-    let mut mols: Vec<MolRec> = Vec::new();
-    // Sparse `(temporary molecule ordinal, cleavage anchor, signal)` attachments. Keeping this
-    // separate avoids adding a Vec-sized field to every core molecule when the capability is off.
-    let mut raw_tail_events: Vec<(usize, u32, RawTerminalTailSignal)> = Vec::new();
-    let mut edges: Vec<(u32, u32)> = Vec::new();
-    let mut n_classes = 0u32;
-    // Global class map: (cell, umi value) -> class id. Value semantics, not locus semantics.
-    let mut global_classes: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-    // Per cell: the set of values seen, for cell-scoped 1MM edge enumeration at the end.
-    let mut cell_values: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-
-    let mut mread_cursor = 0usize;
-    let mut i = 0usize;
-    while i < ureads.len() || mread_cursor < mreads.len() {
-        // Advance over the group key present in whichever stream comes first.
-        let key = {
-            let ku = ureads.get(i).map(|r| (r.cell, r.chrom, r.strand_rev));
-            let km = mreads.get(mread_cursor).map(|r| (r.cell, r.chrom, r.strand_rev));
-            match (ku, km) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => break,
-            }
-        };
-        let (cell, chrom, strand_rev) = key;
-
-        let ustart = i;
-        while i < ureads.len() && (ureads[i].cell, ureads[i].chrom, ureads[i].strand_rev) == key {
-            i += 1;
-        }
-        let mstart = mread_cursor;
-        while mread_cursor < mreads.len()
-            && (mreads[mread_cursor].cell, mreads[mread_cursor].chrom, mreads[mread_cursor].strand_rev) == key
-        {
-            mread_cursor += 1;
-        }
-        let ugroup = &ureads[ustart..i];
-        let mgroup = &mreads[mstart..mread_cursor];
-
-        let class_of = |u: u32,
-                            _pos: u32,
-                            global_classes: &mut FxHashMap<(u32, u32), u32>,
-                            cell_values: &mut FxHashMap<u32, Vec<u32>>,
-                            n_classes: &mut u32|
-         -> u32 {
-            match global_classes.get(&(cell, u)) {
-                Some(&id) => id,
-                None => {
-                    let id = *n_classes;
-                    *n_classes += 1;
-                    global_classes.insert((cell, u), id);
-                    cell_values.entry(cell).or_default().push(u);
-                    id
-                }
-            }
-        };
-
-        // Unique reads: loci by single linkage, then per (umi, chain) the two span extremes.
-        let mut ls = 0usize;
-        for k in 1..=ugroup.len() {
-            let split = k == ugroup.len() || ugroup[k].pos - ugroup[k - 1].pos > locus_gap;
-            if !split {
-                continue;
-            }
-            let locus = &ugroup[ls..k];
-            ls = k;
-            // (umi, chain) -> (contained idx, extended idx, count)
-            let mut chains: FxHashMap<ChainKey, ChainExtrema> = FxHashMap::default();
-            for (li, r) in locus.iter().enumerate() {
-                if geometry_fidelity { break; }
-                let sh = &shapes[r.shape as usize];
-                let ch = chain_hash(r.pos, sh);
-                let end = end_of(r.pos, sh);
-                let e = chains.entry((r.umi, ch)).or_insert((li, li, 0));
-                e.2 += 1;
-                let (cin, cex) = (&locus[e.0], &locus[e.1]);
-                let cin_end = end_of(cin.pos, &shapes[cin.shape as usize]);
-                let cex_end = end_of(cex.pos, &shapes[cex.shape as usize]);
-                if (r.pos, std::cmp::Reverse(end)) > (cin.pos, std::cmp::Reverse(cin_end)) {
-                    e.0 = li;
-                }
-                if (r.pos, std::cmp::Reverse(end)) < (cex.pos, std::cmp::Reverse(cex_end)) {
-                    e.1 = li;
-                }
-            }
-            // One MolRec per UMI in this locus, gathering all its chains.
-            let mut per_umi: FxHashMap<u32, SmallVec<[MolChain; 1]>> = FxHashMap::default();
-            if geometry_fidelity {
-                // Sparse replacement: each distinct geometry is stored once with its exact
-                // multiplicity. Single-geometry chains retain precisely their original form.
-                // No hash of a junction chain is used to decide geometry equality.
-                let mut geometries = std::collections::BTreeMap::new();
-                for read in locus {
-                    let count = geometries.entry((read.umi, read.pos, read.shape)).or_insert(0u32);
-                    *count = count.checked_add(1).context("geometry multiplicity overflow")?;
-                }
-                for ((u, pos, shape), weight) in geometries {
-                    per_umi.entry(u).or_default().push(MolChain {
-                        weight,
-                        reps: SmallVec::from_slice(&[(pos, shape)]),
-                    });
-                }
-            }
-            let mut per_umi_tails: FxHashMap<u32, Vec<(u32, RawTerminalTailSignal)>> =
-                FxHashMap::default();
-            if capture_terminal_tails {
-                for read in locus {
-                    if let Some(events) = unique_tail_events.remove(&(
-                        read.cell,
-                        read.umi,
-                        read.chrom,
-                        read.pos,
-                        read.strand_rev,
-                        read.shape,
-                    )) {
-                        per_umi_tails.entry(read.umi).or_default().extend(events);
-                    }
-                }
-            }
-            let mut items: Vec<(ChainKey, ChainExtrema)> = chains.into_iter().collect();
-            items.sort_unstable_by_key(|((u, ch), _)| (*u, *ch));
-            for ((u, _ch), (ci, ei, w)) in items {
-                if geometry_fidelity { continue; }
-                // Span-minimum (extended) rep first: with chains position-sorted below, the
-                // molecule's first stored rep is then its anchor and the serialization elides it.
-                let mut reps = SmallVec::new();
-                reps.push((locus[ei].pos, locus[ei].shape));
-                if ei != ci {
-                    reps.push((locus[ci].pos, locus[ci].shape));
-                }
-                per_umi.entry(u).or_default().push(MolChain { weight: w, reps });
-            }
-            let mut umis: Vec<(u32, SmallVec<[MolChain; 1]>)> = per_umi.into_iter().collect();
-            umis.sort_unstable_by_key(|(u, _)| *u);
-            for (u, mut chains) in umis {
-                // Position-canonical chain order. Within a chain reps[0] is the span minimum, so
-                // after this sort chains[0].reps[0].0 IS the molecule anchor — the serialization
-                // elides that first representative's offset with no flag.
-                chains.sort_unstable_by_key(|c| (c.reps[0], c.reps.last().copied(), c.weight));
-                let anchor = chains
-                    .iter()
-                    .flat_map(|c| c.reps.iter().map(|r| r.0))
-                    .min()
-                    .unwrap_or(0);
-                let cls = class_of(
-                    u,
-                    anchor,
-                    &mut global_classes,
-                    &mut cell_values,
-                    &mut n_classes,
-                );
-                let molecule_ordinal = mols.len();
-                mols.push(MolRec {
-                    cell,
-                    umi_class: cls,
-                    chrom,
-                    strand_rev,
-                    chains,
-                    mms: SmallVec::new(),
-                });
-                if let Some(events) = per_umi_tails.remove(&u) {
-                    raw_tail_events.extend(
-                        events
-                            .into_iter()
-                            .map(|(anchor, signal)| (molecule_ordinal, anchor, signal)),
-                    );
-                }
-            }
-        }
-
-        // Multimapper signatures: aggregate identical (umi, anchor, pattern) tuples.
-        let mut agg: FxHashMap<MultimapSignature, u32> = FxHashMap::default();
-        for r in mgroup {
-            *agg.entry((r.umi, r.pos, r.shape, r.pattern)).or_insert(0) += 1;
-        }
-        let mut magg: Vec<(MultimapSignature, u32)> = agg.into_iter().collect();
-        magg.sort_unstable();
-        let mut per_umi_mm: FxHashMap<u32, Vec<MultimapSignature>> = FxHashMap::default();
-        for ((u, pos, shape, pattern), w) in magg {
-            per_umi_mm.entry(u).or_default().push((pos, shape, pattern, w));
-        }
-        let mut mm_umis: Vec<UmiMultimapSignatures> = per_umi_mm.into_iter().collect();
-        mm_umis.sort_unstable_by_key(|(u, _)| *u);
-        for (u, mms) in mm_umis {
-            let anchor = mms.iter().map(|m| m.0).min().unwrap_or(0);
-            let cls = class_of(u, anchor, &mut global_classes, &mut cell_values, &mut n_classes);
-            mols.push(MolRec { cell, umi_class: cls, chrom, strand_rev, chains: SmallVec::new(), mms: SmallVec::from_vec(mms) });
-        }
-
-    }
-
-    // 1MM edges (legacy global-edges mode only; cell-hybrid builds per-cell structures after
-    // final genome-major class renumbering below).
-    let mut old_umi_of_class: Vec<u32> = Vec::new();
-    match umi_cfg {
-        UmiExtractConfig::GlobalEdges => {
-            for (cell, values) in &cell_values {
-                let lookup: FxHashMap<u32, u32> = values
-                    .iter()
-                    .map(|v| (*v, *global_classes.get(&(*cell, *v)).unwrap()))
-                    .collect();
-                for v in values {
-                    let ca = lookup[v];
-                    for nb in crate::graph::neighbors_1mm_pub(*v) {
-                        if nb <= *v {
-                            continue;
-                        }
-                        if let Some(&cb2) = lookup.get(&nb) {
-                            edges.push((ca.min(cb2), ca.max(cb2)));
-                        }
-                    }
-                }
-            }
-        }
-        UmiExtractConfig::CellHybrid { .. } => {
-            old_umi_of_class.resize(n_classes as usize, 0);
-            for (&(_cell, u), &old_cls) in &global_classes {
-                old_umi_of_class[old_cls as usize] = u;
-            }
-        }
-    }
-    drop(global_classes);
-    drop(cell_values);
-
-    // Cell ids renumbered by molecule frequency (#2): common cells get small ids, shrinking the
-    // per-molecule cell delta stream. The dictionary records the new order.
-    {
-        let mut freq: Vec<u64> = vec![0; cells.len()];
-        for m in &mols {
-            freq[m.cell as usize] += 1;
-        }
-        let mut order: Vec<u32> = (0..cells.len() as u32).collect();
-        order.sort_unstable_by_key(|&c| (std::cmp::Reverse(freq[c as usize]), c));
-        let mut remap: Vec<u32> = vec![0; cells.len()];
-        let mut new_cells: Vec<u32> = Vec::with_capacity(cells.len());
-        let mut new_cell_names: Vec<String> = if bam_tag_cfg.is_some() {
-            Vec::with_capacity(cell_names_vec.len())
-        } else {
-            Vec::new()
-        };
-        for (new_id, &old) in order.iter().enumerate() {
-            remap[old as usize] = new_id as u32;
-            new_cells.push(cells[old as usize]);
-            if bam_tag_cfg.is_some() {
-                new_cell_names.push(std::mem::take(&mut cell_names_vec[old as usize]));
-            }
-        }
-        for m in mols.iter_mut() {
-            m.cell = remap[m.cell as usize];
-        }
-        cells = new_cells;
-        if bam_tag_cfg.is_some() {
-            cell_names_vec = new_cell_names;
-        }
-    }
-
-    // Serialized molecule order: genome-major by anchor. Class ids are then renumbered by first
-    // occurrence in THIS order. Cell-major ids delta-code poorly against genome-major storage, so
-    // renumbering is applied at molecule granularity.
-    // The sparse side map retains structural identities only for selected molecules. Core
-    // molecules themselves always take the exact same sort path and element layout, so enabling
-    // tail capture cannot perturb the established ten evidence streams even when primary sort
-    // keys tie.
-    let selected_before_sort = capture_terminal_tails.then(|| {
-        raw_tail_events
-            .iter()
-            .map(|(ordinal, _, _)| (*ordinal, mols[*ordinal].clone()))
-            .collect::<FxHashMap<_, _>>()
-    });
-    mols.sort_unstable_by_key(|m| (m.chrom, m.anchor(), m.cell, m.umi_class, m.strand_rev));
-    if let Some(selected_before_sort) = selected_before_sort {
-        let selected_records: FxHashSet<MolRec> = selected_before_sort.values().cloned().collect();
-        let mut first_ordinal: FxHashMap<MolRec, usize> = FxHashMap::default();
-        for (ordinal, molecule) in mols.iter().enumerate() {
-            if selected_records.contains(molecule) {
-                first_ordinal.entry(molecule.clone()).or_insert(ordinal);
-            }
-        }
-        for (ordinal, _, _) in &mut raw_tail_events {
-            let record = &selected_before_sort[ordinal];
-            *ordinal = *first_ordinal
-                .get(record)
-                .expect("selected molecule survived serialized-order sort");
-        }
-    }
-    let umi_hybrid = {
-        let mut remap: FxHashMap<u32, u32> = FxHashMap::default();
-        for m in mols.iter_mut() {
-            let next = remap.len() as u32;
-            m.umi_class = *remap.entry(m.umi_class).or_insert(next);
-        }
-        n_classes = remap.len() as u32;
-        match umi_cfg {
-            UmiExtractConfig::GlobalEdges => {
-                for (a, b) in edges.iter_mut() {
-                    let na = *remap.get(a).expect("edge references class with no molecule");
-                    let nb = *remap.get(b).expect("edge references class with no molecule");
-                    (*a, *b) = (na.min(nb), na.max(nb));
-                }
-                edges.sort_unstable();
-                edges.dedup();
-                None
-            }
-            UmiExtractConfig::CellHybrid {
-                hamming_d,
-                edge_scope,
-            } => {
-                let nc = n_classes as usize;
-                let mut cell_of_class = vec![0u32; nc];
-                let mut umi_of_class = vec![0u32; nc];
-                for (&old_cls, &new_cls) in &remap {
-                    umi_of_class[new_cls as usize] = old_umi_of_class[old_cls as usize];
-                }
-                let mut all_chroms: Option<Vec<SmallVec<[u32; 4]>>> =
-                    (edge_scope == crate::umicodec::UmiEdgeScope::SameChrom)
-                        .then(|| vec![SmallVec::new(); nc]);
-                for m in &mols {
-                    let cls = m.umi_class as usize;
-                    cell_of_class[cls] = m.cell;
-                    if let Some(chroms) = all_chroms.as_mut() {
-                        let entry = &mut chroms[cls];
-                        if !entry.contains(&m.chrom) {
-                            entry.push(m.chrom);
-                        }
-                        for &(_pos, _shape, pat, _w) in &m.mms {
-                            for alt in &patterns[pat as usize] {
-                                if !entry.contains(&alt.chrom) {
-                                    entry.push(alt.chrom);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(chroms) = all_chroms.as_mut() {
-                    for v in chroms.iter_mut() {
-                        v.sort_unstable();
-                    }
-                }
-                let store = crate::umicodec::HybridUmiStore::build(
-                    cells.len(),
-                    observed_umi_len.max(1),
-                    hamming_d,
-                    edge_scope,
-                    &cell_of_class,
-                    &umi_of_class,
-                    all_chroms.as_deref(),
-                )?;
-                Some(store)
-            }
-        }
-    };
-
-    let terminal_tails = capture_terminal_tails.then(|| {
-        // The frozen witness key is `(chrom, cleavage anchor, strand, corrected cell, UMI)`.
-        // Cell and UMI are represented exactly here by `(cell, umi_class)`. If duplicate-key
-        // witnesses were absorbed into different emitted records, the ordinal and signal remain
-        // one atomic witness: attach the selected strongest signal to the record it came from.
-        // Exact-signal ties choose the first serialized record deterministically.
-        let mut deduplicated: BTreeMap<TerminalTailDedupKey, TerminalTailDedupValue> =
-            BTreeMap::new();
-        for (ordinal, anchor, signal) in raw_tail_events {
-            let molecule = &mols[ordinal];
-            let key = (
-                molecule.chrom,
-                anchor,
-                molecule.strand_rev,
-                molecule.cell,
-                molecule.umi_class,
-            );
-            deduplicated
-                .entry(key)
-                .and_modify(|(current_ordinal, current_signal)| {
-                    if signal.stronger_than(*current_signal)
-                        || (signal == *current_signal && ordinal < *current_ordinal)
-                    {
-                        *current_ordinal = ordinal;
-                        *current_signal = signal;
-                    }
-                })
-                .or_insert((ordinal, signal));
-        }
-        let mut by_molecule: BTreeMap<u64, Vec<(u32, TerminalTailSignal)>> = BTreeMap::new();
-        for ((_, anchor, _, _, _), (ordinal, signal)) in deduplicated {
-            by_molecule
-                .entry(ordinal as u64)
-                .or_default()
-                .push((anchor, signal.stored()));
-        }
-        ExtractedTerminalTails {
-            molecules: by_molecule
-                .into_iter()
-                .map(|(molecule_ordinal, mut events)| {
-                    events.sort_unstable_by_key(|(anchor, signal)| (*anchor, *signal));
-                    MoleculeTerminalTailEvents {
-                        molecule_ordinal,
-                        events,
-                    }
-                })
-                .collect(),
-        }
-    });
-
-    let extracted = Extracted {
-        mols,
-        edges,
-        umi_hybrid,
-        cells,
-        cell_names: bam_tag_cfg.map(|_| cell_names_vec),
-        shapes,
-        patterns,
-        n_classes,
-        chrom_names,
-    };
-    let identity = identity_thread
-        .map(|thread| {
-            thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("BAM identity thread panicked"))?
-        })
-        .transpose()?;
-    Ok((extracted, identity, terminal_tails, bam_programs))
-}
-
-type ReplayTuple = (u32, u32, u32, u32); // (cell, class, gene, weight)
-const REPLAY_SHARDS: usize = 64;
+/// Threads share the records of larger chunks, which older archives have.
+pub(crate) const TASK_RECORDS: usize = 1 << 18;
 
 /// Assignment counts over all consumed input, not restricted to called nuclei.
 /// A molecule record can contain several representative rows, and a UMI class
@@ -4620,16 +3267,87 @@ impl AssignmentStats {
     }
 }
 
-/// Bounded input-side reducer. Only assignment tuples survive each decoded archive batch; final
-/// aggregation remains global, so chunk boundaries cannot affect UMI classes or counts.
+/// UMIs of every cell and gene that has any, what happened on the way there, and the sum of the
+/// counts.
+pub(crate) type ReplayCounts = (Vec<((u32, u32), u32)>, AssignmentStats, u64);
+
+/// What happened to some records, and the reads of theirs that count, by shard.
+pub(crate) type Assigned = (AssignmentStats, Vec<Vec<ReplayTuple>>);
+
+/// What happens to UMIs that a cell has in several genes, and how UMIs are corrected.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UmiFilter {
+    /// Count exactly as STARsolo does with `--soloUMIfiltering MultiGeneUMI_CR` and
+    /// `--soloUMIdedup 1MM_CR`: merge neighbouring UMIs of a gene first, one step only, and then
+    /// discard UMIs that have equally many reads in several genes.
+    #[default]
+    Starsolo,
+    /// The rule of Gravlax 0.2. Count a UMI for the gene with the most reads, the first one in the
+    /// annotation if several have equally many. Then merge neighbouring UMIs of a gene, along
+    /// chains of neighbours.
+    BestGene,
+}
+
+impl UmiFilter {
+    /// As on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BestGene => "best-gene",
+            Self::Starsolo => "starsolo",
+        }
+    }
+
+    /// Give the reads of a chain to the genes of the ones that were retained.
+    pub(crate) fn divide(
+        self,
+        genes: &[Option<u32>],
+        reads: u32,
+        mut count: impl FnMut(Option<u32>, u32),
+    ) {
+        match (self, genes) {
+            // The reads between two extremes most likely belong to the gene of both, or else to
+            // either of them.
+            (Self::Starsolo, &[first, second]) if first == second => count(first, reads),
+            (Self::Starsolo, &[first, second]) => {
+                count(first, reads.div_ceil(2));
+                count(second, reads / 2);
+            }
+            _ => genes.iter().for_each(|&gene| count(gene, reads)),
+        }
+    }
+
+    /// What decides between neighbouring UMIs with equally many reads, as far as `x` tells.
+    fn sequence_order(self, x: &Extracted) -> Result<Option<SequenceOrder<'_>>> {
+        match (self, &x.umi_hybrid) {
+            (Self::Starsolo, Some(hybrid)) => hybrid.sequence_order(),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the reads of a UMI class do not count at all. STARsolo discards UMIs that repeat
+    /// one base when it reads them.
+    pub(crate) fn ignores(self, x: &Extracted, class: u32) -> bool {
+        self == Self::Starsolo
+            && x.umi_hybrid.as_ref().is_some_and(|umis| umis.is_homopolymer(class))
+    }
+}
+
+/// Counts the UMIs of records that come in parts. Only the genes of their reads are kept, and UMIs
+/// are counted when all records are in, so it does not matter how the records are divided.
 pub(crate) struct ReplayRowsAccumulator<'a> {
+    /// Chromosome names and UMI evidence. Records bring their own dictionaries.
     x: &'a Extracted,
     anno: &'a anno::Annotation,
     bam2anno: Vec<Option<u32>>,
     solo_strand: anno::assign::SoloStrand,
     gene_full: Option<anno::assign::GeneFullIndex>,
-    shards: Vec<Vec<ReplayTuple>>,
+    /// Cells are spread over the shards by their number. Every part of the records adds a piece.
+    shards: Vec<Vec<Vec<ReplayTuple>>>,
     stats: AssignmentStats,
+    umi_filter: UmiFilter,
 }
 
 impl<'a> ReplayRowsAccumulator<'a> {
@@ -4661,269 +3379,641 @@ impl<'a> ReplayRowsAccumulator<'a> {
             gene_full: gene_full.then(|| anno::assign::GeneFullIndex::new(anno)),
             shards: (0..REPLAY_SHARDS).map(|_| Vec::new()).collect(),
             stats: AssignmentStats::default(),
+            umi_filter: UmiFilter::default(),
         }
     }
 
-    pub(crate) fn reserve_assignments(&mut self, expected: usize) {
-        let per_shard = expected.div_ceil(REPLAY_SHARDS);
-        for shard in &mut self.shards {
-            shard.reserve(per_shard);
-        }
+    pub(crate) fn with_umi_filter(self, umi_filter: UmiFilter) -> Self {
+        Self { umi_filter, ..self }
     }
 
-    fn classify(
+    /// The gene that a read counts for: the only one that it is compatible with.
+    pub(crate) fn gene(&self, r: &Row, x: Dictionary<'_>, s: &mut RowScratch) -> Option<u32> {
+        row_genes_model(
+            r,
+            x,
+            self.anno,
+            &self.bam2anno,
+            MmMissing::SkipAlt,
+            self.solo_strand,
+            self.gene_full.as_ref(),
+            s,
+        )?;
+        let &[gene] = s.genes.as_slice() else { return None };
+        Some(gene)
+    }
+
+    /// See [`UmiFilter::ignores`].
+    pub(crate) fn ignores(&self, class: u32) -> bool {
+        self.umi_filter.ignores(self.x, class)
+    }
+
+    /// Find the genes of the reads of some records.
+    pub(crate) fn assign(&self, mols: &[MolRec], x: Dictionary<'_>) -> Vec<Assigned> {
+        mols.par_chunks(TASK_RECORDS)
+            .map_init(RowScratch::default, |s, part| self.classify(part, x, s))
+            .collect()
+    }
+
+    pub(crate) fn classify(
         &self,
         mols: &[MolRec],
+        x: Dictionary<'_>,
         s: &mut RowScratch,
-    ) -> (AssignmentStats, Vec<Vec<ReplayTuple>>) {
+    ) -> Assigned {
         let mut shards: Vec<Vec<ReplayTuple>> = (0..REPLAY_SHARDS).map(|_| Vec::new()).collect();
         let mut stats = AssignmentStats::default();
+        // Ids of another chunk mean something else.
+        s.last_key = None;
         for m in mols {
             stats.molecule_records += 1;
             let mut assigned = false;
-            let mut handle = |r: Row| {
+            let shard = &mut shards[m.cell as usize % REPLAY_SHARDS];
+            let ignored = self.ignores(m.umi_class);
+            let mut gene_of = |r: Row| {
                 stats.representative_rows += 1;
-                if row_genes_model(
-                    &r,
-                    self.x,
-                    self.anno,
-                    &self.bam2anno,
-                    MmMissing::SkipAlt,
-                    self.solo_strand,
-                    self.gene_full.as_ref(),
-                    s,
-                )
-                .is_some()
-                {
-                    if let [g] = s.genes.as_slice() {
-                        stats.assigned_representative_rows += 1;
-                        assigned = true;
-                        shards[r.cell as usize % REPLAY_SHARDS].push((
-                            r.cell,
-                            r.umi_class,
-                            *g,
-                            r.weight,
-                        ));
-                    }
+                let gene = self.gene(&r, x, s)?;
+                stats.assigned_representative_rows += 1;
+                assigned = true;
+                Some(gene)
+            };
+            let mut count = |gene: Option<u32>, reads: u32| {
+                if let Some(gene) = gene.filter(|_| reads > 0 && !ignored) {
+                    shard.push((m.cell, m.umi_class, gene, reads));
                 }
             };
             for ch in &m.chains {
-                for (pos, shape) in &ch.reps {
-                    handle(Row {
-                        cell: m.cell,
-                        umi_class: m.umi_class,
-                        chrom: m.chrom,
-                        pos: *pos,
-                        strand_rev: m.strand_rev,
-                        shape: *shape,
-                        weight: ch.weight,
-                        pattern: u32::MAX,
-                    });
-                }
+                let genes: SmallVec<[Option<u32>; 2]> = ch
+                    .reps
+                    .iter()
+                    .map(|&(pos, shape)| {
+                        gene_of(Row {
+                            cell: m.cell,
+                            umi_class: m.umi_class,
+                            chrom: m.chrom,
+                            pos,
+                            strand_rev: m.strand_rev,
+                            shape,
+                            weight: ch.weight,
+                            pattern: u32::MAX,
+                        })
+                    })
+                    .collect();
+                self.umi_filter.divide(&genes, ch.weight, &mut count);
             }
-            for (pos, shape, pattern, weight) in &m.mms {
-                handle(Row {
+            for &(pos, shape, pattern, weight) in &m.mms {
+                let gene = gene_of(Row {
                     cell: m.cell,
                     umi_class: m.umi_class,
                     chrom: m.chrom,
-                    pos: *pos,
+                    pos,
                     strand_rev: m.strand_rev,
-                    shape: *shape,
-                    weight: *weight,
-                    pattern: *pattern,
+                    shape,
+                    weight,
+                    pattern,
                 });
+                count(gene, weight);
             }
             stats.assigned_molecule_records += u64::from(assigned);
         }
+        shards.iter_mut().for_each(Vec::shrink_to_fit);
         (stats, shards)
     }
 
-    fn append_parts(&mut self, mut parts: Vec<(AssignmentStats, Vec<Vec<ReplayTuple>>)>) {
-        for (stats, _) in &parts {
-            self.stats.add(*stats);
-        }
-        for k in 0..REPLAY_SHARDS {
-            self.shards[k].reserve(parts.iter().map(|(_, p)| p[k].len()).sum());
-        }
-        for (_, worker_shards) in &mut parts {
-            for (dst, src) in self.shards.iter_mut().zip(worker_shards) {
-                dst.append(src);
-            }
+    /// Take in what [`Self::assign`] returned.
+    pub(crate) fn append(&mut self, (stats, pieces): Assigned) {
+        self.stats.add(stats);
+        for (shard, piece) in self.shards.iter_mut().zip(pieces) {
+            shard.push(piece);
         }
     }
 
-    /// Fine reducer tasks let work stealing smooth gene-density differences within the fixed
-    /// decode window without concatenating molecule records.
-    pub(crate) fn add_archive_chunks(&mut self, chunks: &[Vec<MolRec>]) {
-        let tasks: Vec<&[MolRec]> = chunks
-            .iter()
-            .flat_map(|chunk| chunk.chunks(1 << 16))
-            .collect();
-        let parts: Vec<_> = tasks
-            .into_par_iter()
-            .map_init(RowScratch::default, |s, part| self.classify(part, s))
-            .collect();
-        self.append_parts(parts);
-    }
-
-    /// Preserve the original parallel shard assembly for a performance-faithful `--eager` arm.
-    fn add_molecules_eager(&mut self, mols: &[MolRec]) {
-        let parts: Vec<_> = mols
-            .par_chunks(1 << 19)
-            .map_init(RowScratch::default, |s, part| self.classify(part, s))
-            .collect();
-        for (stats, _) in &parts {
-            self.stats.add(*stats);
-        }
-        let mut shards: Vec<Vec<ReplayTuple>> = (0..REPLAY_SHARDS)
-            .map(|k| Vec::with_capacity(parts.iter().map(|(_, p)| p[k].len()).sum()))
-            .collect();
-        shards.par_iter_mut().enumerate().for_each(|(k, dst)| {
-            for (_, worker_shards) in &parts {
-                dst.extend_from_slice(&worker_shards[k]);
-            }
-        });
-        self.shards = shards;
+    pub(crate) fn add(&mut self, mols: &[MolRec], x: Dictionary<'_>) {
+        let parts = self.assign(mols, x);
+        parts.into_iter().for_each(|part| self.append(part));
     }
 
     #[cfg(test)]
     pub(crate) fn finish(self) -> (FxHashMap<(u32, u32), u32>, u64, u64) {
-        let (counts, stats, total) = self.finish_with_stats();
-        (counts, stats.assigned_representative_rows, total)
+        let (counts, stats, total) = self.finish_with_stats().unwrap();
+        (counts.into_iter().collect(), stats.assigned_representative_rows, total)
     }
 
-    pub(crate) fn finish_with_stats(self) -> (FxHashMap<(u32, u32), u32>, AssignmentStats, u64) {
-        let Self {
-            x,
-            shards,
-            mut stats,
-            ..
-        } = self;
-
-        // Adjacency over classes as CSR arrays (global-edges mode only; cell-hybrid mode avoids
-        // building a global CSR over all cells and resolves each (cell, gene) directly via
-        // `HybridUmiStore`).
-        let umi_hybrid = x.umi_hybrid.as_ref();
-        let (off, nbrs) = if umi_hybrid.is_none() {
-            let nc = x.n_classes as usize;
-            let mut off = vec![0u32; nc + 1];
-            for (a, b) in &x.edges {
-                off[*a as usize + 1] += 1;
-                off[*b as usize + 1] += 1;
-            }
-            for i in 0..nc {
-                off[i + 1] += off[i];
-            }
-            let mut cur: Vec<u32> = off[..nc].to_vec();
-            let mut nbrs = vec![0u32; *off.last().unwrap() as usize];
-            for (a, b) in &x.edges {
-                // Same per-node neighbour order as the old push-per-edge map build; only the min rank of
-                // the neighbours is consumed, so order is immaterial anyway.
-                nbrs[cur[*a as usize] as usize] = *b;
-                cur[*a as usize] += 1;
-                nbrs[cur[*b as usize] as usize] = *a;
-                cur[*b as usize] += 1;
-            }
-            (off, nbrs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
+    pub(crate) fn finish_with_stats(self) -> Result<ReplayCounts> {
+        let links = UmiLinks::new(self.x);
+        let sequences = self.umi_filter.sequence_order(self.x)?;
+        let Self { x, shards, mut stats, umi_filter, .. } = self;
         let counted_shards: Vec<_> = shards
             .into_par_iter()
-            .map(|mut shard| {
-                // Sorting groups (cell, class) runs with genes as sub-runs; weight sums, the
-                // MultiGeneUMI_CR best-gene choice and the per-(cell, gene) collapse all read off
-                // contiguous slices. Semantics identical to the old nested-map pipeline.
-                shard.sort_unstable();
-                // Per (cell, class): best gene by (weight total, Reverse(gene)); that class then
-                // counts only toward its best gene, carrying that gene's weight total.
-                let mut kept: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(shard.len()); // (cell, gene, cls, n)
-                let mut i = 0usize;
-                while i < shard.len() {
-                    let (cell, cls) = (shard[i].0, shard[i].1);
-                    let (mut best_g, mut best_w, mut have) = (0u32, 0u32, false);
-                    while i < shard.len() && shard[i].0 == cell && shard[i].1 == cls {
-                        let gene = shard[i].2;
-                        let mut w = 0u32;
-                        while i < shard.len()
-                            && shard[i].0 == cell
-                            && shard[i].1 == cls
-                            && shard[i].2 == gene
-                        {
-                            w += shard[i].3;
-                            i += 1;
-                        }
-                        if !have || w > best_w || (w == best_w && gene < best_g) {
-                            (best_g, best_w, have) = (gene, w, true);
-                        }
-                    }
-                    kept.push((cell, best_g, cls, best_w));
-                }
-                // Group by (cell, gene); tie-merging greedy over (class, count), most-abundant first,
-                // class-id tie order, transitive to the earliest survivor — collapse_nodes' semantics
-                // minus UMI values. Rank lookup is a binary search over the (small) group.
-                kept.sort_unstable();
+            .map(|pieces| {
+                let shard = pieces.concat();
+                drop(pieces);
                 let mut out: Vec<((u32, u32), u32)> = Vec::new();
-                let mut order: Vec<(u32, u32)> = Vec::new(); // (cls, n), reused
-                let mut byclass: Vec<(u32, u32)> = Vec::new(); // (cls, rank), reused
-                let mut canon: Vec<u32> = Vec::new(); // canonical rank per rank, reused
-                let mut hyb_scratch = crate::umicodec::HybridCollapseScratch::default();
-                let mut g0 = 0usize;
-                while g0 < kept.len() {
-                    let (cell, gene) = (kept[g0].0, kept[g0].1);
-                    let mut g1 = g0;
-                    while g1 < kept.len() && kept[g1].0 == cell && kept[g1].1 == gene {
-                        g1 += 1;
+                let kept = match umi_filter {
+                    UmiFilter::BestGene => collapse_shard(shard, &links, |group| {
+                        out.push(((group.cell, group.gene), group.umis));
+                    }),
+                    UmiFilter::Starsolo => {
+                        let count = |cell, gene, umis| out.push(((cell, gene), umis));
+                        count_like_starsolo(shard, &links, sequences.as_ref(), count, |_| {})
                     }
-                    order.clear();
-                    order.extend(kept[g0..g1].iter().map(|k| (k.2, k.3)));
-                    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    let roots = if let Some(hyb) = umi_hybrid {
-                        hyb.collapse_gene_group(cell, &order, &mut hyb_scratch)
-                    } else {
-                        byclass.clear();
-                        byclass.extend(order.iter().enumerate().map(|(r, (c, _))| (*c, r as u32)));
-                        byclass.sort_unstable();
-                        canon.clear();
-                        canon.resize(order.len(), 0);
-                        let mut roots = 0u32;
-                        for (idx, (c, _n)) in order.iter().enumerate() {
-                            let mut tgt: Option<u32> = None;
-                            for nb in &nbrs[off[*c as usize] as usize..off[*c as usize + 1] as usize]
-                            {
-                                if let Ok(p) = byclass.binary_search_by_key(nb, |(c2, _)| *c2) {
-                                    let r = byclass[p].1;
-                                    if (r as usize) < idx {
-                                        tgt = Some(tgt.map_or(r, |t| t.min(r)));
-                                    }
-                                }
-                            }
-                            match tgt {
-                                Some(r) => canon[idx] = canon[r as usize],
-                                None => {
-                                    canon[idx] = idx as u32;
-                                    roots += 1;
-                                }
-                            }
-                        }
-                        roots
-                    };
-                    out.push(((cell, gene), roots));
-                    g0 = g1;
-                }
-                (out, kept.len() as u64)
+                };
+                (out, kept)
             })
             .collect();
 
         stats.umi_classes = u64::from(x.n_classes);
         stats.assigned_umi_classes = counted_shards.iter().map(|(_, n)| *n).sum();
-        let counted: FxHashMap<_, _> = counted_shards
-            .into_iter()
-            .flat_map(|(rows, _)| rows)
+        let counts: Vec<_> = counted_shards.into_iter().flat_map(|(rows, _)| rows).collect();
+        let total = counts.iter().map(|(_, n)| u64::from(*n)).sum();
+        Ok((counts, stats, total))
+    }
+
+    /// The UMI corrections behind the counts, by shard, as far as they change anything.
+    pub(crate) fn finish_corrections(self) -> Result<Vec<Vec<Correction>>> {
+        let links = UmiLinks::new(self.x);
+        let umi_filter = self.umi_filter;
+        let sequences = umi_filter.sequence_order(self.x)?;
+        let of_shard = |pieces: Vec<Vec<ReplayTuple>>| {
+            let shard = pieces.concat();
+            drop(pieces);
+            let mut out = Vec::new();
+            match umi_filter {
+                UmiFilter::BestGene => collapse_shard(shard, &links, |group| {
+                    for (own, &to) in group.classes.iter().zip(group.canonical) {
+                        let to = group.classes[to as usize].0;
+                        if to != own.0 {
+                            out.push(((own.0, None), Some(to)));
+                        }
+                    }
+                }),
+                UmiFilter::Starsolo => {
+                    let changes = |reads: GeneReads| {
+                        let to = reads.counted.then_some(reads.to);
+                        if to != Some(reads.class) {
+                            out.push(((reads.class, Some(reads.gene)), to));
+                        }
+                    };
+                    count_like_starsolo(shard, &links, sequences.as_ref(), |_, _, _| {}, changes)
+                }
+            };
+            out
+        };
+        Ok(self.shards.into_par_iter().map(of_shard).collect())
+    }
+}
+
+/// The reads of a UMI class, all of them or those of one gene, and the class that they are counted
+/// as. `None` if they are not counted.
+pub(crate) type Correction = ((u32, Option<u32>), Option<u32>);
+
+/// What a counting rule does with the reads that a UMI class has in one gene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct GeneReads {
+    pub class: u32,
+    pub gene: u32,
+    pub reads: u32,
+    /// The class that the reads are moved to, or `class` if they stay.
+    pub to: u32,
+    /// Whether `to` counts for the gene.
+    pub counted: bool,
+}
+
+/// UMIs of every cell and gene that has any.
+type GeneCounts = Vec<((u32, u32), u32)>;
+
+/// Count UMIs like [`ReplayRowsAccumulator`], and tell what becomes of the reads of every class
+/// and gene.
+pub(crate) fn count_and_trace(
+    x: &Extracted,
+    rule: UmiFilter,
+    rows: Vec<ReplayTuple>,
+) -> Result<(GeneCounts, Vec<GeneReads>)> {
+    let links = UmiLinks::new(x);
+    let sequences = rule.sequence_order(x)?;
+    let mut shards: Vec<Vec<ReplayTuple>> = (0..REPLAY_SHARDS).map(|_| Vec::new()).collect();
+    for row in rows {
+        shards[row.0 as usize % REPLAY_SHARDS].push(row);
+    }
+    let parts: Vec<_> = shards
+        .into_par_iter()
+        .map(|mut shard| {
+            let (mut counts, mut trace) = (Vec::new(), Vec::new());
+            let lost = |&(_, class, gene, reads): &ReplayTuple| {
+                GeneReads { class, gene, reads, to: class, counted: false }
+            };
+            sum_reads(&mut shard);
+            match rule {
+                UmiFilter::BestGene => {
+                    // The gene that a class is counted for.
+                    let mut chosen = Vec::new();
+                    collapse_shard(shard.clone(), &links, |group| {
+                        counts.push(((group.cell, group.gene), group.umis));
+                        for (&(class, reads), &to) in group.classes.iter().zip(group.canonical) {
+                            let (gene, to) = (group.gene, group.classes[to as usize].0);
+                            chosen.push(GeneReads { class, gene, reads, to, counted: true });
+                        }
+                    });
+                    chosen.sort_unstable();
+                    trace.extend(shard.iter().filter_map(|row| {
+                        let at = chosen.binary_search_by_key(&row.1, |r| r.class).ok()?;
+                        (chosen[at].gene != row.2).then(|| lost(row))
+                    }));
+                    trace.append(&mut chosen);
+                }
+                UmiFilter::Starsolo => {
+                    shard.retain(|row| {
+                        let ignored = rule.ignores(x, row.1);
+                        trace.extend(ignored.then(|| lost(row)));
+                        !ignored
+                    });
+                    let count = |cell, gene, umis| counts.push(((cell, gene), umis));
+                    let sequences = sequences.as_ref();
+                    count_like_starsolo(shard, &links, sequences, count, |r| trace.push(r));
+                }
+            }
+            (counts, trace)
+        })
+        .collect();
+    let (counts, trace): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    Ok((counts.concat(), trace.concat()))
+}
+
+/// Sort rows by cell, class, and gene, and add up the reads of equal ones.
+fn sum_reads(rows: &mut Vec<ReplayTuple>) {
+    rows.sort_unstable();
+    rows.dedup_by(|next, first| {
+        let same = (next.0, next.1, next.2) == (first.0, first.1, first.2);
+        if same {
+            first.3 += next.3;
+        }
+        same
+    });
+}
+
+/// Which UMI classes are one sequencing error apart.
+enum UmiLinks<'a> {
+    Hybrid(&'a crate::umicodec::HybridUmiStore),
+    /// The neighbours of class `c` are `neighbours[offsets[c]..offsets[c + 1]]`.
+    Edges { offsets: Vec<u32>, neighbours: Vec<u32> },
+}
+
+/// Per-thread buffers of [`UmiLinks::targets`].
+#[derive(Default)]
+struct CollapseScratch {
+    /// Class and rank of the members of a group, by class.
+    ranks: Vec<(u32, u32)>,
+    targets: Vec<u32>,
+    hybrid: crate::umicodec::HybridCollapseScratch,
+}
+
+impl<'a> UmiLinks<'a> {
+    fn new(x: &'a Extracted) -> Self {
+        if let Some(hybrid) = &x.umi_hybrid {
+            return Self::Hybrid(hybrid);
+        }
+        let n = x.n_classes as usize;
+        let mut offsets = vec![0u32; n + 1];
+        for (a, b) in &x.edges {
+            offsets[*a as usize + 1] += 1;
+            offsets[*b as usize + 1] += 1;
+        }
+        for i in 0..n {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut next = offsets[..n].to_vec();
+        let mut neighbours = vec![0u32; offsets[n] as usize];
+        // Only the lowest rank among the neighbours is used, so their order does not matter.
+        for &(a, b) in &x.edges {
+            for (from, to) in [(a, b), (b, a)] {
+                neighbours[next[from as usize] as usize] = to;
+                next[from as usize] += 1;
+            }
+        }
+        Self::Edges { offsets, neighbours }
+    }
+
+    /// Find the class that each class of one (cell, gene) is corrected to: its neighbour with the
+    /// most reads. Classes come by decreasing read count and are named by their rank; those that
+    /// stay as they are name themselves.
+    fn targets<'s>(
+        &self,
+        cell: u32,
+        classes: &[(u32, u32)],
+        scratch: &'s mut CollapseScratch,
+    ) -> &'s mut [u32] {
+        let (offsets, neighbours) = match self {
+            Self::Hybrid(hybrid) => {
+                hybrid.targets(cell, classes, &mut scratch.hybrid);
+                return &mut scratch.hybrid.targets;
+            }
+            Self::Edges { offsets, neighbours } => (offsets, neighbours),
+        };
+        let CollapseScratch { ranks, targets, .. } = scratch;
+        ranks.clear();
+        ranks.extend(classes.iter().map(|(class, _)| *class).zip(0..));
+        ranks.sort_unstable();
+        targets.clear();
+        targets.extend(classes.iter().zip(0..).map(|((class, _), rank)| {
+            let range = offsets[*class as usize] as usize..offsets[*class as usize + 1] as usize;
+            neighbours[range]
+                .iter()
+                .filter_map(|n| ranks.binary_search_by_key(n, |(class, _)| *class).ok())
+                .map(|at| ranks[at].1)
+                .fold(rank, u32::min)
+        }));
+        targets
+    }
+}
+
+/// The UMI classes counted for one gene in one cell.
+struct GeneGroup<'a> {
+    cell: u32,
+    gene: u32,
+    /// Class and read count, by decreasing read count and then class.
+    classes: &'a [(u32, u32)],
+    /// Per class, the rank of the class it counts as.
+    canonical: &'a [u32],
+    umis: u32,
+}
+
+/// Collapse the UMIs of the cells in one shard. Returns the number of classes counted.
+fn collapse_shard(
+    mut shard: Vec<ReplayTuple>,
+    links: &UmiLinks<'_>,
+    mut each: impl FnMut(GeneGroup<'_>),
+) -> u64 {
+    // Sorting groups (cell, class) runs with genes as sub-runs; weight sums, the MultiGeneUMI_CR
+    // best-gene choice and the per-(cell, gene) collapse all read off contiguous slices.
+    shard.sort_unstable();
+    // Per (cell, class): best gene by (weight total, Reverse(gene)); that class then counts only
+    // toward its best gene, carrying that gene's weight total.
+    let mut kept: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(shard.len()); // (cell, gene, cls, n)
+    for class in shard.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let mut best: Option<(u32, u32)> = None;
+        for gene in class.chunk_by(|a, b| a.2 == b.2) {
+            let weight = gene.iter().map(|row| row.3).sum();
+            if best.is_none_or(|(_, most)| weight > most) {
+                best = Some((gene[0].2, weight));
+            }
+        }
+        kept.extend(best.map(|(gene, weight)| (class[0].0, gene, class[0].1, weight)));
+    }
+    drop(shard);
+    kept.sort_unstable();
+    let mut classes: Vec<(u32, u32)> = Vec::new();
+    let mut scratch = CollapseScratch::default();
+    for group in kept.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        classes.clear();
+        classes.extend(group.iter().map(|k| (k.2, k.3)));
+        classes.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let (cell, gene) = (group[0].0, group[0].1);
+        let canonical = links.targets(cell, &classes, &mut scratch);
+        let umis = crate::umicodec::follow(canonical);
+        each(GeneGroup { cell, gene, classes: &classes, canonical, umis });
+    }
+    kept.len() as u64
+}
+
+/// Count the UMIs of the cells in one shard as `--soloUMIfiltering MultiGeneUMI_CR` of STARsolo
+/// does. UMIs are corrected within every gene before genes are compared, and corrections are not
+/// followed further. A corrected UMI counts for the gene with the most reads, unless that is a tie
+/// or another gene has more of the reads that carried this very UMI from the start. Reports the
+/// UMIs of every cell and gene, and what the reads of every class and gene are counted as. Returns
+/// the number of classes that had a gene.
+fn count_like_starsolo(
+    mut shard: Vec<ReplayTuple>,
+    links: &UmiLinks<'_>,
+    sequences: Option<&SequenceOrder<'_>>,
+    mut each: impl FnMut(u32, u32, u32),
+    mut trace: impl FnMut(GeneReads),
+) -> u64 {
+    let key = |cell, class| sequences.map_or(0, |s| s.key(cell, class));
+    sum_reads(&mut shard);
+    let mut n_classes = 0;
+    let (mut by_gene, mut corrected, mut counted) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut classes, mut scratch) = (Vec::new(), CollapseScratch::default());
+    for rows in shard.chunk_by(|a, b| a.0 == b.0) {
+        let cell = rows[0].0;
+        n_classes += rows.chunk_by(|a, b| a.1 == b.1).count() as u64;
+        by_gene.clear();
+        by_gene.extend(rows.iter().map(|&(_, class, gene, reads)| {
+            (gene, Reverse(reads), Reverse(key(cell, class)), class)
+        }));
+        by_gene.sort_unstable();
+        corrected.clear();
+        for group in by_gene.chunk_by(|a, b| a.0 == b.0) {
+            classes.clear();
+            classes.extend(group.iter().map(|&(_, Reverse(reads), _, class)| (class, reads)));
+            let targets = links.targets(cell, &classes, &mut scratch);
+            corrected.extend(
+                targets.iter().zip(&classes).map(|(&to, own)| {
+                    (classes[to as usize].0, group[0].0, own.0, own.1)
+                }),
+            );
+        }
+        corrected.sort_unstable();
+        counted.clear();
+        for umi in corrected.chunk_by(|a, b| a.0 == b.0) {
+            let (mut most, mut best) = (0, None);
+            for gene in umi.chunk_by(|a, b| a.1 == b.1) {
+                let reads: u32 = gene.iter().map(|row| row.3).sum();
+                match reads.cmp(&most) {
+                    Ordering::Greater => (most, best) = (reads, Some(gene[0].1)),
+                    Ordering::Equal => best = None,
+                    Ordering::Less => {}
+                }
+            }
+            let class = umi[0].0;
+            let best = best.filter(|&best| {
+                let own = rows[rows.partition_point(|row| row.1 < class)..]
+                    .iter()
+                    .take_while(|row| row.1 == class);
+                let reads = own.clone().find(|row| row.2 == best).map_or(0, |row| row.3);
+                own.clone().all(|row| row.3 <= reads)
+            });
+            counted.extend(best);
+            for &(to, gene, class, reads) in umi {
+                trace(GeneReads { class, gene, reads, to, counted: best == Some(gene) });
+            }
+        }
+        counted.sort_unstable();
+        for gene in counted.chunk_by(|a, b| a == b) {
+            each(cell, gene[0], gene.len() as u32);
+        }
+    }
+    n_classes
+}
+
+#[cfg(test)]
+mod starsolo_filter_tests {
+    use super::*;
+    use crate::umicodec::{is_homopolymer, CellBlocks, HybridEncoder, HybridUmiStore, UmiEdgeScope};
+    use std::collections::BTreeMap;
+
+    /// What an archive keeps of the UMIs of one cell, and the number of listed neighbours.
+    fn store(umis: &[&str]) -> (HybridUmiStore, u64) {
+        let length = umis[0].len() as u8;
+        let packed: Vec<u32> = umis.iter().map(|umi| umi::pack(umi.as_bytes()).unwrap()).collect();
+        let encoder = HybridEncoder::new(length, 1, UmiEdgeScope::All).unwrap();
+        let mut blocks = CellBlocks::default();
+        encoder.cell(&packed, |_, _| true, &mut blocks);
+        let homopolymers = (0..umis.len() as u32)
+            .filter(|&class| is_homopolymer(packed[class as usize], length))
             .collect();
-        let total = counted.values().map(|n| u64::from(*n)).sum();
-        (counted, stats, total)
+        let section = encoder.assemble(blocks.iter(), homopolymers);
+        let store = HybridUmiStore::decode(&section.bytes, 1, &vec![0; umis.len()]).unwrap();
+        (store, section.stats.stored_local_edges)
+    }
+
+    /// Counts per gene for one cell. Every UMI comes with its reads per gene.
+    fn count(umis: &[(&str, &[(u32, u32)])]) -> Vec<(u32, u32)> {
+        let (store, _) = store(&umis.iter().map(|umi| umi.0).collect::<Vec<_>>());
+        let rows = (0..)
+            .zip(umis)
+            .filter(|(class, _)| !store.is_homopolymer(*class))
+            .flat_map(|(class, umi)| umi.1.iter().map(move |&(gene, n)| (0, class, gene, n)))
+            .collect();
+        let mut out = Vec::new();
+        let sequences = store.sequence_order().unwrap();
+        let links = UmiLinks::Hybrid(&store);
+        count_like_starsolo(rows, &links, sequences.as_ref(), |_, gene, n| out.push((gene, n)), |_| {});
+        out
+    }
+
+    /// A direct implementation of the rule on sequences: `collapseUMIperCB` and
+    /// `umiArrayCorrect_CR` of STAR 2.7.11b. `reads` holds one (gene, UMI) per read. Returns the
+    /// counts, and the UMI that the reads of each gene and UMI end up with.
+    #[allow(clippy::type_complexity)]
+    fn star(
+        reads: &[(u32, String)],
+    ) -> (BTreeMap<u32, u32>, BTreeMap<(u32, String), Option<String>>) {
+        let mut own: BTreeMap<&str, BTreeMap<u32, u32>> = BTreeMap::new();
+        let mut genes: BTreeMap<u32, BTreeMap<&str, u32>> = BTreeMap::new();
+        for (gene, umi) in reads {
+            if umi.bytes().any(|base| base != umi.as_bytes()[0]) {
+                *own.entry(umi).or_default().entry(*gene).or_default() += 1;
+                *genes.entry(*gene).or_default().entry(umi).or_default() += 1;
+            }
+        }
+        let mut corrected: BTreeMap<&str, BTreeMap<u32, u32>> = BTreeMap::new();
+        let mut targets: BTreeMap<(u32, &str), &str> = BTreeMap::new();
+        for (&gene, umis) in &genes {
+            let mut order: Vec<(u32, &str)> = umis.iter().map(|(&umi, &n)| (n, umi)).collect();
+            order.sort_unstable();
+            for (i, &(n, umi)) in order.iter().enumerate() {
+                let mismatches = |other: &str| umi.bytes().zip(other.bytes()).filter(|(a, b)| a != b).count();
+                let to = order[i + 1..].iter().rev().map(|o| o.1).find(|other| mismatches(other) == 1);
+                let to = to.unwrap_or(umi);
+                *corrected.entry(to).or_default().entry(gene).or_default() += n;
+                targets.insert((gene, umi), to);
+            }
+        }
+        let (mut counts, mut winners) = (BTreeMap::new(), BTreeMap::new());
+        for (umi, genes) in &corrected {
+            let most = genes.values().max().unwrap();
+            let best: Vec<u32> = genes.iter().filter(|g| g.1 == most).map(|g| *g.0).collect();
+            let &[best] = best.as_slice() else { continue };
+            let reads = own[umi].get(&best).copied().unwrap_or(0);
+            if own[umi].values().all(|&n| n <= reads) {
+                *counts.entry(best).or_default() += 1;
+                winners.insert(*umi, best);
+            }
+        }
+        let outcome = targets.into_iter().map(|((gene, umi), to)| {
+            let counted = winners.get(to) == Some(&gene);
+            ((gene, umi.to_string()), counted.then(|| to.to_string()))
+        });
+        (counts, outcome.collect())
+    }
+
+    /// Short UMIs in few genes, so that ties, chains of neighbours and single-base UMIs abound.
+    #[test]
+    fn agrees_with_an_implementation_on_sequences() {
+        let mut state = 7u64;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((state >> 33) as u32) % below
+        };
+        let mut listed = 0;
+        for round in 0..300 {
+            let length = 3 + round % 3;
+            let n_reads = 1 + random(if round % 5 == 0 { 400 } else { 60 });
+            let reads: Vec<(u32, String)> = (0..n_reads)
+                .map(|_| {
+                    let umi = (0..length).map(|_| b"ACGT"[random(4) as usize] as char).collect();
+                    (random(4), umi)
+                })
+                .collect();
+            let mut classes: Vec<&str> = reads.iter().map(|r| r.1.as_str()).collect();
+            classes.sort_unstable();
+            classes.dedup();
+            for i in (1..classes.len()).rev() {
+                classes.swap(i, random(i as u32 + 1) as usize);
+            }
+            let (store, neighbours) = store(&classes);
+            listed += u32::from(neighbours > 0);
+            // The same, as other formats keep it: pairs of neighbours, ranks and flags.
+            let cells = vec![0; classes.len()];
+            let edges = store.edges(&cells);
+            let ranks = store.sequence_ranks(&cells, &edges).unwrap().unwrap();
+            let single_base = &store.sequences.as_ref().unwrap().homopolymers;
+            let encoder = HybridEncoder::new(length as u8, 1, UmiEdgeScope::All).unwrap();
+            let from_edges = HybridUmiStore::from_edges(
+                encoder,
+                1,
+                &cells,
+                &edges,
+                &ranks,
+                single_base.clone(),
+            );
+            for store in [&store, &from_edges.unwrap()] {
+                let links = UmiLinks::Hybrid(store);
+                let rows = reads.iter().filter_map(|(gene, umi)| {
+                    let class = classes.iter().position(|c| c == umi).unwrap() as u32;
+                    (!store.is_homopolymer(class)).then_some((0, class, *gene, 1))
+                });
+                let (mut counts, mut outcome) = (BTreeMap::new(), BTreeMap::new());
+                count_like_starsolo(
+                    rows.collect(),
+                    &links,
+                    store.sequence_order().unwrap().as_ref(),
+                    |_, gene, umis| {
+                        counts.insert(gene, umis);
+                    },
+                    |r| {
+                        let name = |class: u32| classes[class as usize].to_string();
+                        outcome.insert((r.gene, name(r.class)), r.counted.then(|| name(r.to)));
+                    },
+                );
+                assert_eq!((counts, outcome), star(&reads));
+            }
+        }
+        assert!((50..250).contains(&listed), "both ways to keep neighbours are tested: {listed}");
+    }
+
+    /// Expected counts follow `collapseUMIperCB` and `umiArrayCorrect_CR` of STAR 2.7.11b.
+    #[test]
+    fn counts_like_starsolo() {
+        // The gene with most reads gets the UMI; equally many reads in two genes discard it.
+        assert_eq!(count(&[("ACGTAC", &[(1, 2), (2, 3)])]), [(2, 1)]);
+        assert_eq!(count(&[("ACGTAC", &[(1, 3), (2, 3)])]), []);
+        assert_eq!(count(&[("ACGTAC", &[(1, 3), (2, 3), (4, 5)])]), [(4, 1)]);
+        // Corrections are not followed: the second UMI joins the third, but the first becomes the
+        // second.
+        let chain: [(&str, &[(u32, u32)]); 3] =
+            [("ACGTAA", &[(1, 1)]), ("ACGTAC", &[(1, 2)]), ("ACGTCC", &[(1, 3)])];
+        assert_eq!(count(&chain), [(1, 2)]);
+        // Of equally abundant neighbours the greater sequence remains. Both ends join the middle
+        // of the first path, but not that of the second.
+        let path = |a, b, c| count(&[(a, &[(1, 1)]), (b, &[(1, 1)]), (c, &[(1, 1)])]);
+        assert_eq!(path("ACGTCA", "ACGTCC", "ACGTAC"), [(1, 1)]);
+        assert_eq!(path("ACGTAC", "ACGTAA", "ACGTCA"), [(1, 2)]);
+        // Correction precedes the comparison of genes. The first UMI wins gene 1 with the reads of
+        // the second, but had more reads of its own in gene 2, so neither gene counts it.
+        assert_eq!(count(&[("ACGTAC", &[(1, 5), (2, 6)]), ("ACGTAA", &[(1, 3)])]), []);
+        // A UMI of a single base is ignored, also as a neighbour.
+        assert_eq!(count(&[("GGGGGG", &[(1, 9)]), ("GGGGGA", &[(1, 1)])]), [(1, 1)]);
     }
 }
 
@@ -4934,19 +4024,20 @@ pub fn replay_rows(
     x: &Extracted,
     anno: &anno::Annotation,
 ) -> (FxHashMap<(u32, u32), u32>, u64, u64) {
-    replay_rows_stranded(x, anno, anno::assign::SoloStrand::Forward)
+    replay_rows_stranded(x, anno, anno::assign::SoloStrand::Forward, UmiFilter::BestGene)
 }
 
-/// Strand-parameterized [`replay_rows`]. Existing callers retain `Forward` through the wrapper;
-/// the CLI selects this explicitly for non-3' chemistries.
+/// Strand-parameterized [`replay_rows`].
 #[cfg(test)]
 pub fn replay_rows_stranded(
     x: &Extracted,
     anno: &anno::Annotation,
     solo_strand: anno::assign::SoloStrand,
+    umi_filter: UmiFilter,
 ) -> (FxHashMap<(u32, u32), u32>, u64, u64) {
-    let mut replay = ReplayRowsAccumulator::with_strand(x, anno, solo_strand);
-    replay.add_molecules_eager(&x.mols);
+    let mut replay =
+        ReplayRowsAccumulator::with_strand(x, anno, solo_strand).with_umi_filter(umi_filter);
+    replay.add(&x.mols, x.dictionary());
     replay.finish()
 }
 
@@ -4956,15 +4047,22 @@ pub(crate) fn replay_rows_model(
     anno: &anno::Annotation,
     solo_strand: anno::assign::SoloStrand,
     gene_full: bool,
-) -> (FxHashMap<(u32, u32), u32>, AssignmentStats, u64) {
-    let mut replay = ReplayRowsAccumulator::with_model(x, anno, solo_strand, gene_full);
-    replay.add_molecules_eager(&x.mols);
+    umi_filter: UmiFilter,
+) -> Result<ReplayCounts> {
+    let mut replay = ReplayRowsAccumulator::with_model(x, anno, solo_strand, gene_full)
+        .with_umi_filter(umi_filter);
+    replay.add(&x.mols, x.dictionary());
     replay.finish_with_stats()
 }
 
 #[cfg(test)]
 mod genefull_replay_tests {
     use super::*;
+
+    /// A chunk with one record of `x`.
+    fn single(x: &Extracted, m: &MolRec) -> ChunkRecords {
+        ChunkRecords { mols: vec![m.clone()], ..x.into() }
+    }
 
     #[test]
     fn star_em_models_strands_and_mixed_classes() {
@@ -5011,27 +4109,27 @@ mod genefull_replay_tests {
             chrom_names: vec!["chr1".into()],
         };
         assert_eq!(
-            em_star_matrix(&x, &anno, false, Forward),
+            em_star_matrix(&x, &anno, false, Forward).unwrap(),
             FxHashMap::from_iter([((0, 1), 1.0)])
         );
         // STAR stops once the largest change is below 0.01, before the minor component reaches zero.
         assert_eq!(
-            em_star_matrix(&x, &anno, true, Forward),
+            em_star_matrix(&x, &anno, true, Forward).unwrap(),
             FxHashMap::from_iter([((0, 0), 1.9921875), ((0, 1), 0.0078125)])
         );
         for full in [false, true] {
             assert_eq!(
-                em_star_matrix(&x, &anno, full, Reverse),
+                em_star_matrix(&x, &anno, full, Reverse).unwrap(),
                 FxHashMap::from_iter([((0, 2), 2.0)])
             );
-            let unstranded = em_star_matrix(&x, &anno, full, Unstranded);
+            let unstranded = em_star_matrix(&x, &anno, full, Unstranded).unwrap();
             assert!((unstranded.values().sum::<f64>() - 2.0).abs() < 1e-12);
-            let forward = em_star_matrix(&x, &anno, full, Forward);
+            let forward = em_star_matrix(&x, &anno, full, Forward).unwrap();
             for m in &mut x.mols {
                 m.strand_rev = true;
             }
-            assert_eq!(em_star_matrix(&x, &anno, full, Reverse), forward);
-            assert_eq!(em_star_matrix(&x, &anno, full, Unstranded), unstranded);
+            assert_eq!(em_star_matrix(&x, &anno, full, Reverse).unwrap(), forward);
+            assert_eq!(em_star_matrix(&x, &anno, full, Unstranded).unwrap(), unstranded);
             for m in &mut x.mols {
                 m.strand_rev = false;
             }
@@ -5040,7 +4138,7 @@ mod genefull_replay_tests {
         x.mols[1].umi_class = 0;
         x.n_classes = 1;
         assert_eq!(
-            em_star_matrix(&x, &anno, true, Forward),
+            em_star_matrix(&x, &anno, true, Forward).unwrap(),
             FxHashMap::from_iter([((0, 0), 1.0)])
         );
         // An alternative may flip orientation relative to its anchor. Missing-contig
@@ -5071,11 +4169,11 @@ mod genefull_replay_tests {
         ]);
         for strand in [Forward, Reverse, Unstranded] {
             assert_eq!(
-                em_star_matrix(&x, &anno, false, strand),
+                em_star_matrix(&x, &anno, false, strand).unwrap(),
                 FxHashMap::from_iter([((0, 2), 1.0)])
             );
             assert_eq!(
-                em_star_matrix(&x, &anno, true, strand),
+                em_star_matrix(&x, &anno, true, strand).unwrap(),
                 FxHashMap::from_iter([((0, 0), 0.5), ((0, 2), 0.5)])
             );
         }
@@ -5155,8 +4253,7 @@ mod genefull_replay_tests {
             .unwrap();
             // Split repeated classes across decoder batches; the global class is still masked once.
             for m in &x.mols {
-                em.add_archive_chunks(&[vec![m.clone()]], &x, &anno)
-                    .unwrap();
+                em.add_archive_chunks(&[single(&x, m)], &anno).unwrap();
             }
             let packed = em.finish(&[0, 0, 0, 0, 1, 0], 1.0, 7).unwrap();
             for budget in [0, 16, 40] {
@@ -5170,9 +4267,7 @@ mod genefull_replay_tests {
                 )
                 .unwrap();
                 for m in &x.mols {
-                    spilled
-                        .add_archive_chunks(&[vec![m.clone()]], &x, &anno)
-                        .unwrap();
+                    spilled.add_archive_chunks(&[single(&x, m)], &anno).unwrap();
                 }
                 assert!(
                     spilled.spill.is_some(),
@@ -5282,9 +4377,10 @@ mod genefull_replay_tests {
         assert_eq!(gene.get(&(0, 0)), Some(&2));
         assert_eq!(gene.get(&(0, 1)), Some(&2));
         let (full, stats, total) =
-            replay_rows_model(&x, &anno, anno::assign::SoloStrand::Forward, true);
+            replay_rows_model(&x, &anno, anno::assign::SoloStrand::Forward, true, UmiFilter::BestGene)
+                .unwrap();
         assert_eq!(total, 2);
-        assert_eq!(full, FxHashMap::from_iter([((0, 0), 2)]));
+        assert_eq!(full, [((0, 0), 2)]);
         assert_eq!(
             stats,
             AssignmentStats {
@@ -5298,10 +4394,12 @@ mod genefull_replay_tests {
         );
         // Related classes and repeated class records cross reducer batch boundaries.
         let mut streaming =
-            ReplayRowsAccumulator::with_model(&x, &anno, anno::assign::SoloStrand::Forward, true);
+            ReplayRowsAccumulator::with_model(&x, &anno, anno::assign::SoloStrand::Forward, true)
+                .with_umi_filter(UmiFilter::BestGene);
         for m in &x.mols {
-            streaming.add_archive_chunks(&[vec![m.clone()]]);
+            let chunk = single(&x, m);
+            streaming.add(&chunk.mols, chunk.dictionary());
         }
-        assert_eq!(streaming.finish_with_stats(), (full, stats, total));
+        assert_eq!(streaming.finish_with_stats().unwrap(), (full, stats, total));
     }
 }

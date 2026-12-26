@@ -632,8 +632,8 @@ def _verify_annotation_story(
                 for row in transitions
                 if gene_id
                 in {
-                    row.get("annotation_a_selected_comparison_gene_id"),
-                    row.get("annotation_b_selected_comparison_gene_id"),
+                    row.get("annotation_a_counted_comparison_gene_id"),
+                    row.get("annotation_b_counted_comparison_gene_id"),
                 }
             )
         except (KeyError, TypeError) as error:

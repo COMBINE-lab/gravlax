@@ -22,12 +22,12 @@ use crate::archivecmd::transcriptec::{
     derive_transcript_equivalence_classes_with_annotation, TranscriptEquivalenceOptions,
     TranscriptEquivalenceReport,
 };
-use crate::archivecmd::{decode_chunk, read_chunk_index, LazyArchive};
+use crate::archivecmd::{read_chunk_index, JunctionPosting, LazyArchive};
+use crate::barcodes::{Barcodes, CellKey, CellLookup};
 use crate::rows::{placement_from_parts_into, MolRec, PatAlt, SAME_SHAPE};
+use crate::shapes::ChunkRecords;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
-use evidence_io::format::Cursor;
-use evidence_io::umi;
 use gravlax_output::{
     publish_file_no_clobber, write_table, DataType, Durability, Field, OrderKey, OutputError,
     OutputFormat, Producer, Provenance, ResultContext, ResultEnvelope, RowSemantics, ScalarValue,
@@ -609,46 +609,27 @@ fn update_resolved_scope_hasher(
     }
 }
 
-fn archive_cell_ids(la: &mut LazyArchive) -> Result<(Vec<u32>, FxHashMap<u32, u32>)> {
-    let dictionary = la.cells()?.to_vec();
-    let ids = dictionary
-        .iter()
-        .enumerate()
-        .map(|(index, &packed)| (packed, index as u32))
-        .collect();
-    Ok((dictionary, ids))
-}
-
 fn load_query_scope(la: &mut LazyArchive, args: &QueryScopeArgs) -> Result<QueryScope> {
-    let (dictionary, packed_to_id) = archive_cell_ids(la)?;
-    load_query_scope_from_dictionary(dictionary.len(), &packed_to_id, args)
+    let lookup = if args.cells.is_some() || args.groups.is_some() {
+        la.cells()?.lookup()?
+    } else {
+        CellLookup::new([])?
+    };
+    load_query_scope_from_dictionary(la.n_cells()?, &lookup, args)
 }
 
 fn load_transcript_ec_scope(
     cells: &[crate::archivecmd::transcriptec::TranscriptCellSummary],
     args: &QueryScopeArgs,
 ) -> Result<QueryScope> {
-    let mut packed_to_id = FxHashMap::default();
-    for cell in cells {
-        let packed = pack_cell_barcode_16(&cell.barcode).with_context(|| {
-            format!(
-                "archive cell {} has an invalid stored barcode {}",
-                cell.cell_id, cell.barcode
-            )
-        })?;
-        if packed_to_id.insert(packed, cell.cell_id).is_some() {
-            bail!(
-                "archive cell dictionary contains duplicate barcode {}",
-                cell.barcode
-            );
-        }
-    }
-    load_query_scope_from_dictionary(cells.len(), &packed_to_id, args)
+    let barcodes =
+        CellLookup::new(cells.iter().map(|cell| (CellKey::new(&cell.barcode), cell.cell_id)))?;
+    load_query_scope_from_dictionary(cells.len(), &barcodes, args)
 }
 
 fn load_query_scope_from_dictionary(
     dictionary_len: usize,
-    packed_to_id: &FxHashMap<u32, u32>,
+    barcodes: &CellLookup,
     args: &QueryScopeArgs,
 ) -> Result<QueryScope> {
     let mut selected: Option<FxHashSet<u32>> = None;
@@ -673,11 +654,12 @@ fn load_query_scope_from_dictionary(
             if line.trim() != line || line.chars().any(char::is_whitespace) {
                 bail!("cell scope line {line_no} must contain exactly one barcode");
             }
-            let packed = pack_cell_barcode_16(line)
-                .with_context(|| format!("cell scope line {line_no} has an invalid barcode"))?;
-            let cell = packed_to_id.get(&packed).copied().with_context(|| {
-                format!("cell scope line {line_no}: barcode {line} is not in the archive")
-            })?;
+            let cell = barcodes
+                .find(line)
+                .with_context(|| format!("cell scope line {line_no} has an invalid barcode"))?
+                .with_context(|| {
+                    format!("cell scope line {line_no}: barcode {line} is not in the archive")
+                })?;
             if !ids.insert(cell) {
                 bail!("cell scope contains duplicate barcode {line}");
             }
@@ -708,14 +690,15 @@ fn load_query_scope_from_dictionary(
             {
                 bail!("group scope line {line_no} has invalid surrounding whitespace");
             }
-            let packed = pack_cell_barcode_16(fields[0])
-                .with_context(|| format!("group scope line {line_no} has an invalid barcode"))?;
-            let cell = packed_to_id.get(&packed).copied().with_context(|| {
-                format!(
-                    "group scope line {line_no}: barcode {} is not in the archive",
-                    fields[0]
-                )
-            })?;
+            let cell = barcodes
+                .find(fields[0])
+                .with_context(|| format!("group scope line {line_no} has an invalid barcode"))?
+                .with_context(|| {
+                    format!(
+                        "group scope line {line_no}: barcode {} is not in the archive",
+                        fields[0]
+                    )
+                })?;
             if !ids.insert(cell) {
                 bail!("group scope contains duplicate barcode {}", fields[0]);
             }
@@ -914,25 +897,6 @@ fn uniform_count_schema(id: &'static str) -> std::result::Result<TableSchema, Ou
     .with_semantics(TableSemantics::new(RowSemantics::Set).with_key(["aggregation", "entity"]))
 }
 
-pub(crate) fn unpack_cell_bytes(packed: u32) -> [u8; 16] {
-    let mut packed = packed;
-    let mut barcode = [0_u8; 16];
-    for index in (0..barcode.len()).rev() {
-        barcode[index] = b"ACGT"[(packed & 0b11) as usize];
-        packed >>= 2;
-    }
-    barcode
-}
-
-/// Pack an externally supplied archive cell barcode without allowing the length-erasing
-/// ambiguity of the generic two-bit sequence codec (`A`, `AA`, ..., and 16 `A`s all map to zero).
-pub(crate) fn pack_cell_barcode_16(barcode: &str) -> Result<u32> {
-    if barcode.len() != 16 {
-        bail!("barcode must contain exactly 16 A/C/G/T bases");
-    }
-    umi::pack(barcode.as_bytes()).context("barcode must contain exactly 16 A/C/G/T bases")
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stream_uniform_counts<W, S>(
     writer: W,
@@ -943,7 +907,7 @@ fn stream_uniform_counts<W, S>(
     summary: &S,
     counts: &ScopedCounts,
     scope: &QueryScope,
-    cells: &[u32],
+    cells: &Barcodes,
     emitted_rows: usize,
 ) -> std::result::Result<W, OutputError>
 where
@@ -973,12 +937,10 @@ where
         match scope.aggregation {
             QueryAggregation::Cell => {
                 for (cell, umis) in counts.cells.iter().take(emitted_rows) {
-                    let barcode = unpack_cell_bytes(cells[*cell as usize]);
-                    let barcode = std::str::from_utf8(&barcode)
-                        .expect("packed archive barcode decodes to ASCII");
+                    let barcode = cells.text(*cell);
                     rows.write_row_with(|row| {
                         row.string("cell")?;
-                        row.string(barcode)?;
+                        row.string(&barcode)?;
                         row.uint64(*umis as u64)?;
                         row.null()?;
                         row.null()?;
@@ -1023,7 +985,7 @@ fn write_uniform_count_output<S: Serialize>(
     summary: &S,
     counts: &ScopedCounts,
     scope: &QueryScope,
-    cells: &[u32],
+    cells: &Barcodes,
     emitted_rows: usize,
 ) -> Result<()> {
     let format = output
@@ -1113,14 +1075,14 @@ fn scoped_counts(per_cell: &FxHashMap<u32, FxHashSet<u32>>, scope: &QueryScope) 
 fn scoped_counts_with_cell_order(
     per_cell: &FxHashMap<u32, FxHashSet<u32>>,
     scope: &QueryScope,
-    packed_barcodes: Option<&[u32]>,
+    barcodes: Option<&Barcodes>,
 ) -> ScopedCounts {
     let mut cells: Vec<(u32, usize)> = per_cell
         .iter()
         .filter(|(cell, _)| scope.includes(**cell))
         .map(|(cell, classes)| (*cell, classes.len()))
         .collect();
-    sort_scoped_cell_counts(&mut cells, packed_barcodes);
+    sort_scoped_cell_counts(&mut cells, barcodes);
     let total_umis = cells.iter().map(|(_, count)| count).sum();
     let mut groups = vec![(0usize, 0usize); scope.group_names.len()];
     for (cell, count) in &cells {
@@ -1160,10 +1122,10 @@ fn scoped_counts_unordered(
     }
 }
 
-fn sort_scoped_cell_counts(cells: &mut [(u32, usize)], packed_barcodes: Option<&[u32]>) {
-    match packed_barcodes {
+fn sort_scoped_cell_counts(cells: &mut [(u32, usize)], barcodes: Option<&Barcodes>) {
+    match barcodes {
         Some(barcodes) => cells.sort_unstable_by_key(|(cell, count)| {
-            (std::cmp::Reverse(*count), barcodes[*cell as usize])
+            (std::cmp::Reverse(*count), barcodes.get(*cell))
         }),
         None => cells.sort_unstable_by_key(|(cell, count)| (std::cmp::Reverse(*count), *cell)),
     }
@@ -1338,7 +1300,7 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
         .count();
     let n_junctions = specs.len() - n_regions;
     let metadata = if n_junctions > 0 {
-        read_junction_metadata(la)?
+        la.junction_postings()?
     } else {
         Vec::new()
     };
@@ -1387,7 +1349,6 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
         .filter_map(|(index, tasks)| (!tasks.is_empty()).then_some(index))
         .collect();
     let unique_chunk_decodes = selected.len();
-    let shapes = (n_junctions > 0).then(|| la.shapes()).transpose()?;
 
     struct ChunkBatchHits {
         hits: Vec<(usize, u32)>,
@@ -1395,15 +1356,12 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
         scoped_region_molecules: Vec<(usize, u32)>,
     }
     let chunk_hits: Vec<ChunkBatchHits> = {
-        let (reader, tables) = la.reader_and_tables();
-        let reader = &*reader;
+        let reader = la.chunks(false)?;
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<ChunkBatchHits> {
-                let (compressed, raw_len) =
-                    reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                let molecules = decode_chunk(&raw, &chunks[chunk_index], None, tables)?;
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(chunk_index, &chunks[chunk_index])?;
                 let tasks = &chunk_queries[chunk_index];
                 let region_tasks: Vec<usize> = tasks
                     .iter()
@@ -1444,7 +1402,6 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
                     if wanted_junctions.is_empty() {
                         continue;
                     }
-                    let shapes = shapes.as_ref().unwrap();
                     let mut seen: FxHashSet<usize> = FxHashSet::default();
                     let mut inspect = |position: u32, shape: u32| {
                         for blocks in shapes[shape as usize].blocks.windows(2) {
@@ -1500,7 +1457,7 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
             }
         }
     }
-    let cell_dictionary = la.cells()?.to_vec();
+    let cell_dictionary = la.cells()?.clone();
     let uniform = uniform_output.format.is_some();
     let mut results = Vec::with_capacity(specs.len());
     let mut uniform_counts = Vec::with_capacity(specs.len());
@@ -1508,7 +1465,7 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
         let counts = scoped_counts_with_cell_order(
             &per_query[query_index],
             &scope,
-            uniform.then_some(cell_dictionary.as_slice()),
+            uniform.then_some(&cell_dictionary),
         );
         if uniform {
             uniform_counts.push(counts);
@@ -1537,7 +1494,7 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
                     .iter()
                     .take(limit)
                     .map(|(cell, count)| json!({
-                        "barcode": unpack_cell(&cell_dictionary, *cell),
+                        "barcode": cell_dictionary.name(*cell),
                         "umis": count,
                     }))
                     .collect::<Vec<_>>()),
@@ -1557,7 +1514,7 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
                             .iter()
                             .take(limit)
                             .map(|(cell, count)| json!({
-                                "barcode": unpack_cell(&cell_dictionary, *cell),
+                                "barcode": cell_dictionary.name(*cell),
                                 "umis": count,
                             }))
                             .collect::<Vec<_>>()),
@@ -1786,13 +1743,11 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
                     match scope.aggregation {
                         QueryAggregation::Cell => {
                             for (cell, umis) in counts.cells.iter().take(emitted) {
-                                let barcode = unpack_cell_bytes(cell_dictionary[*cell as usize]);
-                                let barcode = std::str::from_utf8(&barcode)
-                                    .expect("packed archive barcode decodes to ASCII");
+                                let barcode = cell_dictionary.text(*cell);
                                 rows.write_row_with(|row| {
                                     row.string(&query.id)?;
                                     row.string("cell")?;
-                                    row.string(barcode)?;
+                                    row.string(&barcode)?;
                                     row.uint64(*umis as u64)?;
                                     row.null()?;
                                     row.null()?;
@@ -1993,7 +1948,7 @@ fn discovery_molecule_compatible(
 fn discovery_unclaimed(
     molecules: &[MolRec],
     shapes: &[evidence_io::archive::Shape],
-    patterns: Option<&Vec<Vec<PatAlt>>>,
+    patterns: Option<&[Vec<PatAlt>]>,
     annotation: &anno::Annotation,
     anno_of: &[Option<u32>],
     mode: DiscoveryClaimMode,
@@ -2097,88 +2052,7 @@ fn discovery_unclaimed(
 
 type DiscoveryUnclaimed = (u32, u32, u32, bool, u32, Option<u32>);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct JunctionMeta {
-    chrom: u32,
-    donor: u32,
-    acceptor: u32,
-    supporting_children: u64,
-    posts: Vec<u32>,
-}
-
-fn parse_junction_catalogue(raw: &[u8]) -> Result<Vec<(u32, u32, u32)>> {
-    let mut cursor = Cursor::new(raw);
-    let mut rows = Vec::new();
-    let (mut last_chrom, mut last_donor) = (u32::MAX, 0u32);
-    while !cursor.is_empty() {
-        let chrom = u32::try_from(cursor.varint()?).context("junction chromosome exceeds u32")?;
-        if chrom != last_chrom {
-            last_chrom = chrom;
-            last_donor = 0;
-        }
-        let donor_delta =
-            u32::try_from(cursor.varint()?).context("junction donor delta exceeds u32")?;
-        let donor = last_donor
-            .checked_add(donor_delta)
-            .context("junction donor delta overflow")?;
-        last_donor = donor;
-        let intron = u32::try_from(cursor.varint()?).context("junction span exceeds u32")?;
-        let acceptor = donor
-            .checked_add(intron)
-            .context("junction acceptor overflow")?;
-        rows.push((chrom, donor, acceptor));
-    }
-    Ok(rows)
-}
-
-fn parse_junction_postings(raw: &[u8], expected: usize) -> Result<Vec<(u64, Vec<u32>)>> {
-    let mut cursor = Cursor::new(raw);
-    let mut rows = Vec::with_capacity(expected);
-    while !cursor.is_empty() {
-        let support = cursor.varint()?;
-        let n =
-            usize::try_from(cursor.varint()?).context("junction posting count exceeds usize")?;
-        let mut posts = Vec::with_capacity(n);
-        let mut last = 0u32;
-        for _ in 0..n {
-            let delta =
-                u32::try_from(cursor.varint()?).context("junction posting delta exceeds u32")?;
-            last = last
-                .checked_add(delta)
-                .context("junction posting delta overflow")?;
-            posts.push(last);
-        }
-        rows.push((support, posts));
-    }
-    if rows.len() != expected {
-        bail!(
-            "junction catalogue/postings length mismatch: {} coordinates, {} postings",
-            expected,
-            rows.len()
-        );
-    }
-    Ok(rows)
-}
-
-fn read_junction_metadata(la: &mut LazyArchive) -> Result<Vec<JunctionMeta>> {
-    let catalogue = parse_junction_catalogue(&la.reader().read("index.junctions")?)?;
-    let postings = parse_junction_postings(&la.reader().read("index.jpost")?, catalogue.len())?;
-    Ok(catalogue
-        .into_iter()
-        .zip(postings)
-        .map(
-            |((chrom, donor, acceptor), (supporting_children, posts))| JunctionMeta {
-                chrom,
-                donor,
-                acceptor,
-                supporting_children,
-                posts,
-            },
-        )
-        .collect())
-}
-
-fn junction_in_window(row: &JunctionMeta, start: u32, end: u32, either: bool) -> bool {
+fn junction_in_window(row: &JunctionPosting, start: u32, end: u32, either: bool) -> bool {
     let donor = row.donor >= start && row.donor < end;
     let acceptor = row.acceptor >= start && row.acceptor < end;
     if either {
@@ -2223,12 +2097,11 @@ fn load_junction_annotation(
 fn junction_counts_many(
     la: &mut LazyArchive,
     chunks: &[crate::archivecmd::ChunkInfo],
-    rows: &[JunctionMeta],
+    rows: &[JunctionPosting],
 ) -> Result<Vec<FxHashMap<u32, FxHashSet<u32>>>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let shapes = la.shapes()?;
     let wanted: FxHashMap<(u32, u32), usize> = rows
         .iter()
         .enumerate()
@@ -2245,14 +2118,12 @@ fn junction_counts_many(
     }
 
     let hits: Vec<Vec<(usize, u32)>> = {
-        let (reader, tables) = la.reader_and_tables();
-        let reader = &*reader;
+        let reader = la.chunks(false)?;
         posts
             .par_iter()
             .map(|post| {
-                let (compressed, raw_len) = reader.read_compressed_at(&format!("c{post}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                let molecules = decode_chunk(&raw, &chunks[*post as usize], None, tables)?;
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(*post as usize, &chunks[*post as usize])?;
                 let mut chunk_hits = Vec::new();
                 for molecule in &molecules {
                     let mut seen: FxHashSet<usize> = FxHashSet::default();
@@ -2302,7 +2173,7 @@ struct JunctionSetRequest {
     donor: u32,
     acceptor: u32,
     side: u8,
-    metadata: Option<JunctionMeta>,
+    metadata: Option<JunctionPosting>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2355,9 +2226,9 @@ fn prepare_junction_set(
     includes: &[String],
     excludes: &[String],
     chrom_names: &[String],
-    metadata: &[JunctionMeta],
+    metadata: &[JunctionPosting],
 ) -> Result<Vec<JunctionSetRequest>> {
-    let metadata_of: FxHashMap<(u32, u32, u32), &JunctionMeta> = metadata
+    let metadata_of: FxHashMap<(u32, u32, u32), &JunctionPosting> = metadata
         .iter()
         .map(|row| ((row.chrom, row.donor, row.acceptor), row))
         .collect();
@@ -2398,7 +2269,6 @@ fn junction_set_class_masks(
     chunks: &[crate::archivecmd::ChunkInfo],
     requests: &[JunctionSetRequest],
 ) -> Result<(FxHashMap<u32, u8>, usize, usize)> {
-    let shapes = la.shapes()?;
     let mut chunk_wanted: Vec<FxHashMap<(u32, u32), u8>> =
         (0..chunks.len()).map(|_| FxHashMap::default()).collect();
     let mut independent_chunk_decodes = 0usize;
@@ -2429,15 +2299,12 @@ fn junction_set_class_masks(
         .collect();
 
     let hits: Vec<Vec<(u32, u8)>> = {
-        let (reader, tables) = la.reader_and_tables();
-        let reader = &*reader;
+        let reader = la.chunks(false)?;
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<(u32, u8)>> {
-                let (compressed, raw_len) =
-                    reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                let molecules = decode_chunk(&raw, &chunks[chunk_index], None, tables)?;
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(chunk_index, &chunks[chunk_index])?;
                 let wanted = &chunk_wanted[chunk_index];
                 let mut chunk_hits = Vec::new();
                 for molecule in &molecules {
@@ -2503,7 +2370,7 @@ fn run_junction_set(
     if uniform_output.format.is_some() {
         scope.ensure_resolved_mapping_digest()?;
     }
-    let metadata = read_junction_metadata(la)?;
+    let metadata = la.junction_postings()?;
     let requests = prepare_junction_set(includes, excludes, chrom_names, &metadata)?;
     let (class_masks, unique_chunk_decodes, independent_chunk_decodes) =
         junction_set_class_masks(la, chunks, &requests)?;
@@ -2515,13 +2382,10 @@ fn run_junction_set(
         }
     }
     let mut cells: Vec<(u32, JunctionSetCounts)> = per_cell.into_iter().collect();
-    let dictionary = la.cells()?.to_vec();
+    let dictionary = la.cells()?.clone();
     if uniform_output.format.is_some() {
         cells.sort_unstable_by_key(|(cell, counts)| {
-            (
-                std::cmp::Reverse(counts.total()),
-                dictionary[*cell as usize],
-            )
+            (std::cmp::Reverse(counts.total()), dictionary.get(*cell))
         });
     } else {
         cells.sort_unstable_by_key(|(cell, counts)| (std::cmp::Reverse(counts.total()), *cell));
@@ -2736,10 +2600,8 @@ fn run_junction_set(
                 match scope.aggregation {
                     QueryAggregation::Cell => {
                         for (cell, counts) in cells.iter().take(limit) {
-                            let barcode = unpack_cell_bytes(dictionary[*cell as usize]);
-                            let barcode = std::str::from_utf8(&barcode)
-                                .expect("packed archive barcode decodes to ASCII");
-                            emit("cell", barcode, counts, None, None)?;
+                            let barcode = dictionary.text(*cell);
+                            emit("cell", &barcode, counts, None, None)?;
                         }
                     }
                     QueryAggregation::Group => {
@@ -2780,7 +2642,7 @@ fn run_junction_set(
                 for (cell, counts) in cells.iter().take(limit) {
                     println!(
                         "{}\t{}\t{}\t{}\t{}\t{}",
-                        unpack_cell(&dictionary, *cell),
+                        dictionary.name(*cell),
                         counts.include_only,
                         counts.exclude_only,
                         counts.both,
@@ -2857,7 +2719,7 @@ fn run_junction_set(
                             let mut row = counts.json();
                             row.as_object_mut()
                                 .unwrap()
-                                .insert("barcode".into(), json!(unpack_cell(&dictionary, *cell)));
+                                .insert("barcode".into(), json!(dictionary.name(*cell)));
                             row
                         })
                         .collect::<Vec<_>>()),
@@ -2906,7 +2768,7 @@ fn run_junction_set(
                 for (cell, counts) in cells.iter().take(limit) {
                     println!(
                         "  {}\t{}\t{}\t{}\t{}",
-                        unpack_cell(&dictionary, *cell),
+                        dictionary.name(*cell),
                         counts.include_only,
                         counts.exclude_only,
                         counts.both,
@@ -3013,7 +2875,7 @@ fn discover_event_keys(
     chrom_id: u32,
     start: u32,
     end: u32,
-    metadata: &[JunctionMeta],
+    metadata: &[JunctionPosting],
     requested: &[EventTypeArg],
     min_support: u64,
     max_events: usize,
@@ -3028,7 +2890,7 @@ fn discover_event_keys(
         bail!("--max-events must not exceed {MAX_PACKED_EVENTS}");
     }
     let types = selected_event_types(requested);
-    let mut rows: Vec<&JunctionMeta> = metadata
+    let mut rows: Vec<&JunctionPosting> = metadata
         .iter()
         .filter(|row| {
             row.chrom == chrom_id
@@ -3154,7 +3016,7 @@ type EventComponentTargets = FxHashMap<(u32, u32), Vec<(u32, u8)>>;
 fn prepare_event_definitions(
     keys: &[EventKey],
     chrom_names: &[String],
-    metadata: &[JunctionMeta],
+    metadata: &[JunctionPosting],
 ) -> Result<Vec<EventDefinition>> {
     let metadata_of: FxHashMap<(u32, u32, u32), usize> = metadata
         .iter()
@@ -3225,10 +3087,9 @@ fn reduce_sorted_packed_hits(hits: Vec<u64>) -> Vec<u64> {
 fn event_packed_hits(
     la: &mut LazyArchive,
     chunks: &[crate::archivecmd::ChunkInfo],
-    metadata: &[JunctionMeta],
+    metadata: &[JunctionPosting],
     events: &[EventDefinition],
 ) -> Result<(Vec<u64>, usize, usize)> {
-    let shapes = la.shapes()?;
     let mut chunk_wanted: Vec<EventComponentTargets> =
         (0..chunks.len()).map(|_| FxHashMap::default()).collect();
     let mut independent_chunk_decodes = 0usize;
@@ -3269,15 +3130,12 @@ fn event_packed_hits(
         .collect();
 
     let chunk_hits: Vec<Vec<u64>> = {
-        let (reader, tables) = la.reader_and_tables();
-        let reader = &*reader;
+        let reader = la.chunks(false)?;
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<u64>> {
-                let (compressed, raw_len) =
-                    reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                let molecules = decode_chunk(&raw, &chunks[chunk_index], None, tables)?;
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(chunk_index, &chunks[chunk_index])?;
                 let wanted = &chunk_wanted[chunk_index];
                 let mut hits = Vec::new();
                 for molecule in &molecules {
@@ -3365,7 +3223,7 @@ where
 fn reduce_event_results_with_order<F>(
     class_masks: Vec<Vec<(u32, u8)>>,
     scope: &QueryScope,
-    packed_barcodes: Option<&[u32]>,
+    barcodes: Option<&Barcodes>,
     mut cell_of: F,
 ) -> Result<Vec<EventResult>>
 where
@@ -3382,9 +3240,9 @@ where
                 }
             }
             let mut cells: Vec<(u32, JunctionSetCounts)> = per_cell.into_iter().collect();
-            match packed_barcodes {
+            match barcodes {
                 Some(barcodes) => cells.sort_unstable_by_key(|(cell, counts)| {
-                    (std::cmp::Reverse(counts.total()), barcodes[*cell as usize])
+                    (std::cmp::Reverse(counts.total()), barcodes.get(*cell))
                 }),
                 None => cells.sort_unstable_by_key(|(cell, counts)| {
                     (std::cmp::Reverse(counts.total()), *cell)
@@ -3413,11 +3271,9 @@ fn reduce_event_results(
     la: &mut LazyArchive,
     class_masks: Vec<Vec<(u32, u8)>>,
     scope: &QueryScope,
-    packed_barcodes: Option<&[u32]>,
+    barcodes: Option<&Barcodes>,
 ) -> Result<Vec<EventResult>> {
-    reduce_event_results_with_order(class_masks, scope, packed_barcodes, |class| {
-        la.cell_of(class)
-    })
+    reduce_event_results_with_order(class_masks, scope, barcodes, |class| la.cell_of(class))
 }
 
 fn reduce_packed_event_results_with<F>(
@@ -3592,7 +3448,7 @@ fn event_annotation_tsv(
 fn event_component_json(
     event: &EventDefinition,
     component: &EventComponent,
-    metadata: &[JunctionMeta],
+    metadata: &[JunctionPosting],
 ) -> serde_json::Value {
     let mut value = json!({
         "locus": format!("{}:{}-{}", event.key.chrom, component.donor, component.acceptor),
@@ -3612,10 +3468,10 @@ fn event_component_json(
 fn event_json(
     event: &EventDefinition,
     result: &EventResult,
-    metadata: &[JunctionMeta],
+    metadata: &[JunctionPosting],
     annotation: Option<&EventAnnotationIndex<'_>>,
     scope: &QueryScope,
-    dictionary: &[u32],
+    dictionary: &Barcodes,
     top: usize,
 ) -> serde_json::Value {
     let limit = if top == 0 {
@@ -3652,7 +3508,7 @@ fn event_json(
                         let mut row = counts.json();
                         row.as_object_mut()
                             .unwrap()
-                            .insert("barcode".into(), json!(unpack_cell(dictionary, *cell)));
+                            .insert("barcode".into(), json!(dictionary.name(*cell)));
                         row
                     })
                     .collect::<Vec<_>>()),
@@ -3720,7 +3576,7 @@ fn run_events(
     if uniform_output.format.is_some() {
         scope.ensure_resolved_mapping_digest()?;
     }
-    let metadata = read_junction_metadata(la)?;
+    let metadata = la.junction_postings()?;
     let keys = discover_event_keys(
         &chrom,
         chrom_id,
@@ -3734,13 +3590,13 @@ fn run_events(
     let events = prepare_event_definitions(&keys, chrom_names, &metadata)?;
     let (packed_hits, unique_chunk_decodes, independent_chunk_decodes) =
         event_packed_hits(la, chunks, &metadata, &events)?;
-    let dictionary = la.cells()?.to_vec();
+    let dictionary = la.cells()?.clone();
     let results = match scope.aggregation {
         QueryAggregation::Cell => reduce_event_results(
             la,
             packed_hits_by_event(packed_hits, events.len()),
             &scope,
-            uniform_output.format.map(|_| dictionary.as_slice()),
+            uniform_output.format.map(|_| &dictionary),
         )?,
         QueryAggregation::Group | QueryAggregation::Bulk => {
             reduce_packed_event_results(la, &packed_hits, events.len(), &scope)?
@@ -4082,10 +3938,8 @@ fn run_events(
                                 top.min(result.cells.len())
                             };
                             for (cell, counts) in result.cells.iter().take(limit) {
-                                let barcode = unpack_cell_bytes(dictionary[*cell as usize]);
-                                let barcode = std::str::from_utf8(&barcode)
-                                    .expect("packed archive barcode decodes to ASCII");
-                                emit(&event_id, "cell", barcode, counts, None, None)?;
+                                let barcode = dictionary.text(*cell);
+                                emit(&event_id, "cell", &barcode, counts, None, None)?;
                             }
                         }
                         QueryAggregation::Group => {
@@ -4174,7 +4028,7 @@ fn run_events(
                     for (cell, counts) in result.cells.iter().take(limit) {
                         emit(
                             "cell",
-                            &unpack_cell(&dictionary, *cell),
+                            &dictionary.name(*cell),
                             counts,
                             usize::from(counts.total() > 0),
                             1,
@@ -4335,7 +4189,7 @@ fn reduce_graph_paths(
     la: &mut LazyArchive,
     chunks: &[crate::archivecmd::ChunkInfo],
     chrom_id: u32,
-    selected_metadata: &[&JunctionMeta],
+    selected_metadata: &[&JunctionPosting],
     scope: &QueryScope,
     max_paths: usize,
 ) -> Result<GraphPathReduction> {
@@ -4365,17 +4219,13 @@ fn reduce_graph_paths(
         }
     }
     let selected_chunks: Vec<usize> = selected_chunks.into_iter().collect();
-    let shapes = la.shapes()?;
     let chunk_hits: Vec<Vec<GraphPathHit>> = {
-        let (reader, tables) = la.reader_and_tables();
-        let reader = &*reader;
+        let reader = la.chunks(false)?;
         selected_chunks
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<GraphPathHit>> {
-                let (compressed, raw_len) =
-                    reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                let molecules = decode_chunk(&raw, &chunks[chunk_index], None, tables)?;
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(chunk_index, &chunks[chunk_index])?;
                 let mut hits = Vec::new();
                 for molecule in molecules {
                     let mut junctions = Vec::new();
@@ -4520,8 +4370,8 @@ fn run_splice_graph(
         .position(|name| name == &chrom)
         .map(|index| index as u32)
         .with_context(|| format!("unknown chromosome {chrom}"))?;
-    let metadata = read_junction_metadata(la)?;
-    let selected_metadata: Vec<&JunctionMeta> = metadata
+    let metadata = la.junction_postings()?;
+    let selected_metadata: Vec<&JunctionPosting> = metadata
         .iter()
         .filter(|row| {
             row.chrom == chrom_id
@@ -6504,7 +6354,6 @@ pub fn run(args: Args) -> Result<()> {
             if tracking && end.saturating_sub(start) > 5_000_000 {
                 bail!("--plot/--export-prefix support windows up to 5 Mb");
             }
-            let shapes = if tracking { Some(la.shapes()?) } else { None };
             let wlen = (end - start) as usize;
             let mut covdiff = [vec![0i64; wlen + 1], vec![0i64; wlen + 1]];
             let mut jcount: [FxHashMap<(u32, u32), u64>; 2] =
@@ -6520,22 +6369,17 @@ pub fn run(args: Args) -> Result<()> {
                 .map(|(i, _)| i)
                 .collect();
             // Fused parallel pread + decompress + decode per selected chunk.
-            let decoded: Vec<Vec<crate::rows::MolRec>> = {
-                let (reader, tables) = la.reader_and_tables();
-                let reader = &*reader;
+            let decoded: Vec<ChunkRecords> = {
+                let reader = la.chunks(false)?;
                 selected
                     .par_iter()
-                    .map(|&i| {
-                        let (c, raw_len) = reader.read_compressed_at(&format!("c{i}"))?;
-                        let raw = evidence_io::format::decompress(&c, raw_len)?;
-                        decode_chunk(&raw, &chunks[i], None, tables)
-                    })
+                    .map(|&i| reader.read(i, &chunks[i]))
                     .collect::<Result<_>>()?
             };
             la.prefetch_coc(
                 decoded
                     .iter()
-                    .flatten()
+                    .flat_map(|chunk| &chunk.mols)
                     .filter(|m| {
                         let anchor_hit = m.anchor() >= start && m.anchor() < end;
                         anchor_hit || (tracking && scope.active)
@@ -6545,7 +6389,7 @@ pub fn run(args: Args) -> Result<()> {
             let mut per_cell: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
             let mut n_mols = 0u64;
             let n_chunks = selected.len() as u64;
-            for mols in &decoded {
+            for ChunkRecords { mols, shapes, .. } in &decoded {
                 for m in mols {
                     let a = m.anchor();
                     let anchor_hit = a >= start && a < end;
@@ -6563,7 +6407,6 @@ pub fn run(args: Args) -> Result<()> {
                             .insert(m.umi_class);
                     }
                     if tracking && in_scope {
-                        let shapes = shapes.as_ref().unwrap();
                         let si = m.strand_rev as usize;
                         // Molecule coverage: union of the unique reps' aligned blocks.
                         let mut ivs: Vec<(u32, u32)> = Vec::new();
@@ -6714,7 +6557,7 @@ pub fn run(args: Args) -> Result<()> {
                     QueryAggregation::Cell => {
                         println!("barcode\tumis");
                         for (cell, umis) in counts.cells.iter().take(legacy_limit) {
-                            println!("{}\t{umis}", unpack_cell(dict, *cell));
+                            println!("{}\t{umis}", dict.name(*cell));
                         }
                     }
                     QueryAggregation::Group => {
@@ -6767,7 +6610,7 @@ pub fn run(args: Args) -> Result<()> {
                                 .iter()
                                 .take(legacy_limit)
                                 .map(|(cell, umis)| json!({
-                                    "barcode": unpack_cell(dict, *cell),
+                                    "barcode": dict.name(*cell),
                                     "umis": umis,
                                 }))
                                 .collect::<Vec<_>>()),
@@ -6817,7 +6660,7 @@ pub fn run(args: Args) -> Result<()> {
                 match scope.aggregation {
                     QueryAggregation::Cell => {
                         for (cell, umis) in counts.cells.iter().take(legacy_limit) {
-                            println!("  {}\t{}", unpack_cell(dict, *cell), umis);
+                            println!("  {}\t{}", dict.name(*cell), umis);
                         }
                     }
                     QueryAggregation::Group => {
@@ -6869,30 +6712,26 @@ pub fn run(args: Args) -> Result<()> {
                 None => None,
                 _ => bail!("--strand must be + or -"),
             };
-            let shapes = la.shapes()?;
             // (3' coordinate, strand, cell, class) for deduped molecules in the window.
             let mut pts: Vec<(u32, bool, u32, u32)> = Vec::new();
-            for (i, c) in chunks.iter().enumerate() {
-                if c.chrom != cid || c.bin_start >= end {
-                    continue;
+            let first_anchor = start.saturating_sub(2_000);
+            let selected: Vec<usize> = (0..chunks.len())
+                .filter(|&i| region_selects_chunk(&chunks[i], cid, first_anchor, end))
+                .collect();
+            la.scan(&chunks, &selected, |la, _, ChunkRecords { mols, shapes, .. }| {
+                let inside: Vec<(u32, bool, u32)> = mols
+                    .iter()
+                    .filter(|m| (first_anchor..end).contains(&m.anchor()))
+                    .filter(|m| want_rev.is_none_or(|reverse| m.strand_rev == reverse))
+                    .map(|m| (three_prime(m, &shapes), m.strand_rev, m.umi_class))
+                    .filter(|(tp, _, _)| (start..end).contains(tp))
+                    .collect();
+                la.prefetch_coc(inside.iter().map(|&(_, _, class)| class))?;
+                for (tp, reverse, class) in inside {
+                    pts.push((tp, reverse, la.cell_of(class)?, class));
                 }
-                let raw = la.reader().read(&format!("c{i}"))?;
-                for m in decode_chunk(&raw, c, None, &la.rans_tables)? {
-                    let a = m.anchor();
-                    if a < start.saturating_sub(2_000) || a >= end {
-                        continue;
-                    }
-                    if let Some(wr) = want_rev {
-                        if m.strand_rev != wr {
-                            continue;
-                        }
-                    }
-                    let tp = three_prime(&m, &shapes);
-                    if tp >= start && tp < end {
-                        pts.push((tp, m.strand_rev, la.cell_of(m.umi_class)?, m.umi_class));
-                    }
-                }
-            }
+                Ok(())
+            })?;
             let sites = call_sites(
                 &mut pts,
                 site_gap,
@@ -7285,15 +7124,10 @@ pub fn run(args: Args) -> Result<()> {
                 "discovery annotation",
                 uniform_output.format.is_some(),
             )?;
-            let shapes = la.shapes()?;
-            let patterns = if matches!(
+            let alternatives = matches!(
                 claim_mode,
                 DiscoveryClaimMode::Compatible | DiscoveryClaimMode::ResidualSites
-            ) {
-                Some(la.patterns()?)
-            } else {
-                None
-            };
+            );
             let anno_of: Vec<Option<u32>> = chrom_names
                 .iter()
                 .map(|n| anno.chrom_ids.get(n).copied())
@@ -7378,35 +7212,31 @@ pub fn run(args: Args) -> Result<()> {
                     buf.clear();
                 };
             let mut last_chrom = u32::MAX;
-            // Pair sparse access units to overlap decode/classification, but process dense units
-            // alone: the molecule cap is the memory guard, independent of thread count.
-            const MAX_BATCH_MOLECULES: u64 = 500_000;
+            // Decode and classify several chunks at once. The molecule cap is the memory guard,
+            // independent of thread count.
+            const MAX_BATCH_MOLECULES: u64 = 4_000_000;
             let mut first = 0usize;
             while first < chunks.len() {
                 let mut end = first + 1;
-                if end < chunks.len()
-                    && chunks[first].n_mols as u64 + chunks[end].n_mols as u64
-                        <= MAX_BATCH_MOLECULES
+                let mut molecules = chunks[first].n_mols as u64;
+                while end < chunks.len()
+                    && molecules + chunks[end].n_mols as u64 <= MAX_BATCH_MOLECULES
                 {
+                    molecules += chunks[end].n_mols as u64;
                     end += 1;
                 }
                 let batch = &chunks[first..end];
                 let unclaimed: Vec<Vec<DiscoveryUnclaimed>> = {
-                    let (reader, tables) = la.reader_and_tables();
-                    let reader = &*reader;
+                    let reader = la.chunks(alternatives)?;
                     batch
                         .par_iter()
                         .enumerate()
                         .map(|(j, info)| {
-                            let i = first + j;
-                            let (compressed, raw_len) =
-                                reader.read_compressed_at(&format!("c{i}"))?;
-                            let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                            let molecules = decode_chunk(&raw, info, None, tables)?;
+                            let chunk = reader.read(first + j, info)?;
                             Ok(discovery_unclaimed(
-                                &molecules,
-                                &shapes,
-                                patterns.as_deref(),
+                                &chunk.mols,
+                                &chunk.shapes,
+                                alternatives.then_some(chunk.patterns.as_slice()),
                                 &anno,
                                 &anno_of,
                                 claim_mode,
@@ -7665,7 +7495,7 @@ pub fn run(args: Args) -> Result<()> {
                     QueryAggregation::Cell => {
                         println!("barcode\tumis");
                         for (cell, umis) in counts.cells.iter().take(legacy_limit) {
-                            println!("{}\t{umis}", unpack_cell(dict, *cell));
+                            println!("{}\t{umis}", dict.name(*cell));
                         }
                     }
                     QueryAggregation::Group => {
@@ -7718,7 +7548,7 @@ pub fn run(args: Args) -> Result<()> {
                                 .iter()
                                 .take(legacy_limit)
                                 .map(|(cell, umis)| json!({
-                                    "barcode": unpack_cell(dict, *cell),
+                                    "barcode": dict.name(*cell),
                                     "umis": umis,
                                 }))
                                 .collect::<Vec<_>>()),
@@ -7768,7 +7598,7 @@ pub fn run(args: Args) -> Result<()> {
                 match scope.aggregation {
                     QueryAggregation::Cell => {
                         for (cell, umis) in counts.cells.iter().take(legacy_limit) {
-                            println!("  {}\t{}", unpack_cell(dict, *cell), umis);
+                            println!("  {}\t{}", dict.name(*cell), umis);
                         }
                     }
                     QueryAggregation::Group => {
@@ -7798,8 +7628,8 @@ pub fn run(args: Args) -> Result<()> {
             }
             let (chrom, start, end) = parse_locus(&locus)?;
             let cid = chrom_id(&chrom)?;
-            let metadata = read_junction_metadata(&mut la)?;
-            let mut selected: Vec<JunctionMeta> = metadata
+            let metadata = la.junction_postings()?;
+            let mut selected: Vec<JunctionPosting> = metadata
                 .into_iter()
                 .filter(|row| {
                     row.chrom == cid
@@ -7848,7 +7678,7 @@ pub fn run(args: Args) -> Result<()> {
             };
             let cell_dictionary =
                 if decode_cells && (json_output || uniform_output.format.is_some()) {
-                    Some(la.cells()?.to_vec())
+                    Some(la.cells()?.clone())
                 } else {
                     None
                 };
@@ -8019,7 +7849,7 @@ pub fn run(args: Args) -> Result<()> {
                     )?;
                     if decode_cells {
                         let dictionary = cell_dictionary
-                            .as_deref()
+                            .as_ref()
                             .expect("uniform cell rows loaded the archive dictionary");
                         bundle.write_table(
                             "counts",
@@ -8032,15 +7862,12 @@ pub fn run(args: Args) -> Result<()> {
                                     match scope.aggregation {
                                         QueryAggregation::Cell => {
                                             for (cell, umis) in &counts.cells {
-                                                let barcode =
-                                                    unpack_cell_bytes(dictionary[*cell as usize]);
-                                                let barcode = std::str::from_utf8(&barcode)
-                                                    .expect("packed barcode is ASCII");
+                                                let barcode = dictionary.text(*cell);
                                                 rows.write_row_with(|row| {
                                                     row.uint64(junction.donor as u64)?;
                                                     row.uint64(junction.acceptor as u64)?;
                                                     row.string("cell")?;
-                                                    row.string(barcode)?;
+                                                    row.string(&barcode)?;
                                                     row.uint64(*umis as u64)?;
                                                     row.null()?;
                                                     row.null()?;
@@ -8180,7 +8007,7 @@ pub fn run(args: Args) -> Result<()> {
                                             .cells
                                             .into_iter()
                                             .map(|(cell, umis)| json!({
-                                                "barcode": unpack_cell(dictionary, cell),
+                                                "barcode": dictionary.name(cell),
                                                 "umis": umis,
                                             }))
                                             .collect::<Vec<_>>()),
@@ -8303,47 +8130,9 @@ pub fn junction_counts(
     donor: u32,
     acceptor: u32,
 ) -> Result<Option<JunctionCountResult>> {
-    let cat = la.reader().read("index.junctions")?;
-    let mut c = Cursor::new(&cat);
-    let mut jid = 0u32;
-    let mut found: Option<u32> = None;
-    let (mut lch, mut ld) = (u32::MAX, 0u32);
-    while !c.is_empty() {
-        let ch = c.varint()? as u32;
-        if ch != lch {
-            lch = ch;
-            ld = 0;
-        }
-        let dn = ld + c.varint()? as u32;
-        ld = dn;
-        let ac = dn + c.varint()? as u32;
-        if ch == cid && dn == donor && ac == acceptor {
-            found = Some(jid);
-            break;
-        }
-        jid += 1;
-    }
-    let Some(jid) = found else { return Ok(None) };
-    let jp = la.reader().read("index.jpost")?;
-    let mut pc = Cursor::new(&jp);
-    let mut posts: Vec<u32> = Vec::new();
-    let mut total_support = 0u64;
-    for k in 0..=jid {
-        let support = pc.varint()?;
-        if k == jid {
-            total_support = support;
-        }
-        let n = pc.varint()? as usize;
-        let mut last = 0u32;
-        let mut cur = Vec::with_capacity(n);
-        for _ in 0..n {
-            last += pc.varint()? as u32;
-            cur.push(last);
-        }
-        if k == jid {
-            posts = cur;
-        }
-    }
+    let Some((total_support, posts)) = la.junction_posting((cid, donor, acceptor))? else {
+        return Ok(None);
+    };
     junction_counts_routed(la, chunks, cid, donor, acceptor, total_support, &posts).map(Some)
 }
 
@@ -8402,18 +8191,18 @@ pub(crate) fn junction_counts_routed_with_shape_route(
             chunks[bad as usize].chrom
         );
     }
-    let shapes = shape_route.is_none().then(|| la.shapes()).transpose()?;
     // Fused parallel pread + decompress + decode + junction-scan; only the per-cell aggregation
     // (which touches the coc cache) stays serial.
     let hits: Vec<Vec<u32>> = {
-        let (reader, tables) = la.reader_and_tables();
-        let reader = &*reader;
+        let reader = match shape_route {
+            Some(_) => la.chunks_by_shape_id()?,
+            None => la.chunks(false)?,
+        };
         posts
         .par_iter()
         .map(|i| {
-            let (c2, raw_len) = reader.read_compressed_at(&format!("c{i}"))?;
-            let raw = evidence_io::format::decompress(&c2, raw_len)?;
-            let mols = decode_chunk(&raw, &chunks[*i as usize], None, tables)?;
+            let ChunkRecords { mols, shapes, .. } =
+                reader.read(*i as usize, &chunks[*i as usize])?;
             let mut classes = Vec::new();
             for m in &mols {
                 let mut hit = false;
@@ -8427,7 +8216,7 @@ pub(crate) fn junction_counts_routed_with_shape_route(
                                 route.matches(*shape, *pos, donor, acceptor)?
                             }
                             None => {
-                                let shape = shapes.as_ref().unwrap().get(*shape as usize)
+                                let shape = shapes.get(*shape as usize)
                                     .with_context(|| format!("molecule references missing shape {shape}"))?;
                                 has_junction(shape, *pos, donor, acceptor)?
                             }
@@ -8446,7 +8235,7 @@ pub(crate) fn junction_counts_routed_with_shape_route(
                             route.matches(*shape, *pos, donor, acceptor)?
                         }
                         None => {
-                            let shape = shapes.as_ref().unwrap().get(*shape as usize)
+                            let shape = shapes.get(*shape as usize)
                                 .with_context(|| format!("multimapper references missing shape {shape}"))?;
                             has_junction(shape, *pos, donor, acceptor)?
                         }
@@ -8719,7 +8508,7 @@ struct CohortSampleWork {
     archive_data: LazyArchive,
     chunks: Vec<crate::archivecmd::ChunkInfo>,
     chrom_names: Vec<String>,
-    metadata: Vec<JunctionMeta>,
+    metadata: Vec<JunctionPosting>,
     catalogue: BTreeSet<EventKey>,
     scope: QueryScope,
     archive_bytes: u64,
@@ -8857,7 +8646,7 @@ fn run_cohort_events(
             .position(|name| name == &chrom)
             .map(|index| index as u32)
             .with_context(|| format!("cohort sample {id} lacks chromosome {chrom}"))?;
-        let metadata = read_junction_metadata(&mut archive_data)?;
+        let metadata = archive_data.junction_postings()?;
         let catalogue: BTreeSet<EventKey> = discover_event_keys(
             &chrom,
             chrom_id,
@@ -9669,7 +9458,7 @@ struct CohortGraphSampleWork {
     archive_data: LazyArchive,
     chunks: Vec<crate::archivecmd::ChunkInfo>,
     chrom_id: u32,
-    metadata: Vec<JunctionMeta>,
+    metadata: Vec<JunctionPosting>,
     qualifying_edges: BTreeSet<(u32, u32)>,
     scope: QueryScope,
 }
@@ -9800,7 +9589,7 @@ fn run_cohort_splice_graph(
             .position(|name| name == &chrom)
             .map(|index| index as u32)
             .with_context(|| format!("graph sample {} lacks chromosome {chrom}", row.sample))?;
-        let metadata = read_junction_metadata(&mut archive_data)?;
+        let metadata = archive_data.junction_postings()?;
         let qualifying_edges = metadata
             .iter()
             .filter(|junction| {
@@ -9855,7 +9644,7 @@ fn run_cohort_splice_graph(
     let mut union_paths = BTreeSet::new();
     let mut sample_results = Vec::with_capacity(work.len());
     for mut sample in work {
-        let selected_metadata: Vec<&JunctionMeta> = sample
+        let selected_metadata: Vec<&JunctionPosting> = sample
             .metadata
             .iter()
             .filter(|junction| {
@@ -10900,7 +10689,7 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
             archive_posting_chunks: Option<usize>,
             total_umis: usize,
             cells: Vec<(u32, usize)>,
-            dictionary: Vec<u32>,
+            dictionary: Barcodes,
         }
 
         let t0 = std::time::Instant::now();
@@ -10927,7 +10716,7 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
                         archive_posting_chunks: None,
                         total_umis: 0,
                         cells: Vec::new(),
-                        dictionary: Vec::new(),
+                        dictionary: Barcodes::new(Vec::new(), None),
                     });
                 };
                 let Some((support, posting_chunks, per_cell)) =
@@ -10942,16 +10731,16 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
                         archive_posting_chunks: None,
                         total_umis: 0,
                         cells: Vec::new(),
-                        dictionary: Vec::new(),
+                        dictionary: Barcodes::new(Vec::new(), None),
                     });
                 };
-                let dictionary = archive.cells()?.to_vec();
+                let dictionary = archive.cells()?.clone();
                 let mut cells: Vec<(u32, usize)> = per_cell
                     .iter()
                     .map(|(&cell, classes)| (cell, classes.len()))
                     .collect();
                 cells.sort_unstable_by_key(|(cell, umis)| {
-                    (std::cmp::Reverse(*umis), dictionary[*cell as usize])
+                    (std::cmp::Reverse(*umis), dictionary.get(*cell))
                 });
                 Ok(ArchiveResult {
                     path: path.clone(),
@@ -11120,13 +10909,11 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
                     for (rank, (cell, umis)) in
                         result.cells.iter().take(emitted(result)).enumerate()
                     {
-                        let barcode = unpack_cell_bytes(result.dictionary[*cell as usize]);
-                        let barcode = std::str::from_utf8(&barcode)
-                            .expect("packed archive barcode decodes to ASCII");
+                        let barcode = result.dictionary.text(*cell);
                         rows.write_row_with(|row| {
                             row.uint64(archive_index as u64)?;
                             row.uint64(rank as u64)?;
-                            row.string(barcode)?;
+                            row.string(&barcode)?;
                             row.uint64(*umis as u64)?;
                             Ok(())
                         })?;
@@ -11173,7 +10960,7 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
                     let tops: Vec<String> = cells
                         .iter()
                         .take(args.top)
-                        .map(|(c2, n)| format!("{}:{}", unpack_cell(dict, *c2), n))
+                        .map(|(c2, n)| format!("{}:{}", dict.name(*c2), n))
                         .collect();
                     Ok((
                         format!(
@@ -11260,10 +11047,6 @@ fn has_junction(
         }
     }
     Ok(false)
-}
-
-fn unpack_cell(cells: &[u32], id: u32) -> String {
-    String::from_utf8(umi::unpack(cells[id as usize], 16)).unwrap_or_default()
 }
 
 /// One called 3'-site: cluster extent, usage, per-group counts, the modal cleavage position, and
@@ -11353,21 +11136,14 @@ fn load_groups(
     la: &mut LazyArchive,
     path: &std::path::Path,
 ) -> Result<(Vec<String>, FxHashMap<u32, u32>)> {
-    let cells_dict = la.cells()?.to_vec();
-    let mut packed_to_id: FxHashMap<u32, u32> = FxHashMap::default();
-    for (i, p2) in cells_dict.iter().enumerate() {
-        packed_to_id.insert(*p2, i as u32);
-    }
+    let cells = la.cells()?.lookup()?;
     let mut group_names: Vec<String> = Vec::new();
     let mut cell_group: FxHashMap<u32, u32> = FxHashMap::default();
     for line in std::fs::read_to_string(path)?.lines() {
         let Some((bc, grp)) = line.trim().split_once('\t') else {
             continue;
         };
-        let Some(pk) = umi::pack(bc.as_bytes()) else {
-            continue;
-        };
-        let Some(&cid) = packed_to_id.get(&pk) else {
+        let Ok(Some(cid)) = cells.find(bc) else {
             continue;
         };
         let gi = match group_names.iter().position(|g| g == grp) {
@@ -11557,16 +11333,15 @@ fn apa_test(
         );
     }
     // Pass over chunks: grouped molecules' (tp, cell, class) into overlapping gene buckets.
-    let shapes = la.shapes()?;
     let mut pts_of: FxHashMap<u32, Vec<(u32, bool, u32, u32)>> = FxHashMap::default();
-    for (i, c) in chunks.iter().enumerate() {
-        let wins = &per_chrom[c.chrom as usize];
-        if wins.is_empty() {
-            continue;
-        }
-        let mh = &maxhi[c.chrom as usize];
-        let raw = la.reader().read(&format!("c{i}"))?;
-        for m in decode_chunk(&raw, c, None, &la.rans_tables)? {
+    let selected: Vec<usize> = (0..chunks.len())
+        .filter(|&i| !per_chrom[chunks[i].chrom as usize].is_empty())
+        .collect();
+    la.scan(chunks, &selected, |la, i, ChunkRecords { mols, shapes, .. }| {
+        let wins = &per_chrom[chunks[i].chrom as usize];
+        let mh = &maxhi[chunks[i].chrom as usize];
+        la.prefetch_coc(mols.iter().map(|m| m.umi_class))?;
+        for m in mols {
             let cell = la.cell_of(m.umi_class)?;
             if !cell_group.contains_key(&cell) {
                 continue;
@@ -11588,7 +11363,8 @@ fn apa_test(
                 }
             }
         }
-    }
+        Ok(())
+    })?;
     // Per gene: call sites (with sequence when supplied), test.
     struct Row {
         gene: u32,
@@ -11968,58 +11744,13 @@ fn export_igv(
 #[cfg(test)]
 mod junction_listing_tests {
     use super::*;
-    use evidence_io::archive::put_varint;
-
-    #[test]
-    fn external_cell_barcodes_must_have_the_archive_width() {
-        assert_eq!(
-            pack_cell_barcode_16("AAAAAAAAAAAAAAAA").unwrap(),
-            umi::pack(b"AAAAAAAAAAAAAAAA").unwrap()
-        );
-        for ambiguous_prefix in ["A", "AA", "AAAAAAAAAAAAAAA"] {
-            assert!(pack_cell_barcode_16(ambiguous_prefix).is_err());
-        }
-        assert!(pack_cell_barcode_16("AAAAAAAAAAAAAAAN").is_err());
-    }
-
-    fn catalogue_fixture() -> Vec<u8> {
-        let mut raw = Vec::new();
-        // chr0:100-200, chr0:150-250, chr1:10-20.
-        for value in [0, 100, 100, 0, 50, 100, 1, 10, 10] {
-            put_varint(&mut raw, value);
-        }
-        raw
-    }
-
-    fn postings_fixture() -> Vec<u8> {
-        let mut raw = Vec::new();
-        // support, n_chunks, delta-coded chunks.
-        for value in [4, 2, 1, 2, 8, 1, 2, 3, 0] {
-            put_varint(&mut raw, value);
-        }
-        raw
-    }
-
-    #[test]
-    fn decodes_coordinate_and_posting_delta_streams() {
-        assert_eq!(
-            parse_junction_catalogue(&catalogue_fixture()).unwrap(),
-            vec![(0, 100, 200), (0, 150, 250), (1, 10, 20)]
-        );
-        assert_eq!(
-            parse_junction_postings(&postings_fixture(), 3).unwrap(),
-            vec![(4, vec![1, 3]), (8, vec![2]), (3, vec![])]
-        );
-        assert!(parse_junction_postings(&postings_fixture(), 2).is_err());
-    }
+    use evidence_io::umi;
 
     #[test]
     fn uniform_top_selection_uses_visible_barcode_ties_without_ordering_the_table() {
-        let cell_dictionary = vec![
-            umi::pack(b"TTTTTTTTTTTTTTTT").unwrap(),
-            umi::pack(b"AAAAAAAAAAAAAAAA").unwrap(),
-            umi::pack(b"CCCCCCCCCCCCCCCC").unwrap(),
-        ];
+        let packed = [b"TTTTTTTTTTTTTTTT", b"AAAAAAAAAAAAAAAA", b"CCCCCCCCCCCCCCCC"];
+        let packed = packed.map(|barcode| umi::pack(barcode).unwrap());
+        let cell_dictionary = Barcodes::new(packed.to_vec(), None);
         let mut counts = ScopedCounts {
             // Historical selection used archive cell id as its secondary key.
             cells: vec![(0, 7), (1, 7), (2, 7)],
@@ -12195,7 +11926,7 @@ mod junction_listing_tests {
 
     #[test]
     fn interval_semantics_are_half_open_and_explicit() {
-        let row = JunctionMeta {
+        let row = JunctionPosting {
             chrom: 0,
             donor: 100,
             acceptor: 200,
@@ -12253,7 +11984,7 @@ mod junction_listing_tests {
     #[test]
     fn junction_set_rejects_duplicates_and_represents_absence() {
         let chroms = vec!["chr1".to_owned()];
-        let metadata = vec![JunctionMeta {
+        let metadata = vec![JunctionPosting {
             chrom: 0,
             donor: 100,
             acceptor: 200,
@@ -12288,7 +12019,7 @@ mod junction_listing_tests {
 
     #[test]
     fn event_catalogue_discovers_all_coordinate_defined_types() {
-        let row = |donor, acceptor| JunctionMeta {
+        let row = |donor, acceptor| JunctionPosting {
             chrom: 0,
             donor,
             acceptor,
@@ -12317,21 +12048,21 @@ mod junction_listing_tests {
     #[test]
     fn event_catalogue_limit_is_a_hard_failure() {
         let metadata = vec![
-            JunctionMeta {
+            JunctionPosting {
                 chrom: 0,
                 donor: 100,
                 acceptor: 200,
                 supporting_children: 5,
                 posts: vec![],
             },
-            JunctionMeta {
+            JunctionPosting {
                 chrom: 0,
                 donor: 100,
                 acceptor: 300,
                 supporting_children: 5,
                 posts: vec![],
             },
-            JunctionMeta {
+            JunctionPosting {
                 chrom: 0,
                 donor: 100,
                 acceptor: 400,
@@ -12428,9 +12159,10 @@ mod junction_listing_tests {
         assert_eq!(packed[0].totals.both, 1);
 
         let event = test_event_definition(true);
+        let no_barcodes = Barcodes::new(Vec::new(), None);
         assert_eq!(
-            event_json(&event, &packed[0], &[], None, &scope, &[], 20),
-            event_json(&event, &reference[0], &[], None, &scope, &[], 20),
+            event_json(&event, &packed[0], &[], None, &scope, &no_barcodes, 20),
+            event_json(&event, &reference[0], &[], None, &scope, &no_barcodes, 20),
         );
 
         let bulk_scope = QueryScope {
@@ -12458,8 +12190,8 @@ mod junction_listing_tests {
         );
         assert!(bulk_packed[0].cells.is_empty());
         assert_eq!(
-            event_json(&event, &bulk_packed[0], &[], None, &bulk_scope, &[], 20,),
-            event_json(&event, &bulk_reference[0], &[], None, &bulk_scope, &[], 20,),
+            event_json(&event, &bulk_packed[0], &[], None, &bulk_scope, &no_barcodes, 20,),
+            event_json(&event, &bulk_reference[0], &[], None, &bulk_scope, &no_barcodes, 20,),
         );
     }
 

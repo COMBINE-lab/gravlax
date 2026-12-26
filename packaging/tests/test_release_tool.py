@@ -184,6 +184,23 @@ gravlax-output = { version = "=0.1.0", path = "crates/gravlax-output" }
             release_tool.dry_run("0.1.0", check_history=True)
         clean.assert_called_once_with()
 
+    def test_crates_are_built_only_against_published_versions_of_the_same_sources(self):
+        for name, directory in release_tool.CRATE_DIRECTORIES.items():
+            manifest = (ROOT / directory / "Cargo.toml").read_text()
+            self.assertIn(f'name = "{name}"', manifest)
+        for changed, expected in ((False, "publish"), (True, "package")):
+            commands = []
+            with (
+                mock.patch.object(release_tool, "_crate_version_exists", return_value=True),
+                mock.patch.object(release_tool, "_changed_since_release", return_value=changed),
+                mock.patch.object(release_tool, "_run", side_effect=commands.append),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                release_tool.package_dry_runs()
+            verbs = {command[-1]: command[1] for command in commands}
+            self.assertEqual(verbs["gravlax-evidence-io"], "publish")
+            self.assertEqual(verbs["gravlax"], expected)
+
     def test_registry_propagation_is_polled_and_bounded(self):
         with mock.patch.object(
             release_tool, "_crate_version_exists", side_effect=[False, False, True]

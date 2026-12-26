@@ -1030,11 +1030,11 @@ steps:
     assert_eq!(
         comparison["output_schema_ids"],
         serde_json::json!([
-            "gravlax.annotation.compare.v1",
+            "gravlax.annotation.compare.v2",
             "gravlax.annotation.compare.count-deltas.v1",
-            "gravlax.annotation.compare.class-transitions.v1",
+            "gravlax.annotation.compare.class-transitions.v2",
             "gravlax.annotation.compare.contributing-causes.v1",
-            "gravlax.annotation.compare.witnesses.v1"
+            "gravlax.annotation.compare.witnesses.v2"
         ])
     );
     assert_eq!(
@@ -1716,6 +1716,7 @@ steps:
     barcodes: barcodes
     velocity: true
     solo_strand: reverse
+    umi_filter: best-gene
     out_dir: results/replay
     uniform_report:
       format: json
@@ -1828,6 +1829,9 @@ steps:
     assert!(replay_args
         .windows(2)
         .any(|pair| pair[0] == "--report-output"));
+    assert!(replay_args
+        .windows(2)
+        .any(|pair| pair[0] == "--umi-filter" && pair[1] == "best-gene"));
 }
 
 #[test]
@@ -2100,6 +2104,13 @@ steps:
             .len(),
         2
     );
+    // The counting rule is part of the resolved command even if the plan leaves it out, so results
+    // of a version with another default are not taken for current ones.
+    assert!(resolved["steps"][2]["args"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .any(|pair| pair[0] == "--umi-filter" && pair[1] == "starsolo"));
 
     success(
         aie()

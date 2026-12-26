@@ -1,8 +1,11 @@
 //! Optional root-bound routes over retained evidence. Routes only prune chunks;
 //! ordinary source records still determine every predicate and count.
-use crate::rows::{Extracted, MolRec, PatAlt, SAME_SHAPE};
+use crate::extract::MoleculeStore;
+use crate::rows::SAME_SHAPE;
+use crate::shapes::ChunkRecords;
 use anyhow::{bail, Context, Result};
-use evidence_io::archive::Shape;
+use evidence_io::chain::Geometry;
+use evidence_io::pattern::Scratch;
 use evidence_io::{archive::put_varint, format::Cursor};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,77 +25,44 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn build(x: &Extracted, counts: impl Iterator<Item = u32>) -> Result<Self> {
+    pub(crate) fn build(store: &MoleculeStore) -> Result<Self> {
         let mut index = Self {
             bases: Vec::new(),
-            chroms: x.chrom_names.len() as u32,
+            chroms: store.chrom_names.len() as u32,
             posts: BTreeMap::new(),
         };
-        let (mut offset, mut next, mut total) = (0usize, 0u32, 0usize);
-        for (chunk, count) in counts.enumerate() {
-            let chunk = u32::try_from(chunk)?;
-            index.bases.push(next);
-            let end = offset
-                .checked_add(count as usize)
-                .context("access-index record count overflow")?;
-            for molecule in x
-                .mols
-                .get(offset..end)
-                .context("access-index chunk exceeds source records")?
-            {
-                if molecule.umi_class == next {
-                    next += 1;
-                } else if molecule.umi_class < index.bases[chunk as usize] {
-                    index.add([0, 0, molecule.umi_class, 0, 0], chunk, &mut total)?;
+        let mut total = 0usize;
+        let (mut scratch, mut blocks) = (Scratch::default(), Vec::new());
+        for (id, chunk) in store.chunks.iter().enumerate() {
+            let id = u32::try_from(id)?;
+            let (base, chrom) = (chunk.head.class_base, chunk.head.chrom);
+            index.bases.push(base);
+            store.visit(chunk, |m| {
+                if m.class < base {
+                    index.add([0, 0, m.class, 0, 0], id, &mut total)?;
                 }
-                for chain in &molecule.chains {
-                    for &(pos, shape) in &chain.reps {
+                for e in &m.chains {
+                    for (pos, len) in std::iter::once((e.pos, e.len)).chain(e.second) {
+                        store.chains.blocks(Geometry { pos, chain: e.chain, len }, &mut blocks)?;
                         for mode in 0..3 {
-                            index.placement(
-                                &x.shapes,
-                                mode,
-                                molecule.chrom,
-                                pos,
-                                shape,
-                                chunk,
-                                &mut total,
-                            )?;
+                            index.placement(mode, chrom, &blocks, id, &mut total)?;
                         }
                     }
                 }
-                for &(pos, shape, pattern, _) in &molecule.mms {
-                    index.placement(&x.shapes, 1, molecule.chrom, pos, shape, chunk, &mut total)?;
-                    for alt in x
-                        .patterns
-                        .get(pattern as usize)
-                        .context("access-index missing pattern")?
-                    {
-                        let pos = i64::from(pos)
-                            .checked_add(alt.offset)
-                            .and_then(|v| u32::try_from(v).ok())
-                            .context("access-index alternative coordinate overflow")?;
-                        index.placement(
-                            &x.shapes,
-                            2,
-                            alt.chrom,
-                            pos,
-                            if alt.shape == SAME_SHAPE {
-                                shape
-                            } else {
-                                alt.shape
-                            },
-                            chunk,
-                            &mut total,
-                        )?;
+                for s in &m.signatures {
+                    store.chains.blocks(s.at, &mut blocks)?;
+                    for mode in 1..3 {
+                        index.placement(mode, chrom, &blocks, id, &mut total)?;
+                    }
+                    for other in store.patterns.get(s.pattern)? {
+                        other.place(m.reverse, s.at, &store.chains, &mut scratch, &mut blocks)?;
+                        index.placement(2, other.chrom, &blocks, id, &mut total)?;
                     }
                 }
-            }
-            offset = end;
+                Ok(())
+            })?;
         }
-        if offset != x.mols.len() || next != x.n_classes {
-            bail!("access-index class introduction or chunk count mismatch");
-        }
-        index.bases.push(next);
+        index.bases.push(store.n_classes);
         Ok(index)
     }
 
@@ -108,29 +78,18 @@ impl Index {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Routes of one placement, given as absolute aligned blocks.
     fn placement(
         &mut self,
-        shapes: &[Shape],
         mode: u32,
         chrom: u32,
-        pos: u32,
-        shape: u32,
+        blocks: &[(u32, u32)],
         chunk: u32,
         total: &mut usize,
     ) -> Result<()> {
-        let shape = shapes
-            .get(shape as usize)
-            .context("access-index missing shape")?;
         let mut previous = None;
-        for &(offset, len) in &shape.blocks {
-            let start = pos
-                .checked_add(offset)
-                .context("access-index coordinate overflow")?;
-            let end = start
-                .checked_add(len)
-                .context("access-index coordinate overflow")?;
-            if len == 0 || previous.is_some_and(|p| p > start) {
+        for &(start, end) in blocks {
+            if end <= start || previous.is_some_and(|p| p > start) {
                 bail!("access-index malformed aligned blocks");
             }
             for tile in start / TILE..=(end - 1) / TILE {
@@ -146,14 +105,7 @@ impl Index {
 
     /// Reconstruct one chunk's routes during full semantic inspection. Only this
     /// chunk's routes are materialized; the caller compares the total at the end.
-    pub fn verify_chunk(
-        &self,
-        chunk: u32,
-        base: u32,
-        molecules: &[MolRec],
-        shapes: &[Shape],
-        patterns: &[Vec<PatAlt>],
-    ) -> Result<usize> {
+    pub fn verify_chunk(&self, chunk: u32, base: u32, records: &ChunkRecords) -> Result<usize> {
         if self.bases.get(chunk as usize) != Some(&base) {
             bail!("access-index class base differs from source chunk");
         }
@@ -162,41 +114,40 @@ impl Index {
             chroms: self.chroms,
             posts: BTreeMap::new(),
         };
+        let mut blocks = Vec::new();
+        let mut place = |pos: u32, shape: u32| -> Result<Vec<(u32, u32)>> {
+            let shape = records.shapes.get(shape as usize).context("access-index missing shape")?;
+            blocks.clear();
+            for &(offset, len) in &shape.blocks {
+                let start = pos.checked_add(offset).context("access-index coordinate overflow")?;
+                let end = start.checked_add(len).context("access-index coordinate overflow")?;
+                blocks.push((start, end));
+            }
+            Ok(blocks.clone())
+        };
         let mut total = 0;
-        for m in molecules {
+        for m in &records.mols {
             if m.umi_class < base {
                 expected.add([0, 0, m.umi_class, 0, 0], chunk, &mut total)?;
             }
             for chain in &m.chains {
                 for &(pos, shape) in &chain.reps {
                     for mode in 0..3 {
-                        expected.placement(shapes, mode, m.chrom, pos, shape, chunk, &mut total)?;
+                        expected.placement(mode, m.chrom, &place(pos, shape)?, chunk, &mut total)?;
                     }
                 }
             }
             for &(pos, shape, pattern, _) in &m.mms {
-                expected.placement(shapes, 1, m.chrom, pos, shape, chunk, &mut total)?;
-                for alt in patterns
-                    .get(pattern as usize)
-                    .context("missing access-index pattern")?
-                {
-                    let apos = i64::from(pos)
+                expected.placement(1, m.chrom, &place(pos, shape)?, chunk, &mut total)?;
+                let pattern = records.patterns.get(pattern as usize);
+                for alt in pattern.context("missing access-index pattern")? {
+                    let start = i64::from(pos)
                         .checked_add(alt.offset)
                         .and_then(|p| u32::try_from(p).ok())
                         .context("alternative coordinate overflow")?;
-                    expected.placement(
-                        shapes,
-                        2,
-                        alt.chrom,
-                        apos,
-                        if alt.shape == SAME_SHAPE {
-                            shape
-                        } else {
-                            alt.shape
-                        },
-                        chunk,
-                        &mut total,
-                    )?;
+                    let shape = if alt.shape == SAME_SHAPE { shape } else { alt.shape };
+                    let blocks = place(start, shape)?;
+                    expected.placement(2, alt.chrom, &blocks, chunk, &mut total)?;
                 }
             }
         }
@@ -384,10 +335,12 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rows::{MolChain, MolRec, PatAlt};
+    use crate::rows::{Extracted, MolChain, MolRec, PatAlt};
     use evidence_io::archive::Shape;
     use smallvec::smallvec;
+    use std::sync::Arc;
 
+    /// Four records, one per chunk.
     fn fixture() -> Extracted {
         let mol = |class, pos| MolRec {
             cell: 0,
@@ -400,11 +353,11 @@ mod tests {
             }],
             mms: smallvec![],
         };
-        let mut mm = mol(2, 900);
+        let mut mm = mol(2, 210_000);
         mm.chains.clear();
-        mm.mms.push((900, 0, 0, 1));
+        mm.mms.push((210_000, 0, 0, 1));
         Extracted {
-            mols: vec![mol(0, 100), mol(0, 70000), mol(1, 140000), mm],
+            mols: vec![mol(0, 100), mol(0, 70_000), mol(1, 140_000), mm],
             cells: vec![0],
             cell_names: None,
             edges: vec![],
@@ -416,18 +369,22 @@ mod tests {
             }],
             patterns: vec![vec![PatAlt {
                 chrom: 1,
-                offset: 1000000,
+                offset: 1_000_000,
                 strand_flip: false,
                 shape: SAME_SHAPE,
             }]],
         }
     }
 
+    fn index() -> Index {
+        let store = MoleculeStore::from_extracted(&fixture(), None, 50_000, 0).unwrap();
+        assert_eq!(store.chunks.len(), 4);
+        Index::build(&store).unwrap()
+    }
+
     #[test]
     fn sparse_repeats_and_births_route_exact_classes() {
-        let x = fixture();
-        let index = Index::build(&x, [1, 1, 1, 1].into_iter()).unwrap();
-        let raw = index.encode();
+        let raw = index().encode();
         let index = Index::decode(&raw, 4, 3, 2).unwrap();
         assert_eq!(index.class_chunks([0].into_iter()).unwrap(), vec![0, 1]);
         assert_eq!(index.class_chunks([1, 2].into_iter()).unwrap(), vec![2, 3]);
@@ -437,21 +394,20 @@ mod tests {
 
     #[test]
     fn interval_and_alternative_junction_routes_preserve_scope() {
-        let index = Index::build(&fixture(), [1, 1, 1, 1].into_iter()).unwrap();
+        let index = index();
         assert_eq!(index.geometry_chunks(false, 0, 0, 70001, 70002), vec![1]);
-        assert_eq!(index.geometry_chunks(true, 2, 1, 1000910, 1001000), vec![3]);
+        assert_eq!(index.geometry_chunks(true, 2, 1, 1_210_010, 1_210_100), vec![3]);
         assert!(index
-            .geometry_chunks(true, 0, 1, 1000910, 1001000)
+            .geometry_chunks(true, 0, 1, 1_210_010, 1_210_100)
             .is_empty());
-        assert_eq!(index.geometry_chunks(true, 1, 0, 910, 1000), vec![3]);
-        assert!(index.geometry_chunks(true, 2, 0, 910, 1000).is_empty());
+        assert_eq!(index.geometry_chunks(true, 1, 0, 210_010, 210_100), vec![3]);
+        assert_eq!(index.geometry_chunks(true, 2, 0, 210_010, 210_100), vec![3]);
+        assert!(index.geometry_chunks(true, 0, 0, 210_010, 210_100).is_empty());
     }
 
     #[test]
     fn malformed_and_truncated_indexes_fail_closed() {
-        let raw = Index::build(&fixture(), [1, 1, 1, 1].into_iter())
-            .unwrap()
-            .encode();
+        let raw = index().encode();
         for end in 0..raw.len() {
             assert!(Index::decode(&raw[..end], 4, 3, 2).is_err());
         }
@@ -464,35 +420,52 @@ mod tests {
 
     #[test]
     fn semantic_verification_detects_omissions_and_extras() {
-        let x = fixture();
-        let mut index = Index::build(&x, [1,1,1,1].into_iter()).unwrap();
-        index.validate_bases([0,1,1,2].into_iter()).unwrap();
-        assert!(index.validate_bases([0,0,1,2].into_iter()).is_err());
+        let mut x = fixture();
+        // Archives list the anchor among the alternatives.
+        x.patterns[0].push(PatAlt { chrom: 0, offset: 0, strand_flip: false, shape: SAME_SHAPE });
+        let (shapes, patterns) = (Arc::new(x.shapes), Arc::new(x.patterns));
+        let chunks: Vec<ChunkRecords> = x
+            .mols
+            .iter()
+            .map(|m| ChunkRecords {
+                mols: vec![m.clone()],
+                shapes: shapes.clone(),
+                patterns: patterns.clone(),
+            })
+            .collect();
+        let mut index = index();
+        index.validate_bases([0, 1, 1, 2].into_iter()).unwrap();
+        assert!(index.validate_bases([0, 0, 1, 2].into_iter()).is_err());
         let verify = |index: &Index| -> Result<usize> {
-            [0,1,1,2].into_iter().enumerate().map(|(i,base)|
-                index.verify_chunk(i as u32,base,&x.mols[i..i+1],&x.shapes,&x.patterns)).sum()
+            let bases = [0, 1, 1, 2].into_iter().zip(&chunks).enumerate();
+            bases.map(|(i, (base, chunk))| index.verify_chunk(i as u32, base, chunk)).sum()
         };
         assert_eq!(verify(&index).unwrap(), index.posting_count());
         let key = *index.posts.keys().next().unwrap();
         let saved = index.posts.remove(&key).unwrap();
         assert!(verify(&index).is_err());
         index.posts.insert(key, saved);
-        index.posts.insert([1,0,0,60000,0],vec![0]);
-        assert_ne!(verify(&index).unwrap(),index.posting_count());
+        index.posts.insert([1, 0, 0, 60000, 0], vec![0]);
+        assert_ne!(verify(&index).unwrap(), index.posting_count());
     }
 
     #[test]
     fn supplemental_routes_reconstruct_full_index_union() {
-        let full=Index::build(&fixture(),[1,1,1,1].into_iter()).unwrap();
-        let mut base=Index::build(&fixture(),[1,1,1,1].into_iter()).unwrap();
+        let full = index();
+        let mut base = index();
         assert!(full.supplement_to(&base).unwrap().is_none());
-        let key=*base.posts.keys().find(|k|k[0]==1).unwrap();
+        let key = *base.posts.keys().find(|k| k[0] == 1).unwrap();
         base.posts.remove(&key);
-        let raw=full.supplement_to(&base).unwrap().unwrap();
-        let extra=Index::decode(&raw,4,3,2).unwrap();
-        for (key,posts) in extra.posts {let row=base.posts.entry(key).or_default();row.extend(posts);row.sort_unstable();row.dedup();}
-        assert_eq!(base.encode(),full.encode());
-        base.posts.insert([1,0,0,60000,0],vec![0]);
+        let raw = full.supplement_to(&base).unwrap().unwrap();
+        let extra = Index::decode(&raw, 4, 3, 2).unwrap();
+        for (key, posts) in extra.posts {
+            let row = base.posts.entry(key).or_default();
+            row.extend(posts);
+            row.sort_unstable();
+            row.dedup();
+        }
+        assert_eq!(base.encode(), full.encode());
+        base.posts.insert([1, 0, 0, 60000, 0], vec![0]);
         assert!(full.supplement_to(&base).is_err());
     }
 }

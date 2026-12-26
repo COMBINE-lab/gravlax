@@ -8,6 +8,7 @@ use crate::projectcmd::{
     ensure_project_directory, find_project, find_project_from, resolve_project_output,
     validate_resource_id, ProjectAnnotationIdentity, ProjectContext, ResourceKind,
 };
+use crate::rows::UmiFilter;
 use anno::intent::{
     AnnotationIdentity, FeatureKind, IdentifierQuery, IntentResolver, MatchBasis, Strand,
 };
@@ -420,6 +421,8 @@ pub enum PlanStep {
         gene_key: ComparisonGeneKey,
         #[serde(default)]
         solo_strand: SoloStrand,
+        #[serde(default)]
+        umi_filter: UmiFilter,
         #[serde(default = "default_max_molecule_witnesses")]
         max_molecule_witnesses: usize,
         #[serde(default = "default_max_row_transitions_per_molecule")]
@@ -643,6 +646,8 @@ pub enum PlanStep {
         velocity: bool,
         #[serde(default)]
         solo_strand: SoloStrand,
+        #[serde(default)]
+        umi_filter: UmiFilter,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uniform_report: Option<UniformOutput>,
     },
@@ -2538,6 +2543,7 @@ fn compile_step(step: &PlanStep, resolver: &mut Resolver<'_>) -> Result<Resolved
             annotation_b,
             gene_key,
             solo_strand,
+            umi_filter,
             max_molecule_witnesses,
             max_row_transitions_per_molecule,
             allow_identical,
@@ -2632,6 +2638,8 @@ fn compile_step(step: &PlanStep, resolver: &mut Resolver<'_>) -> Result<Resolved
                 comparison_gene_key_arg(*gene_key).to_owned(),
                 "--solo-strand".to_owned(),
                 solo_strand_arg(*solo_strand).to_owned(),
+                "--umi-filter".to_owned(),
+                umi_filter.name().to_owned(),
                 "--max-molecule-witnesses".to_owned(),
                 max_molecule_witnesses.to_string(),
                 "--max-row-transitions-per-molecule".to_owned(),
@@ -3437,6 +3445,7 @@ fn compile_step(step: &PlanStep, resolver: &mut Resolver<'_>) -> Result<Resolved
             locus_gap,
             velocity,
             solo_strand,
+            umi_filter,
             uniform_report,
             ..
         } => {
@@ -3466,6 +3475,8 @@ fn compile_step(step: &PlanStep, resolver: &mut Resolver<'_>) -> Result<Resolved
                 locus_gap.to_string(),
                 "--solo-strand".to_owned(),
                 solo_strand_arg(*solo_strand).to_owned(),
+                "--umi-filter".to_owned(),
+                umi_filter.name().to_owned(),
             ]);
             if *velocity {
                 args.push("--velocity".to_owned());
@@ -3880,13 +3891,13 @@ fn output_schema_ids(step: &PlanStep) -> Vec<String> {
         PlanStep::CompareAnnotations { format, table, .. } => match (format, table) {
             (OutputFormat::Tsv, Some(table)) => one(annotation_comparison_table_schema(*table)),
             (OutputFormat::Json, None) => vec![
-                "gravlax.annotation.compare.v1".to_owned(),
+                "gravlax.annotation.compare.v2".to_owned(),
                 "gravlax.annotation.compare.count-deltas.v1".to_owned(),
-                "gravlax.annotation.compare.class-transitions.v1".to_owned(),
+                "gravlax.annotation.compare.class-transitions.v2".to_owned(),
                 "gravlax.annotation.compare.contributing-causes.v1".to_owned(),
-                "gravlax.annotation.compare.witnesses.v1".to_owned(),
+                "gravlax.annotation.compare.witnesses.v2".to_owned(),
             ],
-            _ => one("gravlax.annotation.compare.v1"),
+            _ => one("gravlax.annotation.compare.v2"),
         },
         PlanStep::QueryTranscriptEcs {
             format,
@@ -4057,12 +4068,12 @@ fn annotation_comparison_table_schema(table: AnnotationComparisonTable) -> &'sta
     match table {
         AnnotationComparisonTable::CountDeltas => "gravlax.annotation.compare.count-deltas.v1",
         AnnotationComparisonTable::ClassTransitions => {
-            "gravlax.annotation.compare.class-transitions.v1"
+            "gravlax.annotation.compare.class-transitions.v2"
         }
         AnnotationComparisonTable::ContributingCauses => {
             "gravlax.annotation.compare.contributing-causes.v1"
         }
-        AnnotationComparisonTable::Witnesses => "gravlax.annotation.compare.witnesses.v1",
+        AnnotationComparisonTable::Witnesses => "gravlax.annotation.compare.witnesses.v2",
     }
 }
 

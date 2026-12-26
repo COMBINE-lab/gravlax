@@ -5,7 +5,9 @@
 //! measurements; the paired biological sample is the only inferential unit.
 
 use crate::apastats;
-use crate::archivecmd::{decode_chunk, read_chunk_index, LazyArchive};
+use crate::archivecmd::{read_chunk_index, LazyArchive};
+use crate::barcodes::CellKey;
+use crate::shapes::ChunkRecords;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use flate2::bufread::MultiGzDecoder;
@@ -607,12 +609,7 @@ fn load_group_map(
     shuffle_seed: Option<u64>,
     capture_identity: bool,
 ) -> Result<GroupMapLoad> {
-    let packed_cells = archive.cells()?.to_vec();
-    let packed_to_id: FxHashMap<u32, u32> = packed_cells
-        .iter()
-        .enumerate()
-        .map(|(index, &packed)| (packed, index as u32))
-        .collect();
+    let cells = archive.cells()?.lookup()?;
     let mut seen = BTreeSet::new();
     let mut assignments = Vec::new();
     let mut absent = [0usize; 2];
@@ -630,21 +627,21 @@ fn load_group_map(
         let Some(group) = contrast.iter().position(|value| value == fields[1]) else {
             continue;
         };
-        let packed = crate::querycmd::pack_cell_barcode_16(fields[0]).with_context(|| {
+        let cell = cells.find(fields[0]).with_context(|| {
             format!(
                 "invalid barcode on {} line {}",
                 path.display(),
                 line_index + 1
             )
         })?;
-        if !seen.insert(packed) {
+        if !seen.insert(CellKey::new(fields[0])) {
             bail!(
                 "duplicate primary-group barcode on {} line {}",
                 path.display(),
                 line_index + 1
             );
         }
-        if let Some(&cell) = packed_to_id.get(&packed) {
+        if let Some(cell) = cell {
             assignments.push((cell, group as u8));
         } else {
             absent[group] += 1;
@@ -718,7 +715,6 @@ fn reduce_sample(
             row.sample
         );
     }
-    let shapes = archive.shapes()?;
     let (group_of, selected_cells, absent_design_cells, groups_identity) = load_group_map(
         &mut archive,
         &row.groups,
@@ -747,28 +743,24 @@ fn reduce_sample(
         let mut records = Vec::new();
         for first in (chromosome_first..chromosome_last).step_by(CHUNK_BATCH) {
             let last = (first + CHUNK_BATCH).min(chromosome_last);
-            let decoded = {
-                let (reader, tables) = archive.reader_and_tables();
+            let decoded: Vec<ChunkRecords> = {
+                let reader = archive.chunks(false)?;
                 (first..last)
                     .into_par_iter()
-                    .map(|chunk_index| -> Result<Vec<crate::rows::MolRec>> {
-                        let (compressed, raw_len) =
-                            reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                        let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                        decode_chunk(&raw, &chunks[chunk_index], None, tables)
-                    })
-                    .collect::<Result<Vec<_>>>()?
+                    .map(|index| reader.read(index, &chunks[index]))
+                    .collect::<Result<_>>()?
             };
             archive.prefetch_coc(
                 decoded
                     .iter()
-                    .flat_map(|molecules| molecules.iter().map(|m| m.umi_class)),
+                    .flat_map(|chunk| chunk.mols.iter().map(|m| m.umi_class)),
             )?;
             let classified = decoded
                 .into_par_iter()
                 .enumerate()
                 .map(
-                    |(offset, molecules)| -> Result<(Vec<EndpointRecord>, usize, usize)> {
+                    |(offset, records)| -> Result<(Vec<EndpointRecord>, usize, usize)> {
+                        let ChunkRecords { mols: molecules, shapes, .. } = records;
                         let chunk = &chunks[first + offset];
                         let Some(windows) = chrom_windows[chunk.chrom as usize].as_deref() else {
                             return Ok((Vec::new(), 0, 0));

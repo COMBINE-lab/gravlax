@@ -106,6 +106,11 @@ steps:
     out_dir: results/counts-v49
 ```
 
+A `replay-rows` step can also set `velocity`, `solo_strand`, and `umi_filter`,
+which work like the [options of the command](/gravlax/cli/replay-rows/#options).
+`umi_filter` can also be set for a `compare-annotations` step. Gravlax 0.2 counted
+by the rule that `umi_filter: best-gene` now selects.
+
 Each step delegates to an existing `aie` operation. The plan layer resolves
 names, paths, output ownership, and exact argument lists; it does not contain a
 second implementation of replay or query logic.

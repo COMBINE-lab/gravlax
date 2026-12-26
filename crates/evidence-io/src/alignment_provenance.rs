@@ -315,16 +315,18 @@ impl AlignmentProvenanceManifest {
             }
             _ => false,
         };
-        let valid_umi_classes = match self.ingest.umi_classes.as_str() {
-            "global-cell-umi-equivalence-with-1mm-edges-v1" => true,
-            s if s.starts_with("cell-hybrid-v1:") && s.len() > "cell-hybrid-v1:".len() => true,
-            _ => false,
-        };
+        let umi_classes = self.ingest.umi_classes.as_str();
+        let valid_umi_classes = umi_classes == "global-cell-umi-equivalence-with-1mm-edges-v1"
+            || ["cell-hybrid-v1:", "cell-hybrid-v2:"]
+                .iter()
+                .any(|name| umi_classes.strip_prefix(name).is_some_and(|scope| !scope.is_empty()));
         if self.ingest.program != "aie"
             || self.ingest.version.is_empty()
             || self.ingest.chunk_bp == 0
-            || self.ingest.molecule_chunk_streams != 10
-            || self.ingest.molecule_codec != "rans2"
+            || !matches!(
+                (self.ingest.molecule_codec.as_str(), self.ingest.molecule_chunk_streams),
+                ("rans2", 10) | ("context-rans-v3", 2)
+            )
             || !valid_barcode_mode
             || !valid_umi_classes
             || !matches!(self.ingest.unique_chain_reduction.as_str(),

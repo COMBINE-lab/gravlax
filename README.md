@@ -13,12 +13,12 @@ The artifact of a single-cell RNA-seq experiment that gets stored, shared, and r
 
 The alternative, keeping raw reads or alignments, preserves everything but is rarely exercised. FASTQ and BAM files for a single experiment occupy tens of gigabytes and a cohort occupies terabytes, so they move to cold storage and are reprocessed only when someone can afford to. Most of what they contain (sequences, base qualities, read names) is never read by the procedures that produce counts. Those procedures consume *relations* among molecules: which reads share splice geometry, which share a placement, which cell they belong to, and whether two UMIs are equal or one mismatch apart.
 
-Gravlax stores exactly those relations, and nothing else, in an archive that is typically 30 to 50 times smaller than FASTQ and 9 to 13 times smaller than tag-preserving CRAM, at 11 to 18 bits per read. Every annotation-dependent decision (gene assignment, UMI collapse, transcript compatibility) is deferred until the archive is read. The archive can be kept beside the matrix indefinitely and re-read whenever the annotation, the question, or the cohort changes.
+Gravlax stores exactly those relations, and nothing else, in an archive that is typically 43 to 69 times smaller than FASTQ and 12 to 18 times smaller than tag-preserving CRAM, at 8 to 13 bits per read. Every annotation-dependent decision (gene assignment, UMI collapse, transcript compatibility) is deferred until the archive is read. The archive can be kept beside the matrix indefinitely and re-read whenever the annotation, the question, or the cohort changes.
 
 ## What it does
 
 1. **Align once, without an annotation.** Reads are aligned to the genome and barcodes are corrected once. Gravlax extracts molecular evidence from those alignments into a `.aie` archive without consulting a gene model.
-2. **Replay any annotation.** Supplying a GTF at read time reproduces Gene, GeneFull, and Velocyto-style count matrices for that annotation. Replay takes seconds: 34 to 82 times faster than an annotation-aware STARsolo run at the same thread budget, and within 0.22 to 0.45% of UMI mass of it.
+2. **Replay any annotation.** Supplying a GTF at read time reproduces Gene, GeneFull, and Velocyto-style count matrices for that annotation. Replay takes seconds: about 100 times faster than an annotation-aware STARsolo run at the same thread budget, and within 0.22 to 0.45% of UMI mass of it.
 3. **Query the molecules directly.** Region, junction, splice-event, splice-graph, and 3′-site queries return per-cell or per-group molecule counts from indexed chunks in milliseconds, with or without an annotation.
 4. **Federate across samples.** Archives compose into content-addressed collections that route a cohort query to the archives and chunks that can answer it. Answers are always computed from the source molecules; the collection is an index, never a second copy of the data.
 

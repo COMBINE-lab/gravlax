@@ -7,17 +7,23 @@
 //! tags and explicit edge records while retaining ordinary BAM alignment fields for every
 //! representative placement. This is a neutral-container baseline; generic BAM tools do not
 //! interpret Gravlax's molecule semantics.
+//!
+//! STARsolo's counting rule also depends on the UMI sequences: neighbouring UMIs with equally many
+//! reads are ordered by sequence, and UMIs of a single base do not count. Edge records therefore
+//! give the rank of both sequences, and placements flag such UMIs, if the archive knows this. A
+//! comment in the header tells that it did.
 
 use crate::archivecmd::{read_archive, read_archive_with_identity, ArchiveContentIdentity};
+use crate::barcodes::{Barcodes, CellKey};
 use crate::build::to_ops;
 use crate::rows::{
     identity_of_consumed_file, ConsumedFileIdentity, Extracted, MolChain, MolRec, PatAlt,
     SAME_SHAPE,
 };
+use crate::umicodec::{HybridEncoder, HybridUmiStore, UmiEdgeScope};
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use evidence_io::archive::Shape;
-use evidence_io::umi;
 use gravlax_output::{
     canonical_destination_key, publish_file_no_clobber, reported_output_path, DataType,
     Durability, Field, OutputError, OutputFormat, Producer, Provenance, ResultContext,
@@ -57,7 +63,30 @@ const TAG_GROUP: Tag = Tag::new(b'X', b'G');
 const TAG_ALT: Tag = Tag::new(b'X', b'A');
 const TAG_ANCHOR: Tag = Tag::new(b'X', b'P');
 const TAG_EDGE_B: Tag = Tag::new(b'X', b'J');
+const TAG_RANK_A: Tag = Tag::new(b'X', b'O');
+const TAG_RANK_B: Tag = Tag::new(b'X', b'Q');
+const TAG_HOMOPOLYMER: Tag = Tag::new(b'X', b'H');
 const TAG_CB: Tag = Tag::new(b'C', b'B');
+
+/// Header comment of files that know how UMI sequences are ordered.
+fn umi_comment(umis: &HybridUmiStore) -> String {
+    let (length, mismatches, scope) = (umis.umi_len, umis.hamming_d, umis.edge_scope.as_str());
+    format!("gravlax-umi length={length} mismatches={mismatches} scope={scope}")
+}
+
+fn parse_umi_comment(comment: &str) -> Option<Result<HybridEncoder>> {
+    let settings = comment.strip_prefix("gravlax-umi ")?;
+    let value = |name: &str| {
+        let mut settings = settings.split(' ').filter_map(|setting| setting.split_once('='));
+        settings.find(|setting| setting.0 == name).map(|setting| setting.1)
+    };
+    let encoder = || {
+        let length = value("length")?.parse().ok()?;
+        let mismatches = value("mismatches")?.parse().ok()?;
+        HybridEncoder::new(length, mismatches, UmiEdgeScope::from_name(value("scope")?)?).ok()
+    };
+    Some(encoder().with_context(|| format!("invalid header comment {comment:?}")))
+}
 
 #[derive(clap::Parser)]
 pub struct ExportArgs {
@@ -285,6 +314,7 @@ struct PlacementTags {
 
 fn placement_record(
     x: &Extracted,
+    barcodes: &Barcodes,
     chrom: u32,
     pos: u32,
     strand_rev: bool,
@@ -300,12 +330,11 @@ fn placement_record(
         .context("alignment start exceeds usize")?
         .checked_add(1)
         .context("one-based alignment start overflow")?;
-    let barcode = x
-        .cells
-        .get(tags.cell as usize)
-        .context("cell id out of bounds")?;
-    let barcode = String::from_utf8(umi::unpack(*barcode, 16)).unwrap();
-    let data: Data = [
+    if tags.cell as usize >= barcodes.len() {
+        bail!("cell id out of bounds");
+    }
+    let barcode = barcodes.name(tags.cell);
+    let mut data: Data = [
         (TAG_CB, Value::from(barcode)),
         (TAG_CELL, Value::UInt32(tags.cell)),
         (TAG_CLASS, Value::UInt32(tags.class)),
@@ -319,6 +348,9 @@ fn placement_record(
     ]
     .into_iter()
     .collect();
+    if x.umi_hybrid.as_ref().is_some_and(|umis| umis.is_homopolymer(tags.class)) {
+        data.insert(TAG_HOMOPOLYMER, Value::UInt8(1));
+    }
     let mut flags = if strand_rev {
         Flags::REVERSE_COMPLEMENTED
     } else {
@@ -338,14 +370,19 @@ fn placement_record(
         .build())
 }
 
-fn edge_record(a: u32, b: u32) -> RecordBuf {
-    let data: Data = [
+/// `ranks` orders the UMI sequences of all classes, if that is known.
+fn edge_record(a: u32, b: u32, ranks: Option<&[u32]>) -> RecordBuf {
+    let mut data: Data = [
         (TAG_KIND, Value::Character(b'E')),
         (TAG_CLASS, Value::UInt32(a)),
         (TAG_EDGE_B, Value::UInt32(b)),
     ]
     .into_iter()
     .collect();
+    if let Some(ranks) = ranks {
+        data.insert(TAG_RANK_A, Value::UInt32(ranks[a as usize]));
+        data.insert(TAG_RANK_B, Value::UInt32(ranks[b as usize]));
+    }
     let name = format!("gxe{a:x}_{b:x}");
     RecordBuf::builder()
         .set_name(name)
@@ -357,6 +394,7 @@ fn edge_record(a: u32, b: u32) -> RecordBuf {
 
 fn write_molecule_bam<W: IoWrite>(
     x: &Extracted,
+    ranks: Option<&[u32]>,
     fai: &FxHashMap<String, usize>,
     sink: W,
 ) -> Result<u64> {
@@ -370,16 +408,21 @@ fn write_molecule_bam<W: IoWrite>(
             Map::<ReferenceSequence>::new(NonZero::new(len).unwrap()),
         );
     }
+    if let (Some(umis), Some(_)) = (&x.umi_hybrid, ranks) {
+        hb = hb.add_comment(umi_comment(umis));
+    }
     let header = hb.build();
     let mut writer = bam::io::Writer::new(sink);
     writer.write_header(&header)?;
     let mut n_records = 0u64;
+    let barcodes = x.barcodes();
     for (mi, mol) in x.mols.iter().enumerate() {
         let molecule = u32::try_from(mi).context("more than u32::MAX molecules")?;
         for (gi, chain) in mol.chains.iter().enumerate() {
             for (ai, &(pos, shape)) in chain.reps.iter().enumerate() {
                 let record = placement_record(
                     x,
+                    &barcodes,
                     mol.chrom,
                     pos,
                     mol.strand_rev,
@@ -435,6 +478,7 @@ fn write_molecule_bam<W: IoWrite>(
                 };
                 let record = placement_record(
                     x,
+                    &barcodes,
                     alt.chrom,
                     pos,
                     mol.strand_rev != alt.strand_flip,
@@ -457,7 +501,7 @@ fn write_molecule_bam<W: IoWrite>(
         }
     }
     for &(a, b) in &x.edges {
-        writer.write_alignment_record(&header, &edge_record(a, b))?;
+        writer.write_alignment_record(&header, &edge_record(a, b, ranks))?;
         n_records += 1;
     }
     writer.try_finish()?;
@@ -491,12 +535,21 @@ pub fn run_export(args: ExportArgs) -> Result<()> {
             ))
         })
         .transpose()?;
-    let (x, archive_identity) = if args.report_format.is_some() {
+    let (mut x, archive_identity) = if args.report_format.is_some() {
         let (x, identity) = read_archive_with_identity(&args.archive)?;
         (x, Some(identity))
     } else {
         (read_archive(&args.archive)?, None)
     };
+    // Records name neighbouring UMI classes pair by pair, however the archive keeps them.
+    let mut class_cells = vec![0; x.n_classes as usize];
+    x.mols.iter().for_each(|m| class_cells[m.umi_class as usize] = m.cell);
+    x.edges = x.umi_links(&class_cells).into_owned();
+    let ranks = match &x.umi_hybrid {
+        Some(umis) => umis.sequence_ranks(&class_cells, &x.edges)?,
+        None => None,
+    };
+    let ranks = ranks.as_deref();
     let (fai, fai_digest) = if args.report_format.is_some() {
         let (fai, digest) = read_fai_with_digest(&args.fai)?;
         (fai, Some(digest))
@@ -507,11 +560,11 @@ pub fn run_export(args: ExportArgs) -> Result<()> {
         .with_context(|| format!("creating {}", args.out.display()))?;
     let (n_records, output_digest) = if args.report_format.is_some() {
         let (sink, hasher) = DigestingWriter::new(file);
-        let n_records = write_molecule_bam(&x, &fai, sink)?;
+        let n_records = write_molecule_bam(&x, ranks, &fai, sink)?;
         let output_digest = format!("blake3:{}", hasher.borrow().finalize().to_hex());
         (n_records, Some(output_digest))
     } else {
-        (write_molecule_bam(&x, &fai, file)?, None)
+        (write_molecule_bam(&x, ranks, &fai, file)?, None)
     };
     let output_bytes = std::fs::metadata(&args.out)?.len();
     if let (Some(format), Some((archive_path, fai_path, output_path)), Some(identity)) =
@@ -769,15 +822,20 @@ fn read_molecule_bam_inner(
         .keys()
         .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
         .collect();
+    let comments = header.comments().iter().map(|comment| comment.to_string());
+    let umi_encoder =
+        comments.filter_map(|comment| parse_umi_comment(&comment)).next().transpose()?;
     let mut rec = bam::Record::default();
-    let mut cells: Vec<Option<u32>> = Vec::new();
-    let mut class_cells: Vec<Option<u32>> = Vec::new();
+    let mut cells: Vec<Option<CellKey>> = Vec::new();
+    // The cell of every class, and whether its UMI repeats a single base.
+    let mut classes: Vec<Option<(u32, bool)>> = Vec::new();
     let mut shape_intern: FxHashMap<Shape, u32> = FxHashMap::default();
     let mut shapes = Vec::new();
     let mut pattern_intern: FxHashMap<Vec<PatAlt>, u32> = FxHashMap::default();
     let mut patterns = Vec::new();
     let mut mols = Vec::new();
     let mut edges = Vec::new();
+    let mut edge_ranks = Vec::new();
     let mut current: Option<RawMol> = None;
     let mut edge_phase = false;
 
@@ -791,7 +849,9 @@ fn read_molecule_bam_inner(
         let mut alt = None;
         let mut anchor = false;
         let mut edge_b = None;
-        let mut packed_cb = None;
+        let (mut rank_a, mut rank_b) = (None, None);
+        let mut homopolymer = false;
+        let mut barcode = None;
         let mut nh = None;
         for field in rec.data().iter() {
             let (tag, value) = field?;
@@ -810,10 +870,13 @@ fn read_molecule_bam_inner(
                 TAG_ALT => alt = Some(uint_tag(value, "XA")?),
                 TAG_ANCHOR => anchor = uint_tag(value, "XP")? != 0,
                 TAG_EDGE_B => edge_b = Some(uint_tag(value, "XJ")?),
+                TAG_RANK_A => rank_a = Some(uint_tag(value, "XO")?),
+                TAG_RANK_B => rank_b = Some(uint_tag(value, "XQ")?),
+                TAG_HOMOPOLYMER => homopolymer = uint_tag(value, "XH")? != 0,
                 TAG_CB => {
-                    packed_cb = match value {
-                        RecordValue::String(v) if v.len() == 16 => umi::pack(v.as_ref()),
-                        _ => bail!("CB must be a 16-base string"),
+                    barcode = match value {
+                        RecordValue::String(v) => Some(CellKey::new(std::str::from_utf8(v)?)),
+                        _ => bail!("CB must be a string"),
                     }
                 }
                 Tag::ALIGNMENT_HIT_COUNT => nh = Some(uint_tag(value, "NH")?),
@@ -835,6 +898,12 @@ fn read_molecule_bam_inner(
                 bail!("edge endpoints must satisfy XI < XJ");
             }
             edges.push((a, b));
+            if umi_encoder.is_some() {
+                edge_ranks.push((
+                    rank_a.context("edge record is missing XO")?,
+                    rank_b.context("edge record is missing XQ")?,
+                ));
+            }
             continue;
         }
         if edge_phase {
@@ -850,22 +919,23 @@ fn read_molecule_bam_inner(
         if weight == 0 {
             bail!("placement record has zero XW");
         }
-        let packed_cb = packed_cb.context("placement record has invalid or missing CB")?;
+        let barcode = barcode.context("placement record is missing CB")?;
         if cells.len() <= cell as usize {
             cells.resize(cell as usize + 1, None);
         }
-        match cells[cell as usize] {
-            Some(old) if old != packed_cb => bail!("cell {cell} maps to multiple CB values"),
+        match &cells[cell as usize] {
+            Some(old) if *old != barcode => bail!("cell {cell} maps to multiple CB values"),
             Some(_) => {}
-            None => cells[cell as usize] = Some(packed_cb),
+            None => cells[cell as usize] = Some(barcode),
         }
-        if class_cells.len() <= class as usize {
-            class_cells.resize(class as usize + 1, None);
+        if classes.len() <= class as usize {
+            classes.resize(class as usize + 1, None);
         }
-        match class_cells[class as usize] {
-            Some(old) if old != cell => bail!("class {class} maps to multiple cells"),
+        match classes[class as usize] {
+            Some((old, _)) if old != cell => bail!("class {class} maps to multiple cells"),
+            Some((_, old)) if old != homopolymer => bail!("class {class} has different XH values"),
             Some(_) => {}
-            None => class_cells[class as usize] = Some(cell),
+            None => classes[class as usize] = Some((cell, homopolymer)),
         }
         let flags = Flags::from(rec.flags().bits());
         if flags.is_unmapped() || flags.is_supplementary() {
@@ -956,16 +1026,28 @@ fn read_molecule_bam_inner(
     if let Some(raw) = current.take() {
         mols.push(finalize_molecule(raw, &mut patterns, &mut pattern_intern)?);
     }
-    let cells: Vec<u32> = cells
+    let cells: Vec<CellKey> = cells
         .into_iter()
         .enumerate()
         .map(|(i, v)| v.with_context(|| format!("missing dense cell id {i}")))
         .collect::<Result<_>>()?;
-    for (i, cell) in class_cells.iter().enumerate() {
-        if cell.is_none() {
-            bail!("missing dense class id {i}");
+    let packed = cells.iter().map(|cell| match cell {
+        CellKey::Packed(barcode) => Some(*barcode),
+        CellKey::Text(_) => None,
+    });
+    let (cells, cell_names) = match packed.collect::<Option<Vec<u32>>>() {
+        Some(packed) => (packed, None),
+        None => {
+            let names = cells.iter().map(CellKey::to_string).collect();
+            ((0..cells.len() as u32).collect(), Some(names))
         }
-    }
+    };
+    let n_classes = u32::try_from(classes.len()).context("more than u32::MAX classes")?;
+    let classes: Vec<(u32, bool)> = (0..)
+        .zip(classes)
+        .map(|(i, class): (u32, _)| class.with_context(|| format!("missing dense class id {i}")))
+        .collect::<Result<_>>()?;
+    let class_cells: Vec<u32> = classes.iter().map(|class| class.0).collect();
     for (i, &(a, b)) in edges.iter().enumerate() {
         if i > 0 && edges[i - 1] >= (a, b) {
             bail!("edge records must be strictly sorted and unique");
@@ -977,15 +1059,41 @@ fn read_molecule_bam_inner(
             bail!("edge ({a},{b}) crosses cells");
         }
     }
+    let umi_hybrid = match umi_encoder {
+        Some(encoder) => {
+            let mut ranks = vec![None; classes.len()];
+            for (&(a, b), &(rank_a, rank_b)) in edges.iter().zip(&edge_ranks) {
+                for (class, rank) in [(a, rank_a), (b, rank_b)] {
+                    if *ranks[class as usize].get_or_insert(rank) != rank {
+                        bail!("class {class} has different ranks in its edge records");
+                    }
+                }
+            }
+            let ranks: Vec<u32> = ranks.into_iter().map(Option::unwrap_or_default).collect();
+            let single_base = (0..).zip(&classes).filter(|(_, class)| class.1).map(|(i, _)| i);
+            let homopolymers = single_base.collect();
+            let edges = std::mem::take(&mut edges);
+            let store = HybridUmiStore::from_edges(
+                encoder,
+                cells.len(),
+                &class_cells,
+                &edges,
+                &ranks,
+                homopolymers,
+            )?;
+            Some(store)
+        }
+        None => None,
+    };
     let extracted = Extracted {
         mols,
         edges,
-        umi_hybrid: None,
+        umi_hybrid,
         cells,
-        cell_names: None,
+        cell_names,
         shapes,
         patterns,
-        n_classes: u32::try_from(class_cells.len()).context("more than u32::MAX classes")?,
+        n_classes,
         chrom_names,
     };
     let identity = identity_thread
@@ -996,4 +1104,79 @@ fn read_molecule_bam_inner(
         })
         .transpose()?;
     Ok((extracted, identity))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two cells. The first has three UMIs in a chain of neighbours, the second a UMI of one base.
+    fn example() -> (Extracted, Vec<u32>) {
+        let mol = |cell, umi_class| MolRec {
+            cell,
+            umi_class,
+            chrom: 0,
+            strand_rev: false,
+            chains: std::iter::once(MolChain {
+                weight: 1,
+                reps: std::iter::once((100, 0)).collect(),
+            })
+            .collect(),
+            mms: Default::default(),
+        };
+        let (cells, edges, ranks) = ([0, 0, 0, 1], [(0, 1), (1, 2)], [2, 0, 1, 0]);
+        let encoder = HybridEncoder::new(12, 1, UmiEdgeScope::SameChrom).unwrap();
+        let store = HybridUmiStore::from_edges(encoder, 2, &cells, &edges, &ranks, vec![3]);
+        let x = Extracted {
+            mols: vec![mol(0, 0), mol(0, 1), mol(0, 2), mol(1, 3)],
+            edges: edges.to_vec(),
+            umi_hybrid: Some(store.unwrap()),
+            cells: vec![5, 6],
+            cell_names: None,
+            shapes: vec![Shape { blocks: vec![(0, 20)] }],
+            patterns: vec![],
+            n_classes: 4,
+            chrom_names: vec!["chr1".into()],
+        };
+        (x, ranks.to_vec())
+    }
+
+    fn round_trip(x: &Extracted, ranks: Option<&[u32]>) -> Result<Extracted> {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("gravlax-molecules-{}-{call}.bam", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let lengths = [("chr1".to_owned(), 1_000)].into_iter().collect();
+        write_molecule_bam(x, ranks, &lengths, std::fs::File::create(&path).unwrap()).unwrap();
+        let read = read_molecule_bam(&path);
+        std::fs::remove_file(&path).unwrap();
+        read
+    }
+
+    #[test]
+    fn umi_order_survives_the_round_trip() {
+        let (x, ranks) = example();
+        let read = round_trip(&x, Some(&ranks)).unwrap();
+        assert_eq!(read.umi_hybrid, x.umi_hybrid);
+        assert!(read.edges.is_empty());
+        // Archives that do not know the order leave pairs of neighbours only.
+        let x = Extracted { umi_hybrid: None, ..x };
+        let read = round_trip(&x, None).unwrap();
+        assert_eq!((read.umi_hybrid, read.edges), (None, x.edges));
+    }
+
+    #[test]
+    fn contradictory_umi_order_is_rejected() {
+        let (x, _) = example();
+        let error = |ranks: &[u32]| format!("{:#}", round_trip(&x, Some(ranks)).err().unwrap());
+        assert!(error(&[1, 0, 1, 0]).contains("equal ranks"));
+        let encoder = |comment: &str| parse_umi_comment(comment);
+        let comment = umi_comment(x.umi_hybrid.as_ref().unwrap());
+        assert_eq!(comment, "gravlax-umi length=12 mismatches=1 scope=same-chrom");
+        assert!(encoder(&comment).unwrap().is_ok());
+        assert!(encoder("an unrelated comment").is_none());
+        for broken in ["length=12", "length=17 mismatches=1 scope=all", "length=12 mismatches=1 scope=x"] {
+            assert!(encoder(&format!("gravlax-umi {broken}")).unwrap().is_err());
+        }
+    }
 }

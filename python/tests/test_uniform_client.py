@@ -25,6 +25,8 @@ class UniformClientTests(unittest.TestCase):
             client.replay("a", "b", "c", "d", gene_full="yes")
         with self.assertRaisesRegex(ValueError, "solo_strand"):
             client.replay("a", "b", "c", "d", solo_strand="invalid")
+        with self.assertRaisesRegex(ValueError, "umi_filter"):
+            client.replay("a", "b", "c", "d", umi_filter="invalid")
         with patch.object(client, "result_bundle", return_value="report") as run:
             result = client.replay("-sample.aie", "annotation file.gtf", "bc.tsv", "out dir", gene_full=True)
             self.assertEqual(result, "report")
@@ -35,6 +37,9 @@ class UniformClientTests(unittest.TestCase):
             self.assertIn("--report-format=json", argv)
             client.replay("a", "b", "c", "d")
             self.assertNotIn("--gene-full", run.call_args.args[0])
+            self.assertFalse(any("umi-filter" in str(arg) for arg in run.call_args.args[0]))
+            client.replay("a", "b", "c", "d", umi_filter="best-gene")
+            self.assertIn("--umi-filter=best-gene", run.call_args.args[0])
 
     @patch("gravlax.client.subprocess.run")
     def test_region_wrapper_requests_the_uniform_json_contract(self, run):

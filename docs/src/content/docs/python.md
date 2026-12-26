@@ -89,6 +89,9 @@ genefull = aie.replay(
 introns, and is mutually exclusive with `velocity=True`. `solo_strand` is
 `"forward"`, `"reverse"`, or `"unstranded"`. The barcode file orders the output
 columns and must cover every counted barcode; replay does not call cells.
+`umi_filter="best-gene"` counts UMIs by the
+[rule of Gravlax 0.2](/gravlax/cli/replay-rows/#umis-in-several-genes) instead of
+STARsolo's.
 
 ## Existing JSON and large output
 

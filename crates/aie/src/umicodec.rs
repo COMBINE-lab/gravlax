@@ -16,16 +16,19 @@
 //!   automatically above the per-cell phase transition where dense birthday collisions exceed `2L`
 //!   bits/class, with an analytical short-circuit that skips edge construction on deeply saturated
 //!   cells.
+//!
+//! Version 2 adds the little that STARsolo's counting rule needs to know about UMI sequences: which
+//! classes have a UMI that repeats one base, and how the sequences of neighbours are ordered. The
+//! latter takes one bit for a pair of neighbours. Comparisons never leave a group of classes that
+//! are connected by neighbour links, so the order within each group is all there is to store.
 
 use anyhow::{bail, Context, Result};
 use evidence_io::archive::put_varint;
 use evidence_io::format::Cursor;
-use rayon::prelude::*;
-use smallvec::SmallVec;
 
 pub const SECTION: &str = "umi.hybrid";
-pub const ENCODING_ID: &str = "cell-hybrid-v1";
-const FORMAT_VERSION: u8 = 1;
+/// Names of the versions in `meta`.
+pub const ENCODING_IDS: [&str; 2] = ["cell-hybrid-v1", "cell-hybrid-v2"];
 const LOCAL_DELTA_WINDOW: usize = 64;
 
 /// Which cell-local Hamming-`<=d` UMI edges are retained during ingest.
@@ -46,6 +49,10 @@ impl UmiEdgeScope {
             Self::All => "all",
             Self::SameChrom => "same-chrom",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::All, Self::SameChrom].into_iter().find(|scope| scope.as_str() == name)
     }
 
     fn from_byte(b: u8) -> Result<Self> {
@@ -75,8 +82,8 @@ fn hamming_ball_size(umi_len: u8, d: u8) -> f64 {
     }
 }
 
-/// Exact `(d+1)`-part pigeonhole Hamming-`<=d` pair finder for unique packed 2-bit UMIs (`L <= 16`).
-/// Emits sorted unique undirected pairs `(i, j)` with `0 <= i < j < umis.len()` and `keep(i, j)`.
+/// Find all pairs `i < j` of distinct UMIs that differ in at most `d` bases and that `keep`
+/// accepts, in ascending order.
 pub fn find_hamming_edges<F>(
     umis: &[u32],
     umi_len: u8,
@@ -87,16 +94,14 @@ pub fn find_hamming_edges<F>(
     F: Fn(u32, u32) -> bool,
 {
     out.clear();
-    let m = umis.len();
-    if m <= 1 || d == 0 {
+    if umis.len() <= 1 || d == 0 {
         return;
     }
-    let d_u32 = d as u32;
-    if m <= 64 || (d == 1 && umi_len <= 1) || (d == 2 && umi_len <= 2) {
-        for i in 0..m {
-            let ui = umis[i];
-            for j in (i + 1)..m {
-                if hamming_2bit(ui, umis[j]) <= d_u32 && keep(i as u32, j as u32) {
+    let near = |a: u32, b: u32| hamming_2bit(a, b) <= d as u32;
+    if umis.len() <= 64 || umi_len <= d {
+        for (i, &a) in umis.iter().enumerate() {
+            for (j, &b) in umis.iter().enumerate().skip(i + 1) {
+                if near(a, b) && keep(i as u32, j as u32) {
                     out.push((i as u32, j as u32));
                 }
             }
@@ -104,131 +109,37 @@ pub fn find_hamming_edges<F>(
         return;
     }
 
-    let mut work: Vec<(u32, u32, u32)> = Vec::with_capacity(m); // (key, umi, idx)
-
-    if d == 1 {
-        let lo_bases = (umi_len / 2).max(1) as u32;
-        let hi_shift = 2 * lo_bases;
-        let lo_mask = (1u32 << hi_shift) - 1;
-
-        // Pass 0: match on low half (differences only in high half)
-        work.clear();
-        for (idx, &u) in umis.iter().enumerate() {
-            work.push((u & lo_mask, u, idx as u32));
-        }
-        work.sort_unstable_by_key(|&(k, _, idx)| (k, idx));
-        let mut s = 0;
-        while s < m {
-            let k = work[s].0;
-            let mut e = s + 1;
-            while e < m && work[e].0 == k {
-                e += 1;
-            }
-            for i in s..e {
-                let (_, ui, id_i) = work[i];
-                for j in (i + 1)..e {
-                    let (_, uj, id_j) = work[j];
-                    if hamming_2bit(ui, uj) == 1 {
-                        let (a, b) = if id_i < id_j { (id_i, id_j) } else { (id_j, id_i) };
-                        if keep(a, b) {
-                            out.push((a, b));
-                        }
+    // Cut UMIs into `d + 1` parts. Neighbours agree on at least one of them, and are reported for
+    // the first such part.
+    let mut parts: Vec<(u8, u32)> = Vec::new(); // (shift, mask)
+    let mut from = 0;
+    for left in (1..=d + 1).rev() {
+        let len = (umi_len - from) / left;
+        parts.push((2 * from, (1 << (2 * len)) - 1));
+        from += len;
+    }
+    let part = |umi: u32, (shift, mask): (u8, u32)| (umi >> shift) & mask;
+    let mut buckets: Vec<(u32, u32, u32)> = Vec::with_capacity(umis.len()); // (part, index, UMI)
+    for (p, &this) in parts.iter().enumerate() {
+        buckets.clear();
+        buckets.extend(umis.iter().enumerate().map(|(i, &umi)| (part(umi, this), i as u32, umi)));
+        buckets.sort_unstable();
+        for bucket in buckets.chunk_by(|a, b| a.0 == b.0) {
+            for (at, &(_, i, a)) in bucket.iter().enumerate() {
+                for &(_, j, b) in &bucket[at + 1..] {
+                    let reported = || parts[..p].iter().any(|&q| part(a, q) == part(b, q));
+                    if near(a, b) && !reported() && keep(i, j) {
+                        out.push((i, j));
                     }
                 }
-            }
-            s = e;
-        }
-
-        // Pass 1: match on high half (differences only in low half; disjoint from Pass 0)
-        work.clear();
-        for (idx, &u) in umis.iter().enumerate() {
-            work.push((u >> hi_shift, u, idx as u32));
-        }
-        work.sort_unstable_by_key(|&(k, _, idx)| (k, idx));
-        let mut s = 0;
-        while s < m {
-            let k = work[s].0;
-            let mut e = s + 1;
-            while e < m && work[e].0 == k {
-                e += 1;
-            }
-            for i in s..e {
-                let (_, ui, id_i) = work[i];
-                for j in (i + 1)..e {
-                    let (_, uj, id_j) = work[j];
-                    if hamming_2bit(ui, uj) == 1 {
-                        let (a, b) = if id_i < id_j { (id_i, id_j) } else { (id_j, id_i) };
-                        if keep(a, b) {
-                            out.push((a, b));
-                        }
-                    }
-                }
-            }
-            s = e;
-        }
-    } else {
-        // d == 2: 3-part pigeonhole split; emit in pass p only if no earlier chunk q < p matched.
-        let l = umi_len as u32;
-        let b0 = l / 3;
-        let b1 = (l - b0) / 2;
-        let b2 = l - b0 - b1;
-        let shifts = [0u32, 2 * b0, 2 * (b0 + b1)];
-        let masks = [
-            (1u32 << (2 * b0)) - 1,
-            (1u32 << (2 * b1)) - 1,
-            if 2 * b2 >= 32 {
-                u32::MAX
-            } else {
-                (1u32 << (2 * b2)) - 1
-            },
-        ];
-        let chunk = |u: u32, p: usize| (u >> shifts[p]) & masks[p];
-
-        for p in 0..3 {
-            work.clear();
-            for (idx, &u) in umis.iter().enumerate() {
-                work.push((chunk(u, p), u, idx as u32));
-            }
-            work.sort_unstable_by_key(|&(k, _, idx)| (k, idx));
-            let mut s = 0;
-            while s < m {
-                let k = work[s].0;
-                let mut e = s + 1;
-                while e < m && work[e].0 == k {
-                    e += 1;
-                }
-                for i in s..e {
-                    let (_, ui, id_i) = work[i];
-                    for j in (i + 1)..e {
-                        let (_, uj, id_j) = work[j];
-                        if hamming_2bit(ui, uj) <= 2 {
-                            let mut dup = false;
-                            for q in 0..p {
-                                if chunk(ui, q) == chunk(uj, q) {
-                                    dup = true;
-                                    break;
-                                }
-                            }
-                            if !dup {
-                                let (a, b) =
-                                    if id_i < id_j { (id_i, id_j) } else { (id_j, id_i) };
-                                if keep(a, b) {
-                                    out.push((a, b));
-                                }
-                            }
-                        }
-                    }
-                }
-                s = e;
             }
         }
     }
-
     out.sort_unstable();
 }
 
 #[inline]
-fn has_shared_chrom(a: &[u32], b: &[u32]) -> bool {
+pub(crate) fn has_shared_chrom(a: &[u32], b: &[u32]) -> bool {
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -315,7 +226,6 @@ impl<'a> BitReader<'a> {
 }
 
 fn encode_local_edges(edges: &[(u32, u32)], out: &mut Vec<u8>) {
-    out.clear();
     out.push(1u8); // Mode 1: LocalEdges
     put_varint(out, edges.len() as u64);
     let mut last_u = 0u32;
@@ -382,7 +292,103 @@ fn encode_concrete_umis_delta(umis: &[u32], umi_len: u8, out: &mut Vec<u8>) {
     out.extend_from_slice(&err_bw.finish());
 }
 
-/// Telemetry summarizing per-cell adaptive mode choices inside a `cell-hybrid-v1` UMI section.
+/// The smaller of the two forms that keep UMI values.
+fn encode_concrete_umis(umis: &[u32], umi_len: u8) -> Vec<u8> {
+    let (mut raw, mut delta) = (Vec::new(), Vec::new());
+    encode_concrete_umis_raw(umis, umi_len, &mut raw);
+    encode_concrete_umis_delta(umis, umi_len, &mut delta);
+    if delta.len() < raw.len() {
+        delta
+    } else {
+        raw
+    }
+}
+
+/// Groups of classes that neighbour links connect: `(first member, member)`, ascending.
+fn groups(n: usize, edges: impl Iterator<Item = (u32, u32)> + Clone) -> Vec<(u32, u32)> {
+    fn find(parent: &mut [u32], mut class: u32) -> u32 {
+        while parent[class as usize] != class {
+            let above = parent[parent[class as usize] as usize];
+            parent[class as usize] = above;
+            class = above;
+        }
+        class
+    }
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut members = Vec::new();
+    for (a, b) in edges {
+        members.extend([a, b]);
+        let (a, b) = (find(&mut parent, a), find(&mut parent, b));
+        parent[a.max(b) as usize] = a.min(b);
+    }
+    members.sort_unstable();
+    members.dedup();
+    let mut out: Vec<_> = members.into_iter().map(|m| (find(&mut parent, m), m)).collect();
+    out.sort_unstable();
+    out
+}
+
+/// Bits that tell where a member goes among the `before` earlier ones.
+fn place_bits(before: usize) -> u32 {
+    usize::BITS - before.leading_zeros()
+}
+
+/// Write how the UMIs of each group are ordered: for every member after the first, how many of the
+/// earlier ones have a smaller UMI.
+fn encode_order(umis: &[u32], groups: &[(u32, u32)]) -> Vec<u8> {
+    let (mut out, mut sorted) = (BitWriter::with_capacity_bits(groups.len()), Vec::new());
+    for group in groups.chunk_by(|a, b| a.0 == b.0) {
+        sorted.clear();
+        for &(_, member) in group {
+            let umi = umis[member as usize];
+            let place = sorted.partition_point(|&other| other < umi);
+            out.push(place as u32, place_bits(sorted.len()));
+            sorted.insert(place, umi);
+        }
+    }
+    out.finish()
+}
+
+/// Read what [`encode_order`] wrote for one cell. Sets the rank of every member in its group.
+fn decode_order(c: &mut Cursor<'_>, groups: &[(u32, u32)], ranks: &mut [u32]) -> Result<()> {
+    let bits: usize = groups
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| (0..group.len()).map(|n| place_bits(n) as usize).sum::<usize>())
+        .sum();
+    let (mut bits, mut sorted) = (BitReader::new(c.take(bits.div_ceil(8))?), Vec::new());
+    for group in groups.chunk_by(|a, b| a.0 == b.0) {
+        sorted.clear();
+        for &(_, member) in group {
+            let place = bits.read(place_bits(sorted.len()))? as usize;
+            if place > sorted.len() {
+                bail!("order of neighbouring UMIs is malformed");
+            }
+            sorted.insert(place, member);
+        }
+        for (rank, &member) in (0..).zip(&sorted) {
+            ranks[member as usize] = rank;
+        }
+    }
+    Ok(())
+}
+
+/// What version 2 knows about UMI sequences, besides which are neighbours.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sequences {
+    /// Order of the UMIs in each group of neighbours, for one cell after another. Cells that keep
+    /// their UMIs need none.
+    order: Vec<u8>,
+    /// Classes whose UMI repeats a single base.
+    pub homopolymers: Vec<u32>,
+}
+
+/// Whether a packed UMI repeats a single base.
+pub fn is_homopolymer(umi: u32, umi_len: u8) -> bool {
+    let shift = 32 - 2 * u32::from(umi_len);
+    umi == (umi & 3) * (0x5555_5555 >> shift)
+}
+
+/// Summary of the per-cell adaptive mode choices inside an `umi.hybrid` section.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HybridUmiStats {
     pub umi_len: u8,
@@ -399,6 +405,209 @@ pub struct HybridUmiStats {
     pub short_circuited_cells: u64,
 }
 
+/// The serialized `umi.hybrid` section and how its cells are represented.
+#[derive(Clone, Debug)]
+pub struct HybridSection {
+    pub bytes: Vec<u8>,
+    pub stats: HybridUmiStats,
+}
+
+impl HybridSection {
+    /// Name of its version in `meta`.
+    pub fn encoding(&self) -> &'static str {
+        ENCODING_IDS[self.bytes[0] as usize - 1]
+    }
+}
+
+/// Encoded cells in the order in which they were added.
+#[derive(Default)]
+pub struct CellBlocks {
+    bytes: Vec<u8>,
+    order: Vec<u8>,
+    cells: Vec<BlockInfo>,
+}
+
+struct BlockInfo {
+    end: usize,
+    order_end: usize,
+    edges: u64,
+    classes: u64,
+    short_circuited: bool,
+}
+
+/// One cell's share of the section.
+#[derive(Clone, Copy)]
+pub struct CellBlock<'a> {
+    bytes: &'a [u8],
+    order: &'a [u8],
+    info: &'a BlockInfo,
+}
+
+impl CellBlocks {
+    fn close(&mut self, classes: usize, edges: usize, short_circuited: bool) {
+        self.cells.push(BlockInfo {
+            end: self.bytes.len(),
+            order_end: self.order.len(),
+            edges: edges as u64,
+            classes: classes as u64,
+            short_circuited,
+        });
+    }
+
+    pub fn get(&self, index: usize) -> CellBlock<'_> {
+        let before = index.checked_sub(1).map(|i| &self.cells[i]);
+        let (start, order_start) = before.map_or((0, 0), |b| (b.end, b.order_end));
+        let info = &self.cells[index];
+        CellBlock {
+            bytes: &self.bytes[start..info.end],
+            order: &self.order[order_start..info.order_end],
+            info,
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = CellBlock<'_>> + Clone {
+        (0..self.cells.len()).map(|i| self.get(i))
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.order.shrink_to_fit();
+        self.cells.shrink_to_fit();
+    }
+}
+
+/// Chooses the smallest exact representation for each cell. Cells are independent, so callers may
+/// encode them in any order and on any thread.
+#[derive(Clone, Copy, Debug)]
+pub struct HybridEncoder {
+    umi_len: u8,
+    hamming_d: u8,
+    edge_scope: UmiEdgeScope,
+}
+
+impl HybridEncoder {
+    pub fn new(umi_len: u8, hamming_d: u8, edge_scope: UmiEdgeScope) -> Result<Self> {
+        if umi_len == 0 || umi_len > 16 {
+            bail!("cell-hybrid UMI codec requires umi_len in 1..=16, got {umi_len}");
+        }
+        if hamming_d != 1 && hamming_d != 2 {
+            bail!("cell-hybrid UMI codec supports hamming_d in {{1, 2}}, got {hamming_d}");
+        }
+        Ok(Self { umi_len, hamming_d, edge_scope })
+    }
+
+    /// Encode the packed UMIs of one cell's classes, listed in genome-major order. The same-chrom
+    /// scope asks whether the classes at two positions of that list share a chromosome.
+    pub fn cell(
+        &self,
+        umis: &[u32],
+        share_chrom: impl Fn(u32, u32) -> bool,
+        out: &mut CellBlocks,
+    ) {
+        let Self { umi_len, hamming_d, edge_scope } = *self;
+        let m = umis.len();
+        if m <= 1 {
+            out.bytes.push(0);
+            return out.close(m, 0, false);
+        }
+
+        // Skip graph construction when chance collisions clearly outweigh storing 2L-bit UMIs.
+        let raw_bytes = (m * 2 * umi_len as usize).div_ceil(8);
+        let scope_factor = match edge_scope {
+            UmiEdgeScope::All => 1.0,
+            UmiEdgeScope::SameChrom => 0.15,
+        };
+        let density = hamming_ball_size(umi_len, hamming_d) / 4.0f64.powi(umi_len as i32);
+        let expected_edges = ((m as f64) * ((m - 1) as f64) * 0.5) * density * scope_factor;
+        if expected_edges > 2.5 * (raw_bytes as f64) {
+            out.bytes.extend_from_slice(&encode_concrete_umis(umis, umi_len));
+            return out.close(m, 0, true);
+        }
+
+        let mut edges = Vec::new();
+        match edge_scope {
+            UmiEdgeScope::SameChrom => {
+                find_hamming_edges(umis, umi_len, hamming_d, share_chrom, &mut edges)
+            }
+            UmiEdgeScope::All => {
+                find_hamming_edges(umis, umi_len, hamming_d, |_, _| true, &mut edges)
+            }
+        }
+        if edges.is_empty() {
+            out.bytes.push(0);
+            return out.close(m, 0, false);
+        }
+        let start = out.bytes.len();
+        encode_local_edges(&edges, &mut out.bytes);
+        let order = encode_order(umis, &groups(m, edges.iter().copied()));
+        // Local edge varints compress ~0.82x under zstd-19 vs ~0.98x for packed UMIs. Encode the
+        // UMIs only if the edges could lose.
+        let graph = (out.bytes.len() - start) * 82 + order.len() * 100;
+        if graph > raw_bytes * 90 {
+            let concrete = encode_concrete_umis(umis, umi_len);
+            if concrete.len() * 98 < graph {
+                out.bytes.truncate(start);
+                out.bytes.extend_from_slice(&concrete);
+                return out.close(m, 0, false);
+            }
+        }
+        out.order.extend_from_slice(&order);
+        out.close(m, edges.len(), false)
+    }
+
+    /// Join the blocks of all cells, given in cell order. `homopolymers` lists the classes whose
+    /// UMI repeats one base, in ascending order.
+    pub fn assemble<'a>(
+        &self,
+        blocks: impl ExactSizeIterator<Item = CellBlock<'a>> + Clone,
+        homopolymers: Vec<u32>,
+    ) -> HybridSection {
+        let order = blocks.clone().flat_map(|block| block.order).copied().collect();
+        self.join(blocks, Some(&Sequences { order, homopolymers }))
+    }
+
+    /// Without `sequences`, the result is a section of version 1.
+    fn join<'a>(
+        &self,
+        blocks: impl ExactSizeIterator<Item = CellBlock<'a>>,
+        sequences: Option<&Sequences>,
+    ) -> HybridSection {
+        let version = 1 + sequences.is_some() as u8;
+        let mut bytes = vec![version, self.umi_len, self.hamming_d, self.edge_scope as u8];
+        put_varint(&mut bytes, blocks.len() as u64);
+        let mut stats = HybridUmiStats {
+            umi_len: self.umi_len,
+            hamming_d: self.hamming_d,
+            edge_scope: self.edge_scope.as_str().to_string(),
+            ..Default::default()
+        };
+        for CellBlock { bytes: block, info, .. } in blocks {
+            bytes.extend_from_slice(block);
+            stats.short_circuited_cells += u64::from(info.short_circuited);
+            stats.stored_local_edges += info.edges;
+            let (cells, classes) = match block[0] {
+                0 => (&mut stats.cells_empty, &mut stats.classes_empty),
+                1 => (&mut stats.cells_local_edges, &mut stats.classes_local_edges),
+                2 => (&mut stats.cells_concrete_raw, &mut stats.classes_concrete_umis),
+                _ => (&mut stats.cells_concrete_delta, &mut stats.classes_concrete_umis),
+            };
+            *cells += 1;
+            *classes += info.classes;
+        }
+        if let Some(Sequences { order, homopolymers }) = sequences {
+            put_varint(&mut bytes, order.len() as u64);
+            bytes.extend_from_slice(order);
+            put_varint(&mut bytes, homopolymers.len() as u64);
+            let mut last = 0;
+            for &class in homopolymers {
+                put_varint(&mut bytes, (class - last) as u64);
+                last = class;
+            }
+        }
+        HybridSection { bytes, stats }
+    }
+}
+
 /// Decoded per-cell UMI adjacency representation used during replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellUmiData {
@@ -407,7 +616,7 @@ pub enum CellUmiData {
     ConcreteUmis(Vec<u32>),
 }
 
-/// Complete decoded `cell-hybrid-v1` store attached to [`crate::rows::Extracted`].
+/// Complete decoded `umi.hybrid` section attached to [`crate::rows::Extracted`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridUmiStore {
     pub umi_len: u8,
@@ -418,9 +627,22 @@ pub struct HybridUmiStore {
     pub local_id_of_class: Vec<u32>,
     /// Per-cell adjacency or concrete UMI vector, indexed by dense `cell_id`.
     pub cells: Vec<CellUmiData>,
-    /// Exact serialized bytes of the `umi.hybrid` section (populated at ingest so
-    /// `write_archive_sections` writes the exact adaptive bytes without recomputing).
-    pub encoded_bytes: Option<Vec<u8>>,
+    /// Not known from version 1.
+    pub sequences: Option<Sequences>,
+}
+
+impl CellUmiData {
+    /// Neighbours as pairs `(u, v)` with `u < v`, by `u`. Cells that keep UMIs have none listed.
+    fn listed_edges(&self) -> impl Iterator<Item = (u32, u32)> + Clone + '_ {
+        let (off, nbrs): (&[u32], &[u32]) = match self {
+            Self::LocalAdj { off, nbrs } => (off, nbrs),
+            _ => (&[], &[]),
+        };
+        (0..).zip(off.windows(2)).flat_map(|(u, range)| {
+            let peers = &nbrs[range[0] as usize..range[1] as usize];
+            peers.iter().filter(move |&&v| v > u).map(move |&v| (u, v))
+        })
+    }
 }
 
 /// Reusable scratch buffers for allocation-free per-`(cell, gene)` collapse in `HybridUmiStore`.
@@ -429,269 +651,174 @@ pub struct HybridCollapseScratch {
     by_local: Vec<(u32, u32)>, // (local_id, rank)
     gene_umis: Vec<u32>,
     gene_edges: Vec<(u32, u32)>,
-    min_earlier: Vec<u32>,
-    pub canon: Vec<u32>,
+    pub targets: Vec<u32>,
+}
+
+/// Compares UMIs by sequence, see [`HybridUmiStore::sequence_order`].
+pub struct SequenceOrder<'a> {
+    store: &'a HybridUmiStore,
+    /// For cells that list neighbours, the rank of each class in its group.
+    ranks: Vec<Vec<u32>>,
+}
+
+impl SequenceOrder<'_> {
+    /// Classes that are linked compare like their UMIs. Others may compare in any way.
+    #[inline]
+    pub fn key(&self, cell: u32, class: u32) -> u32 {
+        let local = self.store.local_id_of_class[class as usize] as usize;
+        match &self.store.cells[cell as usize] {
+            CellUmiData::Empty => 0,
+            CellUmiData::LocalAdj { .. } => self.ranks[cell as usize][local],
+            CellUmiData::ConcreteUmis(umis) => umis[local],
+        }
+    }
 }
 
 impl HybridUmiStore {
-    /// Build a `HybridUmiStore` (both encoded bytes for archiving and live decoded state for
-    /// immediate `--from-bam` replay!) from per-class packed UMIs, `cell_of_class`, and
-    /// per-class all-placement chromosome sets.
-    pub fn build(
-        n_cells: usize,
-        umi_len: u8,
-        hamming_d: u8,
-        edge_scope: UmiEdgeScope,
-        cell_of_class: &[u32],
-        umi_of_class: &[u32],
-        all_chroms_of_class: Option<&[SmallVec<[u32; 4]>]>,
-    ) -> Result<Self> {
-        if umi_len == 0 || umi_len > 16 {
-            bail!("cell-hybrid UMI codec requires umi_len in 1..=16, got {umi_len}");
+    /// Serialize again what [`HybridUmiStore::decode`] read.
+    pub fn encode(&self) -> Result<HybridSection> {
+        let encoder = HybridEncoder::new(self.umi_len, self.hamming_d, self.edge_scope)?;
+        let mut out = CellBlocks::default();
+        for data in &self.cells {
+            match data {
+                CellUmiData::Empty => {
+                    out.bytes.push(0);
+                    out.close(0, 0, false);
+                }
+                CellUmiData::LocalAdj { off, .. } => {
+                    let mut edges: Vec<_> = data.listed_edges().collect();
+                    edges.sort_unstable();
+                    encode_local_edges(&edges, &mut out.bytes);
+                    out.close(off.len() - 1, edges.len(), false);
+                }
+                CellUmiData::ConcreteUmis(umis) => {
+                    out.bytes.extend_from_slice(&encode_concrete_umis(umis, self.umi_len));
+                    out.close(umis.len(), 0, false);
+                }
+            }
         }
-        if hamming_d != 1 && hamming_d != 2 {
-            bail!("cell-hybrid UMI codec supports hamming_d in {{1, 2}}, got {hamming_d}");
-        }
-        if edge_scope == UmiEdgeScope::SameChrom && all_chroms_of_class.is_none() {
-            bail!("same-chrom edge scope requires per-class chromosome sets");
-        }
-        let nc = cell_of_class.len();
-        if umi_of_class.len() != nc {
-            bail!("umi_of_class length disagrees with cell_of_class length");
-        }
+        Ok(encoder.join(out.iter(), self.sequences.as_ref()))
+    }
 
-        // 1. Group global classes per cell in exact genome-major order (0 bits mapping cost!)
-        let mut cell_counts = vec![0u32; n_cells];
-        let mut local_id_of_class = vec![0u32; nc];
-        for cls in 0..nc {
-            let c = cell_of_class[cls] as usize;
-            local_id_of_class[cls] = cell_counts[c];
-            cell_counts[c] += 1;
-        }
-        let mut cell_offsets = vec![0usize; n_cells + 1];
-        for c in 0..n_cells {
-            cell_offsets[c + 1] = cell_offsets[c] + cell_counts[c] as usize;
-        }
-        let mut cell_umis_flat = vec![0u32; nc];
-        let mut cell_globals_flat = vec![0u32; nc];
-        let mut cur = cell_offsets[..n_cells].to_vec();
-        for cls in 0..nc {
-            let c = cell_of_class[cls] as usize;
-            let pos = cur[c];
-            cell_umis_flat[pos] = umi_of_class[cls];
-            cell_globals_flat[pos] = cls as u32;
-            cur[c] += 1;
-        }
-        drop(cur);
-
-        let universe = 4.0f64.powi(umi_len as i32);
-        let ball = hamming_ball_size(umi_len, hamming_d);
-        let scope_factor = match edge_scope {
-            UmiEdgeScope::All => 1.0,
-            UmiEdgeScope::SameChrom => 0.15,
-        };
-
-        // 2. Parallel per-cell adaptive encoding
-        struct CellResult {
-            bytes: Vec<u8>,
-            data: CellUmiData,
-            mode: u8,
-            n_edges: u64,
-            n_classes: u64,
-            short_circuited: bool,
-        }
-
-        let per_cell: Vec<CellResult> = (0..n_cells)
-            .into_par_iter()
-            .map(|c| {
-                let lo = cell_offsets[c];
-                let hi = cell_offsets[c + 1];
-                let m = hi - lo;
-                let umis = &cell_umis_flat[lo..hi];
-                let globals = &cell_globals_flat[lo..hi];
-
-                if m <= 1 {
-                    return CellResult {
-                        bytes: vec![0u8],
-                        data: CellUmiData::Empty,
-                        mode: 0,
-                        n_edges: 0,
-                        n_classes: m as u64,
-                        short_circuited: false,
-                    };
-                }
-
-                // Analytical super-critical short-circuit: skip graph construction when dense
-                // birthday collisions clearly overwhelm concrete 2L-bit UMI storage.
-                let raw_bytes = (m * 2 * umi_len as usize).div_ceil(8);
-                let e_est = ((m as f64) * ((m - 1) as f64) * 0.5) * (ball / universe) * scope_factor;
-                if e_est > 2.5 * (raw_bytes as f64) {
-                    let mut raw_buf = Vec::new();
-                    let mut delta_buf = Vec::new();
-                    encode_concrete_umis_raw(umis, umi_len, &mut raw_buf);
-                    encode_concrete_umis_delta(umis, umi_len, &mut delta_buf);
-                    let (bytes, mode) = if delta_buf.len() < raw_buf.len() {
-                        (delta_buf, 3u8)
-                    } else {
-                        (raw_buf, 2u8)
-                    };
-                    return CellResult {
-                        bytes,
-                        data: CellUmiData::ConcreteUmis(umis.to_vec()),
-                        mode,
-                        n_edges: 0,
-                        n_classes: m as u64,
-                        short_circuited: true,
-                    };
-                }
-
-                let mut edges = Vec::new();
-                match (edge_scope, all_chroms_of_class) {
-                    (UmiEdgeScope::SameChrom, Some(chroms)) => {
-                        find_hamming_edges(
-                            umis,
-                            umi_len,
-                            hamming_d,
-                            |a, b| {
-                                has_shared_chrom(
-                                    &chroms[globals[a as usize] as usize],
-                                    &chroms[globals[b as usize] as usize],
-                                )
-                            },
-                            &mut edges,
-                        );
-                    }
-                    _ => {
-                        find_hamming_edges(umis, umi_len, hamming_d, |_, _| true, &mut edges);
-                    }
-                }
-
-                if edges.is_empty() {
-                    return CellResult {
-                        bytes: vec![0u8],
-                        data: CellUmiData::Empty,
-                        mode: 0,
-                        n_edges: 0,
-                        n_classes: m as u64,
-                        short_circuited: false,
-                    };
-                }
-
-                let mut graph_buf = Vec::new();
-                encode_local_edges(&edges, &mut graph_buf);
-
-                // Only spend time encoding ConcreteUmis candidates if graph_buf could lose to raw_bytes.
-                if graph_buf.len() * 82 > raw_bytes * 90 {
-                    let mut raw_buf = Vec::new();
-                    let mut delta_buf = Vec::new();
-                    encode_concrete_umis_raw(umis, umi_len, &mut raw_buf);
-                    encode_concrete_umis_delta(umis, umi_len, &mut delta_buf);
-                    let (umi_buf, umi_mode) = if delta_buf.len() < raw_buf.len() {
-                        (delta_buf, 3u8)
-                    } else {
-                        (raw_buf, 2u8)
-                    };
-                    // Local edge varints compress ~0.82x under zstd-19 vs ~0.98x for packed UMIs.
-                    if umi_buf.len() * 98 < graph_buf.len() * 82 {
-                        return CellResult {
-                            bytes: umi_buf,
-                            data: CellUmiData::ConcreteUmis(umis.to_vec()),
-                            mode: umi_mode,
-                            n_edges: 0,
-                            n_classes: m as u64,
-                            short_circuited: false,
-                        };
-                    }
-                }
-
-                // Keep LocalEdges and build compact per-cell CSR for immediate replay.
-                let mut off = vec![0u32; m + 1];
-                for &(a, b) in &edges {
-                    off[a as usize + 1] += 1;
-                    off[b as usize + 1] += 1;
-                }
-                for i in 0..m {
-                    off[i + 1] += off[i];
-                }
-                let mut cpos = off[..m].to_vec();
-                let mut nbrs = vec![0u32; *off.last().unwrap() as usize];
-                for &(a, b) in &edges {
-                    nbrs[cpos[a as usize] as usize] = b;
-                    cpos[a as usize] += 1;
-                    nbrs[cpos[b as usize] as usize] = a;
-                    cpos[b as usize] += 1;
-                }
-                CellResult {
-                    bytes: graph_buf,
-                    data: CellUmiData::LocalAdj { off, nbrs },
-                    mode: 1,
-                    n_edges: edges.len() as u64,
-                    n_classes: m as u64,
-                    short_circuited: false,
-                }
+    /// For every class a number that orders neighbours, and whatever else is linked to them, like
+    /// their UMI sequences. `None` if the archive does not have it.
+    pub fn sequence_order(&self) -> Result<Option<SequenceOrder<'_>>> {
+        let Some(sequences) = &self.sequences else { return Ok(None) };
+        let mut c = Cursor::new(&sequences.order);
+        let ranks = self
+            .cells
+            .iter()
+            .map(|cell| {
+                let CellUmiData::LocalAdj { off, .. } = cell else { return Ok(Vec::new()) };
+                let mut ranks = vec![0; off.len() - 1];
+                decode_order(&mut c, &groups(ranks.len(), cell.listed_edges()), &mut ranks)?;
+                Ok(ranks)
             })
-            .collect();
+            .collect::<Result<_>>()?;
+        if !c.is_empty() {
+            bail!("order of neighbouring UMIs has trailing bytes");
+        }
+        Ok(Some(SequenceOrder { store: self, ranks }))
+    }
 
-        // 3. Assemble serialized `umi.hybrid` section + telemetry
-        let total_payload: usize = per_cell.iter().map(|r| r.bytes.len()).sum();
-        let mut encoded = Vec::with_capacity(total_payload + 16);
-        encoded.push(FORMAT_VERSION);
-        encoded.push(umi_len);
-        encoded.push(hamming_d);
-        encoded.push(edge_scope as u8);
-        put_varint(&mut encoded, n_cells as u64);
-
-        let mut stats = HybridUmiStats {
-            umi_len,
-            hamming_d,
-            edge_scope: edge_scope.as_str().to_string(),
-            ..Default::default()
-        };
-        let mut cells = Vec::with_capacity(n_cells);
-        for r in per_cell {
-            encoded.extend_from_slice(&r.bytes);
-            cells.push(r.data);
-            if r.short_circuited {
-                stats.short_circuited_cells += 1;
-            }
-            match r.mode {
-                0 => {
-                    stats.cells_empty += 1;
-                    stats.classes_empty += r.n_classes;
-                }
-                1 => {
-                    stats.cells_local_edges += 1;
-                    stats.classes_local_edges += r.n_classes;
-                    stats.stored_local_edges += r.n_edges;
-                }
-                2 => {
-                    stats.cells_concrete_raw += 1;
-                    stats.classes_concrete_umis += r.n_classes;
-                }
-                3 => {
-                    stats.cells_concrete_delta += 1;
-                    stats.classes_concrete_umis += r.n_classes;
-                }
-                _ => unreachable!(),
+    /// For every class in one of the pairs of [`Self::edges`], the rank of its UMI among all that
+    /// the pairs connect it with, by sequence. `None` if the archive does not have it.
+    pub fn sequence_ranks(
+        &self,
+        cell_of_class: &[u32],
+        edges: &[(u32, u32)],
+    ) -> Result<Option<Vec<u32>>> {
+        let Some(order) = self.sequence_order()? else { return Ok(None) };
+        let mut ranks = vec![0; cell_of_class.len()];
+        let mut groups = groups(ranks.len(), edges.iter().copied());
+        for group in groups.chunk_by_mut(|a, b| a.0 == b.0) {
+            group.sort_unstable_by_key(|&(_, class)| order.key(cell_of_class[class as usize], class));
+            for (rank, &(_, class)) in (0..).zip(&*group) {
+                ranks[class as usize] = rank;
             }
         }
+        Ok(Some(ranks))
+    }
 
-        Ok(Self {
-            umi_len,
-            hamming_d,
-            edge_scope,
-            stats,
-            local_id_of_class,
-            cells,
-            encoded_bytes: Some(encoded),
-        })
+    /// Build a store from what [`Self::edges`] and [`Self::sequence_ranks`] return, in which every
+    /// cell lists its pairs.
+    pub fn from_edges(
+        encoder: HybridEncoder,
+        n_cells: usize,
+        cell_of_class: &[u32],
+        edges: &[(u32, u32)],
+        ranks: &[u32],
+        homopolymers: Vec<u32>,
+    ) -> Result<Self> {
+        let mut cell_ranks = vec![Vec::new(); n_cells];
+        let mut cell_edges = vec![Vec::new(); n_cells];
+        let mut local = Vec::with_capacity(cell_of_class.len());
+        for (&cell, &rank) in cell_of_class.iter().zip(ranks) {
+            let ranks: &mut Vec<u32> = &mut cell_ranks[cell as usize];
+            local.push(ranks.len() as u32);
+            ranks.push(rank);
+        }
+        for &(a, b) in edges {
+            let [a_local, b_local] = [a, b].map(|class| local[class as usize]);
+            cell_edges[cell_of_class[a as usize] as usize].push((a_local, b_local));
+        }
+        let mut out = CellBlocks::default();
+        for (ranks, edges) in cell_ranks.iter().zip(&cell_edges) {
+            if edges.is_empty() {
+                out.bytes.push(0);
+                out.close(ranks.len(), 0, false);
+                continue;
+            }
+            let groups = groups(ranks.len(), edges.iter().copied());
+            for group in groups.chunk_by(|a, b| a.0 == b.0) {
+                let mut ranks: Vec<u32> = group.iter().map(|m| ranks[m.1 as usize]).collect();
+                ranks.sort_unstable();
+                if ranks.windows(2).any(|pair| pair[0] == pair[1]) {
+                    bail!("neighbouring UMIs have equal ranks");
+                }
+            }
+            encode_local_edges(edges, &mut out.bytes);
+            out.order.extend_from_slice(&encode_order(ranks, &groups));
+            out.close(ranks.len(), edges.len(), false);
+        }
+        let section = encoder.assemble(out.iter(), homopolymers);
+        Self::decode(&section.bytes, n_cells, cell_of_class)
+    }
+
+    /// Whether the UMI of a class repeats a single base. False if the archive does not tell.
+    pub fn is_homopolymer(&self, class: u32) -> bool {
+        self.sequences.as_ref().is_some_and(|s| s.homopolymers.binary_search(&class).is_ok())
+    }
+
+    /// All neighbours as ascending pairs of archive class ids, which is how other formats keep them.
+    pub fn edges(&self, cell_of_class: &[u32]) -> Vec<(u32, u32)> {
+        let mut classes: Vec<Vec<u32>> = vec![Vec::new(); self.cells.len()];
+        for (class, &cell) in (0..).zip(cell_of_class) {
+            classes[cell as usize].push(class);
+        }
+        let (mut out, mut pairs) = (Vec::new(), Vec::new());
+        for (data, classes) in self.cells.iter().zip(&classes) {
+            match data {
+                CellUmiData::Empty => continue,
+                CellUmiData::LocalAdj { .. } => {
+                    pairs.clear();
+                    pairs.extend(data.listed_edges());
+                }
+                CellUmiData::ConcreteUmis(umis) => {
+                    find_hamming_edges(umis, self.umi_len, self.hamming_d, |_, _| true, &mut pairs)
+                }
+            }
+            out.extend(pairs.iter().map(|&(a, b)| (classes[a as usize], classes[b as usize])));
+        }
+        out.sort_unstable();
+        out
     }
 
     /// Decode `umi.hybrid` section bytes using `cell_of_class` (from `coc.*`).
     pub fn decode(raw: &[u8], n_cells: usize, cell_of_class: &[u32]) -> Result<Self> {
         let mut c = Cursor::new(raw);
         let version = c.byte()?;
-        if version != FORMAT_VERSION {
+        if !(1..=2).contains(&version) {
             bail!("unsupported umi.hybrid format version {version}");
         }
         let umi_len = c.byte()?;
@@ -730,8 +857,8 @@ impl HybridUmiStore {
         let mut cells = Vec::with_capacity(n_cells);
         let mut edge_scratch: Vec<(u32, u32)> = Vec::new();
 
-        for cell in 0..n_cells {
-            let m = cell_counts[cell] as usize;
+        for &classes in &cell_counts {
+            let m = classes as usize;
             let mode = c.byte()?;
             match mode {
                 0 => {
@@ -839,6 +966,25 @@ impl HybridUmiStore {
                 other => bail!("unknown umi.hybrid cell mode tag {other}"),
             }
         }
+        let sequences = if version == 2 {
+            let len = usize::try_from(c.varint()?).context("umi.hybrid order is too long")?;
+            let order = c.take(len)?.to_vec();
+            let (mut homopolymers, mut next) = (Vec::new(), 0u64);
+            for _ in 0..c.varint()? {
+                let class = next.saturating_add(c.varint()?);
+                if class >= nc as u64 {
+                    bail!("umi.hybrid homopolymer names a missing UMI class");
+                }
+                if homopolymers.last().is_some_and(|&last| class <= last as u64) {
+                    bail!("umi.hybrid homopolymers are not in ascending order");
+                }
+                homopolymers.push(class as u32);
+                next = class;
+            }
+            Some(Sequences { order, homopolymers })
+        } else {
+            None
+        };
         if !c.is_empty() {
             bail!(
                 "umi.hybrid section has {} trailing bytes",
@@ -853,130 +999,75 @@ impl HybridUmiStore {
             stats,
             local_id_of_class,
             cells,
-            encoded_bytes: None,
+            sequences,
         })
     }
 
-    /// Collapse one `(cell, gene)` group `order: &[(global_cls, read_count)]` (already sorted by
-    /// `(Reverse(read_count), global_cls)`), writing each item's canonical root rank into
-    /// `scratch.canon` and returning the surviving root UMI count.
-    ///
-    /// Semantics are bit-for-bit identical to the legacy CSR collapse in `rows.rs`: greedy
-    /// most-abundant-first with class-id tie order, transitive to the earliest surviving neighbor.
-    pub fn collapse_gene_group(
-        &self,
-        cell: u32,
-        order: &[(u32, u32)],
-        scratch: &mut HybridCollapseScratch,
-    ) -> u32 {
-        let len = order.len();
-        scratch.canon.clear();
-        scratch.canon.resize(len, 0);
-        if len == 0 {
-            return 0;
-        }
+    /// Find the class that each class of one gene is corrected to: its neighbour with the most
+    /// reads. `order` lists classes and read counts by decreasing count, then class. For each
+    /// entry `scratch.targets` receives the rank of its target, or its own rank.
+    pub fn targets(&self, cell: u32, order: &[(u32, u32)], scratch: &mut HybridCollapseScratch) {
+        let HybridCollapseScratch { by_local, gene_umis, gene_edges, targets } = scratch;
+        let local = |entry: &(u32, u32)| self.local_id_of_class[entry.0 as usize];
+        targets.clear();
+        targets.extend(0..order.len() as u32);
         match &self.cells[cell as usize] {
-            CellUmiData::Empty => {
-                for idx in 0..len {
-                    scratch.canon[idx] = idx as u32;
-                }
-                len as u32
-            }
+            CellUmiData::Empty => {}
             CellUmiData::LocalAdj { off, nbrs } => {
-                scratch.by_local.clear();
-                for (r, &(gcls, _)) in order.iter().enumerate() {
-                    scratch
-                        .by_local
-                        .push((self.local_id_of_class[gcls as usize], r as u32));
-                }
-                scratch.by_local.sort_unstable();
-                let mut roots = 0u32;
-                for (idx, &(gcls, _)) in order.iter().enumerate() {
-                    let loc = self.local_id_of_class[gcls as usize] as usize;
-                    let mut tgt: Option<u32> = None;
-                    for &nb in &nbrs[off[loc] as usize..off[loc + 1] as usize] {
-                        if let Ok(p) = scratch.by_local.binary_search_by_key(&nb, |&(l, _)| l) {
-                            let r = scratch.by_local[p].1;
-                            if (r as usize) < idx {
-                                tgt = Some(tgt.map_or(r, |t| t.min(r)));
-                            }
-                        }
-                    }
-                    match tgt {
-                        Some(r) => scratch.canon[idx] = scratch.canon[r as usize],
-                        None => {
-                            scratch.canon[idx] = idx as u32;
-                            roots += 1;
+                by_local.clear();
+                by_local.extend(order.iter().map(local).zip(0..));
+                by_local.sort_unstable();
+                for (target, entry) in targets.iter_mut().zip(order) {
+                    let class = local(entry) as usize;
+                    for neighbour in &nbrs[off[class] as usize..off[class + 1] as usize] {
+                        if let Ok(at) = by_local.binary_search_by_key(neighbour, |l| l.0) {
+                            *target = by_local[at].1.min(*target);
                         }
                     }
                 }
-                roots
             }
             CellUmiData::ConcreteUmis(umis) => {
-                let d = self.hamming_d as u32;
-                scratch.gene_umis.clear();
-                for &(gcls, _) in order {
-                    let loc = self.local_id_of_class[gcls as usize] as usize;
-                    scratch.gene_umis.push(umis[loc]);
-                }
-                if len <= 64 {
-                    let mut roots = 0u32;
-                    for idx in 0..len {
-                        let ui = scratch.gene_umis[idx];
-                        let mut tgt: Option<usize> = None;
-                        for r in 0..idx {
-                            if hamming_2bit(scratch.gene_umis[r], ui) <= d {
-                                tgt = Some(r);
-                                break;
-                            }
-                        }
-                        match tgt {
-                            Some(r) => scratch.canon[idx] = scratch.canon[r],
-                            None => {
-                                scratch.canon[idx] = idx as u32;
-                                roots += 1;
-                            }
+                gene_umis.clear();
+                gene_umis.extend(order.iter().map(|entry| umis[local(entry) as usize]));
+                if order.len() <= 64 {
+                    for (rank, target) in targets.iter_mut().enumerate() {
+                        let near = |&umi: &u32| {
+                            hamming_2bit(umi, gene_umis[rank]) <= u32::from(self.hamming_d)
+                        };
+                        if let Some(first) = gene_umis[..rank].iter().position(near) {
+                            *target = first as u32;
                         }
                     }
-                    roots
                 } else {
-                    find_hamming_edges(
-                        &scratch.gene_umis,
-                        self.umi_len,
-                        self.hamming_d,
-                        |_, _| true,
-                        &mut scratch.gene_edges,
-                    );
-                    scratch.min_earlier.clear();
-                    scratch.min_earlier.resize(len, u32::MAX);
-                    for &(a, b) in &scratch.gene_edges {
-                        // a < b by construction of find_hamming_edges
-                        let slot = &mut scratch.min_earlier[b as usize];
-                        if a < *slot {
-                            *slot = a;
-                        }
+                    let all = |_, _| true;
+                    find_hamming_edges(gene_umis, self.umi_len, self.hamming_d, all, gene_edges);
+                    // The first of a pair always ranks higher.
+                    for &(first, second) in gene_edges.iter() {
+                        let target = &mut targets[second as usize];
+                        *target = first.min(*target);
                     }
-                    let mut roots = 0u32;
-                    for idx in 0..len {
-                        let r = scratch.min_earlier[idx];
-                        if r != u32::MAX {
-                            scratch.canon[idx] = scratch.canon[r as usize];
-                        } else {
-                            scratch.canon[idx] = idx as u32;
-                            roots += 1;
-                        }
-                    }
-                    roots
                 }
             }
         }
     }
 }
 
+/// Follow corrections to their end. Every rank names the one it is corrected to, which is never a
+/// later one. Returns how many are not corrected.
+pub fn follow(targets: &mut [u32]) -> u32 {
+    let mut roots = 0;
+    for rank in 0..targets.len() {
+        let target = targets[rank] as usize;
+        roots += u32::from(target == rank);
+        targets[rank] = targets[target];
+    }
+    roots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smallvec::smallvec;
+    use smallvec::{smallvec, SmallVec};
 
     struct Lcg(u64);
     impl Lcg {
@@ -1014,6 +1105,28 @@ mod tests {
         out
     }
 
+    /// Encode classes given in genome-major order.
+    fn section(
+        encoder: HybridEncoder,
+        n_cells: u32,
+        cells: &[u32],
+        umis: &[u32],
+        chroms: &[SmallVec<[u32; 4]>],
+    ) -> HybridSection {
+        let mut blocks = CellBlocks::default();
+        for cell in 0..n_cells {
+            let mine = || (0..cells.len()).filter(|&i| cells[i] == cell);
+            let umis: Vec<u32> = mine().map(|i| umis[i]).collect();
+            let chroms: Vec<_> = mine().filter_map(|i| chroms.get(i).cloned()).collect();
+            let share = |a, b| has_shared_chrom(&chroms[a as usize], &chroms[b as usize]);
+            encoder.cell(&umis, share, &mut blocks);
+        }
+        let homopolymers = (0..umis.len() as u32)
+            .filter(|&class| is_homopolymer(umis[class as usize], encoder.umi_len))
+            .collect();
+        encoder.assemble(blocks.iter(), homopolymers)
+    }
+
     fn brute_force_edges(umis: &[u32], d: u8) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         for i in 0..umis.len() {
@@ -1030,7 +1143,7 @@ mod tests {
     fn pigeonhole_matches_bruteforce_across_lengths_and_radii() {
         let mut rng = Lcg(0x1234_5678_9abc_def0);
         let mut got = Vec::new();
-        for &len in &[2u8, 4, 8, 10, 12, 14, 16] {
+        for &len in &[2u8, 3, 4, 5, 8, 9, 10, 12, 14, 15, 16] {
             for &d in &[1u8, 2] {
                 for &(n_true, n_err) in &[(10, 3), (80, 15), (250, 40)] {
                     let cap = (1usize << (2 * (len.min(10) as usize))).min(n_true);
@@ -1059,25 +1172,20 @@ mod tests {
             }
         }
         for &d in &[1u8, 2] {
-            let built = HybridUmiStore::build(
-                3,
-                8,
-                d,
-                UmiEdgeScope::All,
-                &cell_of_class,
-                &umi_of_class,
-                None,
-            )
-            .unwrap();
-            let raw = built.encoded_bytes.as_ref().unwrap();
-            let decoded = HybridUmiStore::decode(raw, 3, &cell_of_class).unwrap();
-            assert_eq!(built.cells, decoded.cells);
+            let encoder = HybridEncoder::new(8, d, UmiEdgeScope::All).unwrap();
+            let built = section(encoder, 3, &cell_of_class, &umi_of_class, &[]);
+            let decoded = HybridUmiStore::decode(&built.bytes, 3, &cell_of_class).unwrap();
+            assert_eq!(decoded.encode().unwrap().bytes, built.bytes);
             let mut expected_stats = built.stats.clone();
             expected_stats.short_circuited_cells = 0; // ingest-only telemetry
             assert_eq!(expected_stats, decoded.stats);
             assert_eq!(built.stats.short_circuited_cells, u64::from(d == 2));
             // Cell 2 (1320 L=8 UMIs) must switch to ConcreteUmis under All edges!
             assert!(matches!(decoded.cells[2], CellUmiData::ConcreteUmis(_)));
+
+            let mut pairs = brute_force_edges(&umi_of_class, d);
+            pairs.retain(|&(a, b)| cell_of_class[a as usize] == cell_of_class[b as usize]);
+            assert_eq!(decoded.edges(&cell_of_class), pairs);
 
             // Verify exact gene-group collapse equivalence against brute-force global edges on cell 1 & cell 2
             let mut scratch = HybridCollapseScratch::default();
@@ -1093,8 +1201,9 @@ mod tests {
                     .collect();
                 order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-                let roots_hyb = decoded.collapse_gene_group(cid, &order, &mut scratch);
-                let canon_hyb = scratch.canon.clone();
+                decoded.targets(cid, &order, &mut scratch);
+                let roots_hyb = follow(&mut scratch.targets);
+                let canon_hyb = scratch.targets.clone();
 
                 // Reference brute-force collapse directly on concrete UMI values
                 let mut canon_ref = vec![0u32; order.len()];
@@ -1124,6 +1233,74 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_compare_like_their_sequences() {
+        let mut rng = Lcg(0x0123_4567_89ab_cdef);
+        for (len, d) in [(6, 1), (6, 2), (8, 1), (12, 1), (16, 1)] {
+            let (mut cells, mut umis) = (Vec::new(), Vec::new());
+            for (cell, n) in (0..).zip([1, 2, 40, 300]) {
+                let mut mine = random_unique_umis(&mut rng, len, n, n / 2);
+                for base in 0..4 {
+                    let repeated = (0..len).fold(0, |umi, _| umi << 2 | base);
+                    if !mine.contains(&repeated) {
+                        mine.push(repeated);
+                    }
+                }
+                cells.resize(cells.len() + mine.len(), cell);
+                umis.extend(mine);
+            }
+            let encoder = HybridEncoder::new(len, d, UmiEdgeScope::All).unwrap();
+            let built = section(encoder, 4, &cells, &umis, &[]);
+            assert_eq!(built.encoding(), "cell-hybrid-v2");
+            let store = HybridUmiStore::decode(&built.bytes, 4, &cells).unwrap();
+            let order = store.sequence_order().unwrap().unwrap();
+            let unpacked = |class: usize| evidence_io::umi::unpack(umis[class], len as usize);
+            for class in 0..umis.len() {
+                let mut bases = unpacked(class);
+                bases.dedup();
+                assert_eq!(store.is_homopolymer(class as u32), bases.len() == 1);
+            }
+            // Any two members of a group must compare correctly, not only direct neighbours.
+            let mut linked = 0;
+            for group in groups(umis.len(), store.edges(&cells).into_iter())
+                .chunk_by(|a, b| a.0 == b.0)
+            {
+                for &(_, a) in group {
+                    for &(_, b) in group {
+                        let cell = cells[a as usize];
+                        assert_eq!(cell, cells[b as usize]);
+                        assert_eq!(
+                            order.key(cell, a).cmp(&order.key(cell, b)),
+                            unpacked(a as usize).cmp(&unpacked(b as usize)),
+                        );
+                        linked += 1;
+                    }
+                }
+            }
+            assert!(linked > 100);
+
+            // Version 1 keeps none of this and is written again as it was.
+            let blocks = |cells: &[CellUmiData]| {
+                HybridUmiStore { cells: cells.to_vec(), sequences: None, ..store.clone() }
+                    .encode()
+                    .unwrap()
+            };
+            let old = blocks(&store.cells);
+            assert_eq!(old.encoding(), "cell-hybrid-v1");
+            let read = HybridUmiStore::decode(&old.bytes, 4, &cells).unwrap();
+            assert!(read.sequence_order().unwrap().is_none());
+            assert_eq!(read.encode().unwrap().bytes, old.bytes);
+            assert_eq!(read.cells, store.cells);
+            // Bits that are missing or left over are noticed.
+            for change in [-1i32, 1] {
+                let mut broken = store.clone();
+                let bits = &mut broken.sequences.as_mut().unwrap().order;
+                bits.resize((bits.len() as i32 + change) as usize, 0);
+                assert!(broken.sequence_order().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn non_monotonicity_path_and_cross_chrom_paralog_preservation() {
         // Canonical 3-vertex Hamming-1 path: u = AAAAAAAA (0), v = AAAAAAAT (3), w = AAAAAATT (15)
         let u = evidence_io::umi::pack(b"AAAAAAAA").unwrap();
@@ -1145,19 +1322,9 @@ mod tests {
             smallvec![6],    // w: chr7
             smallvec![1],    // z: chr2 (disjoint!)
         ];
-        let store = HybridUmiStore::build(
-            1,
-            8,
-            1,
-            UmiEdgeScope::SameChrom,
-            &cell_of_class,
-            &umi_of_class,
-            Some(&chroms),
-        )
-        .unwrap();
-        let decoded =
-            HybridUmiStore::decode(store.encoded_bytes.as_ref().unwrap(), 1, &cell_of_class)
-                .unwrap();
+        let encoder = HybridEncoder::new(8, 1, UmiEdgeScope::SameChrom).unwrap();
+        let built = section(encoder, 1, &cell_of_class, &umi_of_class, &chroms);
+        let decoded = HybridUmiStore::decode(&built.bytes, 1, &cell_of_class).unwrap();
         assert_eq!(decoded.stats.stored_local_edges, 2); // (u, v) and (v, w); (u, z) pruned!
 
         // Non-monotonicity check on (u, v, w) = classes (0, 1, 2):
@@ -1165,11 +1332,13 @@ mod tests {
         let mut scratch = HybridCollapseScratch::default();
         let mut order_a = vec![(0u32, 2u32), (1, 4), (2, 2)];
         order_a.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        assert_eq!(decoded.collapse_gene_group(0, &order_a, &mut scratch), 1);
+        decoded.targets(0, &order_a, &mut scratch);
+        assert_eq!(follow(&mut scratch.targets), 1);
 
         // Case B: counts (4, 2, 4) -> u(4) absorbs v(2), leaving w(4) separate => 2 molecules!
         let mut order_b = vec![(0u32, 4u32), (1, 2), (2, 4)];
         order_b.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        assert_eq!(decoded.collapse_gene_group(0, &order_b, &mut scratch), 2);
+        decoded.targets(0, &order_b, &mut scratch);
+        assert_eq!(follow(&mut scratch.targets), 2);
     }
 }

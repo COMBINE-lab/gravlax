@@ -11,19 +11,22 @@
 
 use anyhow::Result;
 use clap::Args as ClapArgs;
+use evidence_io::chunk::{ColumnBits, COLUMNS};
 use evidence_io::format::{Cursor, SectionReader};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::archivecmd::read_chunk_index;
+use crate::archivecmd::{print_columns, read_chunk_index, read_dicts};
 use crate::rows::SAME_SHAPE;
 
 #[derive(ClapArgs)]
 pub struct Args {
     archive: PathBuf,
-    /// Write each chunk stream (concatenated across chunks) and each dictionary/index section as
-    /// a raw .bin into this directory, for external recompression experiments.
+    /// Write each dictionary/index section, and for archives of the older layout each chunk stream
+    /// (concatenated across chunks), as a raw .bin into this directory, for external recompression
+    /// experiments.
     #[arg(long)]
     dump_dir: Option<PathBuf>,
 }
@@ -52,6 +55,41 @@ fn entropy_report(name: &str, hist: &FxHashMap<u64, u64>, stream_bytes: usize) {
     );
 }
 
+/// Total bits of each molecule column of an archive in the current layout.
+fn column_bits(r: &mut SectionReader) -> Result<ColumnBits> {
+    let dictionaries = read_dicts(r)?;
+    let chunks = read_chunk_index(r)?;
+    let reader = dictionaries.chunks(r);
+    let bits = chunks.par_iter().enumerate().map(|(i, info)| reader.column_bits(i, info));
+    let add = |mut a: ColumnBits, b: ColumnBits| {
+        a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        Ok(a)
+    };
+    bits.try_reduce(|| [0.0; COLUMNS.len()], add)
+}
+
+fn is_chunk(name: &str) -> bool {
+    name.starts_with('c') && name[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Write the contents of all sections but the chunks.
+fn dump_sections(r: &mut SectionReader, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let names: Vec<String> = r.names().filter(|name| !is_chunk(name)).map(Into::into).collect();
+    let mut coc_all = Vec::new();
+    for name in names {
+        let raw = r.read(&name)?;
+        if name.starts_with("coc.") {
+            coc_all.extend_from_slice(&raw);
+            continue;
+        }
+        std::fs::File::create(dir.join(format!("section.{name}.bin")))?.write_all(&raw)?;
+    }
+    std::fs::File::create(dir.join("section.cellofclass.bin"))?.write_all(&coc_all)?;
+    println!("dumped to {}", dir.display());
+    Ok(())
+}
+
 pub fn run(args: Args) -> Result<()> {
     let mut r = SectionReader::open(&args.archive)?;
 
@@ -61,7 +99,7 @@ pub fn run(args: Args) -> Result<()> {
     println!("== sections (raw -> zstd) ==");
     let entries: Vec<_> = r.entries().to_vec();
     for (name, _, raw, comp) in &entries {
-        if name.starts_with('c') && name[1..].chars().all(|c| c.is_ascii_digit()) {
+        if is_chunk(name) {
             chunk_raw += raw;
             chunk_comp += comp;
             n_chunks += 1;
@@ -76,9 +114,17 @@ pub fn run(args: Args) -> Result<()> {
     println!("  coc x{n_coc}: {:.3} MB -> {:.3} MB", coc_raw as f64 / 1e6, coc_comp as f64 / 1e6);
     println!("  chunks x{n_chunks}: {:.3} MB -> {:.3} MB", chunk_raw as f64 / 1e6, chunk_comp as f64 / 1e6);
 
+    if r.has("models") {
+        print_columns(&column_bits(&mut r)?);
+        if let Some(dir) = &args.dump_dir {
+            dump_sections(&mut r, dir)?;
+        }
+        return Ok(());
+    }
+
     // ---- 2. Split chunk streams ----
     let chunks = read_chunk_index(&mut r)?;
-    let tables = crate::archivecmd::read_rans_tables(&mut r)?;
+    let tables = crate::archivecmd::v2::read_rans_tables(&mut r)?;
     // rANS-coded streams (class, weight, rep.pos, mm.pos, mm.weight) are decoded back to varints
     // per chunk so every downstream analysis keeps its value semantics.
     const RANS_AT: [(usize, usize); 5] = [(1, 0), (3, 1), (4, 2), (6, 3), (9, 4)];
@@ -106,24 +152,10 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     if let Some(dir) = &args.dump_dir {
-        std::fs::create_dir_all(dir)?;
+        dump_sections(&mut r, dir)?;
         for (name, s) in STREAM_NAMES.iter().zip(&streams) {
             std::fs::File::create(dir.join(format!("stream.{name}.bin")))?.write_all(s)?;
         }
-        let mut coc_all = Vec::new();
-        for (name, _, _, _) in &entries {
-            if name.starts_with('c') && name[1..].chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let raw = r.read(name)?;
-            if name.starts_with("coc.") {
-                coc_all.extend_from_slice(&raw);
-                continue;
-            }
-            std::fs::File::create(dir.join(format!("section.{name}.bin")))?.write_all(&raw)?;
-        }
-        std::fs::File::create(dir.join("section.cellofclass.bin"))?.write_all(&coc_all)?;
-        println!("dumped to {}", dir.display());
     }
 
     // ---- 3. Value-level order-0 entropy per stream ----

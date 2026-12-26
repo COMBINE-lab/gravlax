@@ -5,7 +5,8 @@ use super::{
     resources::{Member, Resources},
     Engine, Input,
 };
-use crate::archivecmd::{decode_chunk, read_chunk_index, ChunkInfo, LazyArchive};
+use crate::archivecmd::{read_chunk_index, ChunkInfo, LazyArchive};
+use crate::shapes::Dictionaries;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use serde_json::json;
@@ -271,6 +272,8 @@ fn load_chunks(
     selected: &[usize],
     seen: &mut BTreeSet<usize>,
     records: &mut Vec<Evidence>,
+    dictionaries: &mut Dictionaries,
+    alternatives: bool,
     totals: &mut Totals,
     input: &Input,
     terminal: bool,
@@ -317,13 +320,8 @@ fn load_chunks(
     };
     for selected_window in pending.chunks(window) {
         let decoded: Vec<_> = {
-            let (reader, tables) = la.reader_and_tables();
-            let reader = &*reader;
-            let decode = |&i: &usize| -> Result<_> {
-                let (compressed, raw_len) = reader.read_compressed_at(&format!("c{i}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                Ok((i, decode_chunk(&raw, &chunks[i], None, tables)?))
-            };
+            let reader = la.chunks(alternatives)?;
+            let decode = |&i: &usize| -> Result<_> { Ok((i, reader.read(i, &chunks[i])?)) };
             if input.engine == Engine::Auto && selected_window.len() > 1 {
                 selected_window
                     .par_iter()
@@ -333,7 +331,8 @@ fn load_chunks(
                 selected_window.iter().map(decode).collect::<Result<_>>()?
             }
         };
-        for (i, mut molecules) in decoded {
+        for (i, chunk) in decoded {
+            let mut molecules = dictionaries.adopt(chunk)?;
             la.prefetch_coc(molecules.iter().map(|m| m.umi_class))?;
             for m in &mut molecules {
                 m.cell = la.cell_of_cached(m.umi_class)?;
@@ -652,10 +651,10 @@ fn enumerate(plan: &Plan, resources: &Resources, input: &Input) -> Result<Table>
         let mut la = LazyArchive::open(&member.path)?;
         verify_root(&mut la, member, &explanation)?;
         let chunks = read_chunk_index(la.reader())?;
-        let shapes = la.shapes()?;
         let chroms = la.chrom_names.clone();
-        let cells = la.cells()?.to_vec();
+        let cells = la.cells()?.clone();
         let mut records = Vec::new();
+        let mut dictionaries = Dictionaries::default();
         let mut seen = BTreeSet::new();
         totals.timed("archive_setup", start);
         load_chunks(
@@ -664,6 +663,8 @@ fn enumerate(plan: &Plan, resources: &Resources, input: &Input) -> Result<Table>
             &(0..chunks.len()).collect::<Vec<_>>(),
             &mut seen,
             &mut records,
+            &mut dictionaries,
+            false,
             &mut totals,
             input,
             false,
@@ -683,7 +684,7 @@ fn enumerate(plan: &Plan, resources: &Resources, input: &Input) -> Result<Table>
         let mut ev = Evaluator {
             data: Data {
                 records: &records,
-                shapes: &shapes,
+                shapes: &dictionaries.shapes,
                 patterns: &[],
                 chroms: &chroms,
             },
@@ -728,10 +729,7 @@ fn enumerate(plan: &Plan, resources: &Resources, input: &Input) -> Result<Table>
                 continue;
             }
             let cell = records[indices[0]].molecule.cell;
-            let barcode = String::from_utf8(
-                crate::querycmd::unpack_cell_bytes(cells[cell as usize]).to_vec(),
-            )?;
-            let fields = resources.row(member, &barcode)?;
+            let fields = resources.row(member, &cells.text(cell))?;
             let scope = Scope {
                 records: &indices,
                 record: None,
@@ -807,10 +805,8 @@ fn execute_member(
     verify_root(&mut la, member, explanation)?;
     let chunks = read_chunk_index(la.reader())?;
     let (initial, routing) = routes(plan, &mut la, &chunks, input.allow_full_scan)?;
-    let shapes = la.shapes()?;
-    let patterns = la.patterns()?;
     let chroms = la.chrom_names.clone();
-    let cells = la.cells()?.to_vec();
+    let cells = la.cells()?.clone();
     totals.source_cells += cells.len() as u64;
     let source_units = match plan.unit {
         Unit::Record => chunks.iter().map(|c| u64::from(c.n_mols)).sum(),
@@ -821,6 +817,7 @@ fn execute_member(
     totals.source_units += source_units;
     let mut seen = BTreeSet::new();
     let mut records = Vec::new();
+    let mut dictionaries = Dictionaries::default();
     totals.timed("archive_setup", start);
     load_chunks(
         &mut la,
@@ -828,6 +825,8 @@ fn execute_member(
         &initial,
         &mut seen,
         &mut records,
+        &mut dictionaries,
+        true,
         totals,
         input,
         plan.terminal,
@@ -836,8 +835,8 @@ fn execute_member(
     let mut ev = Evaluator {
         data: Data {
             records: &records,
-            shapes: &shapes,
-            patterns: &patterns,
+            shapes: &dictionaries.shapes,
+            patterns: &dictionaries.patterns,
             chroms: &chroms,
         },
         steps: totals.steps,
@@ -911,6 +910,8 @@ fn execute_member(
             &closure_chunks,
             &mut seen,
             &mut records,
+            &mut dictionaries,
+            true,
             totals,
             input,
             plan.terminal,
@@ -923,6 +924,8 @@ fn execute_member(
             &(0..chunks.len()).collect::<Vec<_>>(),
             &mut seen,
             &mut records,
+            &mut dictionaries,
+            true,
             totals,
             input,
             false,
@@ -961,8 +964,8 @@ fn execute_member(
     let mut ev = Evaluator {
         data: Data {
             records: &records,
-            shapes: &shapes,
-            patterns: &patterns,
+            shapes: &dictionaries.shapes,
+            patterns: &dictionaries.patterns,
             chroms: &chroms,
         },
         steps: totals.steps,
@@ -992,10 +995,7 @@ fn execute_member(
             let row = if cell == u32::MAX {
                 BTreeMap::from([("sample".into(), Value::String(member.sample.clone()))])
             } else {
-                let barcode = String::from_utf8(
-                    crate::querycmd::unpack_cell_bytes(cells[cell as usize]).to_vec(),
-                )?;
-                resources.row(member, &barcode)?
+                resources.row(member, &cells.text(cell))?
             };
             let scope = Scope {
                 records: &[],
@@ -1074,11 +1074,12 @@ fn execute_member(
         } else {
             records[indices[0]].molecule.cell
         };
-        let packed = *cells.get(cell as usize).context("invalid cell id")?;
+        if cell as usize >= cells.len() {
+            bail!("invalid cell id");
+        }
         let row_cell = if sample_only { 0 } else { cell };
         if let std::collections::btree_map::Entry::Vacant(entry) = cell_rows.entry(row_cell) {
-            let barcode = String::from_utf8(crate::querycmd::unpack_cell_bytes(packed).to_vec())?;
-            entry.insert(resources.row(member, &barcode)?);
+            entry.insert(resources.row(member, &cells.text(row_cell))?);
         }
         let row = cell_rows.get_mut(&row_cell).expect("initialized cell row");
         if needs_unit_id {

@@ -7,11 +7,13 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use evidence_io::format::{SectionReader, SEEKABLE_VERSION, VERSION};
+use evidence_io::format::{SectionReader, MAGIC, SEEKABLE_VERSION, VERSION};
+use rayon::prelude::*;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const PROJECT_MANIFEST: &str = "aie-project.yaml";
@@ -481,27 +483,24 @@ fn validate_fast_archive_structure(
     meta: &Value,
     names: &BTreeSet<String>,
 ) -> Result<Vec<crate::archivecmd::ChunkInfo>> {
-    if names.contains("shapes") == names.contains(crate::shapecodec::SECTION) {
-        bail!("archive must have exactly one supported shape dictionary");
+    let native = archive.is_native();
+    if native {
+        require_sections(names, &["barcodes", "chains"])?;
+        if names.contains("edges") == names.contains(crate::umicodec::SECTION) {
+            bail!("archive must have exactly one kind of UMI evidence");
+        }
+        meta_u64(meta, "chains")?;
+    } else {
+        if names.contains("shapes") == names.contains(crate::shapecodec::SECTION) {
+            bail!("archive must have exactly one supported shape dictionary");
+        }
+        require_sections(names, &["cells", "rans.tables", "index.junctions", "edges"])?;
+        meta_u64(meta, "shapes")?;
     }
-    require_sections(
-        names,
-        &[
-            "meta",
-            "chroms",
-            "cells",
-            "patterns",
-            "rans.tables",
-            "index.chunks",
-            "index.junctions",
-            "index.jpost",
-            "edges",
-        ],
-    )?;
+    require_sections(names, &["meta", "chroms", "patterns", "index.chunks", "index.jpost"])?;
     let molecules = meta_u64(meta, "mols")?;
     let classes = meta_u64(meta, "classes")?;
     let cells = meta_u64(meta, "cells")?;
-    meta_u64(meta, "shapes")?;
     meta_u64(meta, "patterns")?;
     let chunk_bp = meta_u64(meta, "chunk_bp")?;
     if chunk_bp == 0 || chunk_bp > u32::MAX as u64 {
@@ -523,20 +522,9 @@ fn validate_fast_archive_structure(
         }
     }
 
-    let expected_cell_bytes = cells
-        .checked_mul(4)
-        .context("cell dictionary length overflow")?;
-    let actual_cell_bytes = archive
-        .reader()
-        .entries()
-        .iter()
-        .find(|(name, _, _, _)| name == "cells")
-        .map(|(_, _, raw_len, _)| *raw_len)
-        .context("archive is missing required section cells")?;
-    if actual_cell_bytes != expected_cell_bytes {
-        bail!(
-            "cells section has {actual_cell_bytes} raw bytes for meta.cells={cells}; expected {expected_cell_bytes}"
-        );
+    let listed_cells = archive.cells()?.len() as u64;
+    if listed_cells != cells {
+        bail!("barcode dictionary lists {listed_cells} cells for meta.cells={cells}");
     }
 
     let chunks = crate::archivecmd::read_chunk_index(archive.reader())?;
@@ -661,50 +649,28 @@ fn validate_shape_at(
     Ok(())
 }
 
-fn validate_archive_semantics(
-    path: &Path,
-    meta: &Value,
-    chunks: &[crate::archivecmd::ChunkInfo],
-) -> Result<(u64, usize)> {
-    use crate::rows::SAME_SHAPE;
+/// What the checks of one chunk need to know about the whole archive.
+struct ArchiveFacts<'a> {
+    dictionaries: &'a crate::archivecmd::Dicts,
+    access: Option<&'a crate::accessindex::Index>,
+    /// Donor and acceptor of the junctions that postings promise for each chunk, sorted.
+    promised_junctions: &'a [Vec<(u32, u32)>],
+}
 
-    let reader = SectionReader::open(path)?;
-    let verified_bytes = reader.verify_all_payloads()?;
-    let mut reader = SectionReader::open(path)?;
-    let dictionaries = crate::archivecmd::read_dicts(&mut reader)?;
-    let expected_cells =
-        usize::try_from(meta_u64(meta, "cells")?).context("meta.cells exceeds usize")?;
-    let expected_shapes =
-        usize::try_from(meta_u64(meta, "shapes")?).context("meta.shapes exceeds usize")?;
-    let expected_patterns =
-        usize::try_from(meta_u64(meta, "patterns")?).context("meta.patterns exceeds usize")?;
-    let expected_classes =
-        u32::try_from(meta_u64(meta, "classes")?).context("meta.classes exceeds u32")?;
-    let expected_molecules =
-        usize::try_from(meta_u64(meta, "mols")?).context("meta.mols exceeds usize")?;
-    if dictionaries.cells.len() != expected_cells
-        || dictionaries.shapes.len() != expected_shapes
-        || dictionaries.patterns.len() != expected_patterns
-        || dictionaries.n_classes != expected_classes
-        || dictionaries.n_mols != expected_molecules
-    {
-        bail!("decoded dictionary counts disagree with archive metadata");
-    }
-    for (class, &cell) in dictionaries.cell_of_class.iter().enumerate() {
-        if cell as usize >= dictionaries.cells.len() {
-            bail!("class {class} references missing cell {cell}");
-        }
-    }
-    for (pattern_index, pattern) in dictionaries.patterns.iter().enumerate() {
+fn validate_patterns(
+    patterns: &[Vec<crate::rows::PatAlt>],
+    shapes: usize,
+    chroms: usize,
+) -> Result<()> {
+    for (pattern_index, pattern) in patterns.iter().enumerate() {
         for (alternative_index, alternative) in pattern.iter().enumerate() {
-            if alternative.chrom as usize >= dictionaries.chrom_names.len() {
+            if alternative.chrom as usize >= chroms {
                 bail!(
                     "pattern {pattern_index} alternative {alternative_index} references missing chromosome {}",
                     alternative.chrom
                 );
             }
-            if alternative.shape != SAME_SHAPE
-                && alternative.shape as usize >= dictionaries.shapes.len()
+            if alternative.shape != crate::rows::SAME_SHAPE && alternative.shape as usize >= shapes
             {
                 bail!(
                     "pattern {pattern_index} alternative {alternative_index} references missing shape {}",
@@ -713,126 +679,232 @@ fn validate_archive_semantics(
             }
         }
     }
+    Ok(())
+}
 
-    let mut decoded_molecules = 0usize;
-    let access = if reader.has(crate::accessindex::SECTION) {
-        Some(crate::accessindex::Index::decode(&reader.read(crate::accessindex::SECTION)?, chunks.len(), dictionaries.n_classes, dictionaries.chrom_names.len())?)
-    } else { None };
-    let mut verified_access_postings=0usize;
-    let mut next_class = 0u32;
-    for (chunk_index, info) in chunks.iter().enumerate() {
-        if info.class_base != next_class {
+/// What a chunk contributes to the indexes of its archive.
+struct ChunkCounts {
+    /// Postings of the access index.
+    postings: usize,
+    /// Donor, acceptor and number of alignments of every junction.
+    junctions: BTreeMap<(u32, u32), u64>,
+}
+
+/// Check one decoded chunk, which introduces the classes from its base up to `next_base`.
+fn validate_chunk(
+    chunk_index: usize,
+    info: &crate::archivecmd::ChunkInfo,
+    next_base: u32,
+    records: &crate::shapes::ChunkRecords,
+    facts: &ArchiveFacts<'_>,
+) -> Result<ChunkCounts> {
+    use crate::rows::SAME_SHAPE;
+
+    let dictionaries = facts.dictionaries;
+    let (molecules, shapes, patterns) = (&records.mols, &records.shapes, &records.patterns);
+    if molecules.len() != info.n_mols as usize {
+        bail!("chunk {chunk_index} decoded molecule count disagrees with its index");
+    }
+    let postings = match facts.access {
+        Some(index) => index.verify_chunk(chunk_index as u32, info.class_base, records)?,
+        None => 0,
+    };
+    let mut cells = HashSet::new();
+    let mut previous_anchor = None;
+    let mut next_class = info.class_base;
+    let mut junctions: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    let mut observe = |position: u32, shape: u32| {
+        for pair in shapes[shape as usize].blocks.windows(2) {
+            let junction = (position + pair[0].0 + pair[0].1, position + pair[1].0);
+            *junctions.entry(junction).or_default() += 1;
+        }
+    };
+    for (molecule_index, molecule) in molecules.iter().enumerate() {
+        let context = format!("chunk {chunk_index} molecule {molecule_index}");
+        if molecule.cell as usize >= dictionaries.cells.len() {
+            bail!("{context} references missing cell {}", molecule.cell);
+        }
+        if molecule.umi_class >= dictionaries.n_classes {
+            bail!("{context} references missing class {}", molecule.umi_class);
+        }
+        if molecule.umi_class == next_class {
+            next_class = next_class.checked_add(1).context("class count overflow")?;
+        } else if molecule.umi_class > next_class {
             bail!(
-                "chunk {chunk_index} class base {} does not follow decoded class count {next_class}",
-                info.class_base
+                "{context} references class {} before its introduction",
+                molecule.umi_class
             );
         }
-        let raw = reader.read(&format!("c{chunk_index}"))?;
-        let molecules = crate::archivecmd::decode_chunk(
-            &raw,
-            info,
-            Some(&dictionaries.cell_of_class),
-            &dictionaries.rans_tables,
-        )?;
-        if molecules.len() != info.n_mols as usize {
-            bail!("chunk {chunk_index} decoded molecule count disagrees with its index");
+        cells.insert(molecule.cell);
+        if molecule.chains.is_empty() && molecule.mms.is_empty() {
+            bail!("{context} has no evidence children");
         }
-        if let Some(index)=&access {
-            verified_access_postings += index.verify_chunk(chunk_index as u32, info.class_base, &molecules, &dictionaries.shapes, &dictionaries.patterns)?;
+        for chain in &molecule.chains {
+            if chain.weight == 0 || chain.reps.is_empty() {
+                bail!("{context} has an empty or zero-weight chain");
+            }
+            for &(position, shape) in &chain.reps {
+                validate_shape_at(position, shape, shapes, &context)?;
+                observe(position, shape);
+            }
         }
-        let mut cells = HashSet::new();
-        let mut previous_anchor = None;
-        for (molecule_index, molecule) in molecules.iter().enumerate() {
-            let context = format!("chunk {chunk_index} molecule {molecule_index}");
-            if molecule.cell as usize >= dictionaries.cells.len() {
-                bail!("{context} references missing cell {}", molecule.cell);
+        for &(position, shape, pattern, weight) in &molecule.mms {
+            if weight == 0 {
+                bail!("{context} has a zero-weight multimapper");
             }
-            if molecule.umi_class >= dictionaries.n_classes {
-                bail!("{context} references missing class {}", molecule.umi_class);
+            validate_shape_at(position, shape, shapes, &context)?;
+            observe(position, shape);
+            let alternatives = patterns
+                .get(pattern as usize)
+                .with_context(|| format!("{context} references missing pattern {pattern}"))?;
+            for alternative in alternatives {
+                let alternative_position = i64::from(position)
+                    .checked_add(alternative.offset)
+                    .context("alternative placement coordinate overflow")?;
+                let alternative_position = u32::try_from(alternative_position)
+                    .with_context(|| format!("{context} alternative lies outside u32"))?;
+                let alternative_shape = if alternative.shape == SAME_SHAPE {
+                    shape
+                } else {
+                    alternative.shape
+                };
+                validate_shape_at(alternative_position, alternative_shape, shapes, &context)?;
             }
-            if molecule.umi_class == next_class {
-                next_class = next_class.checked_add(1).context("class count overflow")?;
-            } else if molecule.umi_class > next_class {
-                bail!(
-                    "{context} references class {} before its introduction",
-                    molecule.umi_class
-                );
-            }
-            cells.insert(molecule.cell);
-            if molecule.chains.is_empty() && molecule.mms.is_empty() {
-                bail!("{context} has no evidence children");
-            }
-            for chain in &molecule.chains {
-                if chain.weight == 0 || chain.reps.is_empty() {
-                    bail!("{context} has an empty or zero-weight chain");
-                }
-                for &(position, shape) in &chain.reps {
-                    validate_shape_at(position, shape, &dictionaries.shapes, &context)?;
-                }
-            }
-            for &(position, shape, pattern, weight) in &molecule.mms {
-                if weight == 0 {
-                    bail!("{context} has a zero-weight multimapper");
-                }
-                validate_shape_at(position, shape, &dictionaries.shapes, &context)?;
-                let alternatives = dictionaries
-                    .patterns
-                    .get(pattern as usize)
-                    .with_context(|| format!("{context} references missing pattern {pattern}"))?;
-                for alternative in alternatives {
-                    let alternative_position = i64::from(position)
-                        .checked_add(alternative.offset)
-                        .context("alternative placement coordinate overflow")?;
-                    let alternative_position = u32::try_from(alternative_position)
-                        .with_context(|| format!("{context} alternative lies outside u32"))?;
-                    let alternative_shape = if alternative.shape == SAME_SHAPE {
-                        shape
-                    } else {
-                        alternative.shape
-                    };
-                    validate_shape_at(
-                        alternative_position,
-                        alternative_shape,
-                        &dictionaries.shapes,
-                        &context,
-                    )?;
-                }
-            }
-            let anchor = molecule.anchor();
-            if anchor < info.bin_start || anchor > info.max_anchor {
-                bail!("{context} anchor lies outside its indexed range");
-            }
-            if previous_anchor.is_some_and(|previous| anchor < previous) {
-                bail!("chunk {chunk_index} molecule anchors are not sorted");
-            }
-            previous_anchor = Some(anchor);
         }
-        if previous_anchor != Some(info.max_anchor) {
-            bail!("chunk {chunk_index} max anchor disagrees with decoded molecules");
+        let anchor = molecule.anchor();
+        if anchor < info.bin_start || anchor > info.max_anchor {
+            bail!("{context} anchor lies outside its indexed range");
         }
-        if cells.len() != info.n_cells as usize {
-            bail!("chunk {chunk_index} distinct-cell count disagrees with its index");
+        if previous_anchor.is_some_and(|previous| anchor < previous) {
+            bail!("chunk {chunk_index} molecule anchors are not sorted");
         }
-        decoded_molecules = decoded_molecules
-            .checked_add(molecules.len())
-            .context("decoded molecule count overflow")?;
+        previous_anchor = Some(anchor);
     }
-    if next_class != dictionaries.n_classes {
+    if previous_anchor != Some(info.max_anchor) {
+        bail!("chunk {chunk_index} max anchor disagrees with decoded molecules");
+    }
+    if cells.len() != info.n_cells as usize {
+        bail!("chunk {chunk_index} distinct-cell count disagrees with its index");
+    }
+    if next_class != next_base {
         bail!(
-            "decoded chunks introduce {next_class} classes, expected {}",
-            dictionaries.n_classes
+            "chunk {chunk_index} introduces classes up to {next_class}, but the next chunk starts at {next_base}"
         );
     }
-    if access.as_ref().is_some_and(|index|index.posting_count()!=verified_access_postings) {
+    if !junctions.keys().eq(&facts.promised_junctions[chunk_index]) {
+        bail!("junction postings disagree with the alignments of chunk {chunk_index}");
+    }
+    Ok(ChunkCounts { postings, junctions })
+}
+
+fn validate_archive_semantics(
+    path: &Path,
+    meta: &Value,
+    chunks: &[crate::archivecmd::ChunkInfo],
+) -> Result<(u64, usize)> {
+    let reader = SectionReader::open(path)?;
+    let verified_bytes = reader.verify_all_payloads()?;
+    let mut reader = SectionReader::open(path)?;
+    let dictionaries = crate::archivecmd::read_dicts(&mut reader)?;
+    if let Some(umis) = &dictionaries.umi_hybrid {
+        umis.sequence_order().context("umi.hybrid")?;
+    }
+    for (field, decoded) in dictionaries.counts() {
+        let expected = meta_u64(meta, field)?;
+        if decoded != expected {
+            bail!("decoded {decoded} {field}, but archive metadata declares {expected}");
+        }
+    }
+    for (class, &cell) in dictionaries.cell_of_class.iter().enumerate() {
+        if cell as usize >= dictionaries.cells.len() {
+            bail!("class {class} references missing cell {cell}");
+        }
+    }
+    for (a, b) in crate::archivecmd::read_edges(&mut reader)? {
+        if a >= b || b >= dictionaries.n_classes {
+            bail!("UMI edge {a}-{b} does not join two classes of the archive");
+        }
+        if dictionaries.cell_of_class[a as usize] != dictionaries.cell_of_class[b as usize] {
+            bail!("UMI edge {a}-{b} joins classes of different cells");
+        }
+    }
+
+    let access = if reader.has(crate::accessindex::SECTION) {
+        Some(crate::accessindex::Index::decode(
+            &reader.read(crate::accessindex::SECTION)?,
+            chunks.len(),
+            dictionaries.n_classes,
+            dictionaries.chrom_names.len(),
+        )?)
+    } else {
+        None
+    };
+    let mut archive = crate::archivecmd::LazyArchive::open(path)?;
+    let junctions = archive.junction_postings()?;
+    let mut promised = vec![Vec::new(); chunks.len()];
+    for junction in &junctions {
+        for &post in &junction.posts {
+            promised[post as usize].push((junction.donor, junction.acceptor));
+        }
+    }
+    promised.par_iter_mut().for_each(|junctions| junctions.sort_unstable());
+
+    let facts = ArchiveFacts {
+        dictionaries: &dictionaries,
+        access: access.as_ref(),
+        promised_junctions: &promised,
+    };
+    let decoder = dictionaries.chunks(&reader);
+    if let Some(info) = chunks.first().filter(|info| info.class_base != 0) {
+        bail!("the first chunk starts at class {}", info.class_base);
+    }
+    let counts: Vec<ChunkCounts> = chunks
+        .par_iter()
+        .enumerate()
+        .with_max_len(1)
+        .map(|(index, info)| {
+            let next_base =
+                chunks.get(index + 1).map_or(dictionaries.n_classes, |next| next.class_base);
+            let records = decoder.read(index, info)?;
+            if index == 0 || dictionaries.is_native() {
+                // Older archives share one pattern dictionary among all chunks.
+                let (shapes, chroms) = (records.shapes.len(), dictionaries.chrom_names.len());
+                validate_patterns(&records.patterns, shapes, chroms)?;
+            }
+            validate_chunk(index, info, next_base, &records, &facts)
+        })
+        .collect::<Result<_>>()?;
+    let postings = counts.iter().map(|c| c.postings).sum::<usize>();
+    if access.as_ref().is_some_and(|index| index.posting_count() != postings) {
         bail!("access index contains routes absent from source evidence");
     }
-    if decoded_molecules != dictionaries.n_mols {
-        bail!(
-            "molecule count mismatch: {decoded_molecules} decoded vs {} in meta.mols",
-            dictionaries.n_mols
-        );
+    for junction in &junctions {
+        let (donor, acceptor) = (junction.donor, junction.acceptor);
+        let posts = junction.posts.iter().map(|&post| &counts[post as usize].junctions);
+        let found: u64 = posts.map(|found| found[&(donor, acceptor)]).sum();
+        if found != junction.supporting_children {
+            let chrom = &dictionaries.chrom_names[junction.chrom as usize];
+            bail!(
+                "junction {chrom}:{donor}-{acceptor} is listed with {} alignments, but has {found}",
+                junction.supporting_children
+            );
+        }
     }
-    Ok((verified_bytes, decoded_molecules))
+
+    // Tail events name records by position; reading them checks every reference.
+    if let Some(routes) = archive.terminal_tail_routes()?.map(<[_]>::to_vec) {
+        let mut bases = vec![0u64];
+        for info in chunks {
+            bases.push(bases[bases.len() - 1] + u64::from(info.n_mols));
+        }
+        for route in routes {
+            let index = route.chunk as usize;
+            let info = chunks.get(index).context("terminal tails name a missing chunk")?;
+            let identities = archive.identities(index, info)?;
+            archive.terminal_tail_records_projected(route, info, bases[index], &identities)?;
+        }
+    }
+    Ok((verified_bytes, dictionaries.n_mols))
 }
 
 fn inspect_archive(path: &Path, verify_content: bool) -> Result<Value> {
@@ -903,6 +975,12 @@ fn check_annotation(path: &Path) -> Check {
     }
 }
 
+fn starts_like_an_archive(path: &Path) -> bool {
+    let mut start = [0; MAGIC.len()];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start));
+    read.is_ok() && start == *MAGIC
+}
+
 fn check_path(path: &Path, verify_content: bool) -> Check {
     if !path.exists() {
         return Check::new(
@@ -921,6 +999,8 @@ fn check_path(path: &Path, verify_content: bool) -> Check {
     }
     match path.extension().and_then(OsStr::to_str) {
         Some("aie") => check_archive(path, verify_content),
+        // An archive under another name must not pass for lack of a check.
+        _ if starts_like_an_archive(path) => check_archive(path, verify_content),
         Some("aic") => check_annotation(path),
         _ => match std::fs::metadata(path) {
             Ok(metadata) => Check::new(
@@ -1180,6 +1260,16 @@ mod tests {
         let check = check_archive(&path, true);
         assert_eq!(check.status, Status::Fail);
         assert!(check.detail.unwrap().contains("truncated") || check.summary.contains("validated"));
+    }
+
+    #[test]
+    fn archives_are_recognised_by_content_too() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("sample.bak");
+        std::fs::write(&path, "text").unwrap();
+        assert_eq!(check_path(&path, true).status, Status::Pass);
+        std::fs::write(&path, b"AIE0 and then nothing useful").unwrap();
+        assert_eq!(check_path(&path, true).status, Status::Fail);
     }
 
     #[test]

@@ -539,6 +539,7 @@ fn build_planner_model(
                 .context("annotation-comparison view requires annotation B")?,
             gene_key: request.comparison_gene_key,
             solo_strand: request.comparison_solo_strand,
+            umi_filter: Default::default(),
             max_molecule_witnesses: request.max_molecule_witnesses,
             max_row_transitions_per_molecule: request.max_row_transitions_per_molecule,
             allow_identical: request.allow_identical,
@@ -1728,8 +1729,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
+            // Tests run in parallel and can read the same time.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "gravlax-explorer-test-{}-{nonce}",
+                "gravlax-explorer-test-{}-{nonce}-{index}",
                 std::process::id()
             ));
             std::fs::create_dir(&path).unwrap();
@@ -2080,11 +2084,11 @@ mod tests {
         assert_eq!(
             value["resolved_step"]["output_schema_ids"],
             json!([
-                "gravlax.annotation.compare.v1",
+                "gravlax.annotation.compare.v2",
                 "gravlax.annotation.compare.count-deltas.v1",
-                "gravlax.annotation.compare.class-transitions.v1",
+                "gravlax.annotation.compare.class-transitions.v2",
                 "gravlax.annotation.compare.contributing-causes.v1",
-                "gravlax.annotation.compare.witnesses.v1",
+                "gravlax.annotation.compare.witnesses.v2",
             ])
         );
         assert_eq!(

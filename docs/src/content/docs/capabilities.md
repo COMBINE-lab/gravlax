@@ -14,10 +14,14 @@ runs using the same documented parameters.
 The index is built with no annotation, so *every* annotation is a query-time
 input. One index, four annotations, no rebuild: replaying GENCODE v32, v48,
 v49, and a withheld-feature panel against the same PBMC index deviates from
-fresh STARsolo processing by 0.21–0.25% of UMI mass; across all four datasets
-the deviation is 0.22–0.45%. That is 5–11× below the *annotation signal* the
+fresh STARsolo processing by 0.13–0.18% of UMI mass; across all four datasets
+the deviation is 0.15–0.40%. That is 6–17× below the *annotation signal* the
 index exists to capture — the v32→v49 release gap alone moves 2.43% of UMI
-mass on blood and 4.90% on brain nuclei.
+mass on blood and 4.90% on brain nuclei. Replay
+[counts UMIs exactly as STARsolo does](/gravlax/cli/replay-rows/#umis-in-several-genes),
+so what remains comes from the alignments and from the reduction of reads to
+representatives: given STARsolo's own alignments, with every read kept, the
+matrices are identical.
 
 The current evidence reduction is not asserted to be minimal or universally
 sufficient. Two design choices account for the observed fidelity:
@@ -31,29 +35,31 @@ sufficient. Two design choices account for the observed fidelity:
   retaining all read placements costs 0.22% — the index adopts the
   two-representative point. The remaining 0.22% includes upstream differences
   between fixed annotation-free alignments and fresh annotation-aware
-  processing.
+  processing. These three figures were measured with the counting rule of
+  Gravlax 0.2, `--umi-filter best-gene`.
 
-Replay is a bounded genome-ordered scan: decoded chunk batches feed a global
-cell-sharded reducer and are released immediately. On two evaluated PBMC datasets this lowers
-peak RSS by 3.10–3.31× against same-binary eager replay while adding only
-16–24% median wall time; all outputs remain byte-identical. Against
-function-matched, counts-only STARsolo, replay is 34–82× faster across the
-three evaluated datasets at equal thread budgets.
+Every thread decodes one chunk at a time, assigns its molecules to genes, and
+releases it again; UMIs are counted per cell when all assignments are in. This
+needs 2.3–4.1× less memory than decoding the whole archive first (`--eager`),
+and less time, with byte-identical output. With 24 threads and a compiled
+annotation, Gene replay takes 1.0 s for 66.6M reads and 3.6 s for 383.9M. That
+is 83–131× faster than function-matched, counts-only STARsolo across the three
+evaluated datasets at equal thread budgets.
 
 Annotations can also be compiled once into a deterministic, checksummed `.aic`
 artifact and supplied transparently to every existing `--gtf` consumer. The
-evaluated GENCODE v49 artifact is 46.9 MB (1.41% of its 3.32 GB source GTF).
-On an annotation-marked junction query in an evaluated PBMC archive, it reduces median wall time from
-1.19 s to 0.09 s and maximum observed RSS from 376 MiB to 136 MiB, with
-byte-identical JSON. Whole Gene replay remains byte-identical and falls from
-2.94 s to 1.90 s in the
-same single-run check because its annotation setup is amortized.
+evaluated GENCODE v49 artifact is 170 MB (5.1% of its 3.32 GB source GTF).
+On an annotation-marked junction query in an evaluated PBMC archive, it reduces
+median wall time from 1.10 s to 0.44 s. The results are the same; the JSON
+differs only in the recorded path and checksum of the annotation. Whole Gene
+replay remains byte-identical and falls from 1.23 s to 1.01 s.
 
 A second function-matched comparison isolates the storage abstraction from
 SAM/BAM tags: a CRAM containing the same post-correction molecule placements
-and UMI graph is 2.10–2.55× larger than `.aie`, and streaming its records back
-through quantification is 6.64–13.69× slower across the four human/mouse
-datasets. This is the fair context for the compact-index claim; the 9–13×
+and UMI graph is 3.4–3.8× larger than `.aie`, and streaming its records back
+through quantification is 11–23× slower across the four human/mouse datasets.
+Decoding it with samtools alone takes 4–12 times as long as the whole replay
+from `.aie`. This is the fair context for the compact-index claim; the 12–18×
 ratio to tag-preserving CRAM compares different retained information.
 
 ### RNA-velocity replay
@@ -61,12 +67,13 @@ ratio to tag-preserving CRAM compares different retained information.
 Velocity counting is the hardest replay target: per-UMI transcript-set
 intersection across reads, a tolerance-based exon/intron classifier, and UMI
 correction applied only within the Gene feature's scope. `replay-rows
---velocity` reproduces the spliced/unspliced/ambiguous matrices to 0.45–6.1%
+--velocity` reproduces the spliced/unspliced/ambiguous matrices to 0.44–5.8%
 per-component deviation, with **unspliced — the component velocity analyses
-lean on — always below 0.9%**. The residual concentrates in the ambiguous
-component of deeply-sequenced molecules whose two span extremes stand in for
-three or more reads; it scales with saturation and is purchasable by storing
-additional representatives.
+lean on — always below 0.9%**. The spliced deviation is 1.1–2.6%. The ambiguous
+component deviates most. On 10x PBMC 5k, a quarter of that
+comes from deeply sequenced molecules whose two span extremes stand in for three
+or more reads, which [geometry fidelity](/gravlax/cli/ingest-archive/#when-to-use-geometry-fidelity)
+avoids; the rest comes from alignment differences.
 
 ### Annotation optimization as a replay
 
@@ -318,6 +325,6 @@ only group or bulk rows are requested.
   corroborated but not replayed exactly. The format's optional edit and
   residual-sequence sections mark the extension path.
 - **Chemistry coverage is still bounded.** On one public mouse 5′ v2 dataset,
-  Gene replay moved 0.75% of UMI mass relative to fresh STARsolo, while the
+  Gene replay moved 0.62% of UMI mass relative to fresh STARsolo, while the
   velocity-component differences were larger. Measurements are not yet
   available for 5′ v3 or full-length protocols.

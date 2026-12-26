@@ -4,13 +4,15 @@
 
 pub(crate) mod annotationcompare;
 pub(crate) mod transcriptec;
+mod read;
+pub(crate) mod v2;
+mod write;
 
+use crate::barcodes::{Barcodes, CellLookup};
+use crate::extract::{self, ExtractOptions, UmiEvidence};
 use crate::rows::{
-    extract_rows_bam_tags, extract_rows_configured, extract_rows_for_archive,
-    extract_rows_for_archive_bam_tags, extract_rows_with_identity,
-    extract_rows_with_identity_bam_tags, identity_of_consumed_file, AssignmentStats,
-    ConsumedFileIdentity, Extracted, ExtractedTerminalTails, MolChain, MolRec, PatAlt,
-    ReplayRowsAccumulator, UmiExtractConfig, SAME_SHAPE,
+    identity_of_consumed_file, parse_whitelist_text_strict, AssignmentStats, BarcodeMode,
+    ConsumedFileIdentity, Extracted, UmiExtractConfig, UmiFilter,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -21,13 +23,20 @@ use evidence_io::alignment_provenance::{
     ALIGNMENT_PROVENANCE_SCHEMA, ALIGNMENT_PROVENANCE_SECTION, JUNCTION_CATALOGUE_SECTION,
     MOLECULAR_EVIDENCE_SCHEMA,
 };
-use evidence_io::archive::{put_svarint, put_varint, Shape};
-use evidence_io::format::{Cursor, SectionReader, SectionWriter};
-use evidence_io::terminal_tail::{
-    self, EncodedTerminalTailEvent, EncodedTerminalTailMolecule, TerminalTailMetadata,
-    TerminalTailRoute, TerminalTailSignal,
+use crate::velocity::VelocityCounts;
+use evidence_io::chunk::{ColumnBits, COLUMNS};
+use evidence_io::format::{SectionReader, SectionWriter};
+#[allow(unused_imports)]
+pub use read::{
+    read_archive, read_chunk_index, read_dicts, ChunkInfo, Dicts, JunctionPosting, LazyArchive,
+    MoleculeIdentity, TerminalTailRecord,
 };
-use evidence_io::umi;
+pub(crate) use read::{read_archive_with_identity, read_edges};
+use read::StreamingReplayArchive;
+#[cfg(test)]
+pub(crate) use write::write_archive;
+use write::{write_archive_sections, WriteOptions};
+use evidence_io::terminal_tail::{self, TerminalTailMetadata};
 use gravlax_output::{
     canonical_destination_key, install_open_file_no_clobber, publish_file_no_clobber,
     reported_output_path, DataType, Durability, Field, MexManifest, OutputError, OutputFormat,
@@ -36,9 +45,7 @@ use gravlax_output::{
 };
 use hashbrown::HashMap as HbMap;
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -74,19 +81,21 @@ pub struct UniformArchiveReportArgs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum UmiCodecArg {
-    /// Global-class-ID 1MM edge list (`edges` section; exact historical `.aie` encoding).
-    GlobalEdges,
-    /// Per-cell density-adaptive hybrid UMI codec (`umi.hybrid` section: per-cell local edge
-    /// lists below the per-cell phase transition and packed concrete `2L`-bit UMIs above it).
+    /// For each cell whichever is smaller: its pairs of neighbouring UMIs, or the UMIs themselves
+    /// (section `umi.hybrid`).
     CellHybrid,
+    /// One list of all pairs of neighbouring UMIs (section `edges`). Older archives have it, and it
+    /// takes far more space for cells with many UMIs or for short UMIs.
+    GlobalEdges,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum UmiEdgesArg {
-    /// Retain every Hamming-`<=d` UMI pair within a cell regardless of chromosome.
+    /// Keep every pair of neighbouring UMIs of a cell.
     All,
-    /// Retain a Hamming-`<=d` pair iff the full placement chromosome sets (including all
-    /// multimapper alternatives) of the two UMI classes intersect.
+    /// Keep a pair only if both UMIs have an alignment on the same chromosome, counting all
+    /// alternatives of multimapped reads. UMIs are only ever merged within a gene, so counts are
+    /// the same as with `all` unless a gene of the annotation lies on several chromosomes.
     SameChrom,
 }
 
@@ -167,11 +176,12 @@ pub struct IngestArgs {
     /// (matches STARsolo `--soloCBwhitelist None` behavior for Drop-seq).
     #[arg(long)]
     pub reject_n_cb: bool,
-    /// UMI adjacency / deduplication encoding stored in the archive.
-    #[arg(long, value_enum, default_value_t = UmiCodecArg::GlobalEdges)]
+    /// How the archive keeps which UMIs of a cell are neighbours, that is, close enough to be
+    /// sequencing errors of each other.
+    #[arg(long, value_enum, default_value_t = UmiCodecArg::CellHybrid)]
     pub umi_codec: UmiCodecArg,
-    /// Which cell-local Hamming-`<=d` UMI edges to retain (defaults to `all` for `global-edges`,
-    /// `same-chrom` for `cell-hybrid`).
+    /// Which neighbouring UMIs to keep (defaults to `same-chrom` for `cell-hybrid`, `all` for
+    /// `global-edges`).
     #[arg(long, value_enum)]
     pub umi_edges: Option<UmiEdgesArg>,
     /// Maximum Hamming distance for UMI deduplication (`1` or `2`; `2` requires `--umi-codec cell-hybrid`).
@@ -190,17 +200,16 @@ pub struct IngestArgs {
     /// Add optional class, aligned-block and all-alternative junction chunk routes.
     #[arg(long)]
     pub access_index: bool,
-    /// Target records per access unit within a genomic bin (0 keeps legacy bins).
-    /// Equal-anchor records stay together, so a single pileup can exceed the target.
-    #[arg(long, default_value_t = 0)]
+    /// Split a genomic chunk once it holds this many records (0 never splits). Records with equal
+    /// anchors stay together, so a single pileup can exceed the target.
+    #[arg(long, default_value_t = 1 << 18)]
     pub chunk_records: usize,
     /// Preserve every distinct accepted unique-read geometry and its exact multiplicity.
     /// This does not restore sequences, qualities or missing multimapper alignments.
     #[arg(long)]
     pub geometry_fidelity: bool,
-    /// Select cell-map and factored-shape encodings by final compressed frame size.
-    /// Experimental, opt-in; older readers may reject newly selected encodings.
-    #[arg(long)]
+    /// Accepted for compatibility and ignored: every archive now uses the tuned encodings.
+    #[arg(long, hide = true)]
     pub compression_tuning: bool,
     /// Reference FASTA (plain or gzipped) to bind for sequence-consulting queries. Gravlax hashes
     /// its exact bytes and normalized contigs; its relationship to the alignment is explicitly
@@ -304,10 +313,10 @@ pub struct ReplayRowsArgs {
     /// With `--from-bam --barcode-source bam-tags`, skip records whose cell barcode contains `N`/`n`.
     #[arg(long)]
     pub reject_n_cb: bool,
-    /// UMI adjacency encoding to use with `--from-bam`.
-    #[arg(long, value_enum, default_value_t = UmiCodecArg::GlobalEdges)]
+    /// How to keep neighbouring UMIs with `--from-bam`.
+    #[arg(long, value_enum, default_value_t = UmiCodecArg::CellHybrid)]
     pub umi_codec: UmiCodecArg,
-    /// Edge scope to use with `--from-bam --umi-codec cell-hybrid`.
+    /// Which neighbouring UMIs to keep with `--from-bam --umi-codec cell-hybrid`.
     #[arg(long, value_enum)]
     pub umi_edges: Option<UmiEdgesArg>,
     /// Maximum Hamming distance to use with `--from-bam --umi-codec cell-hybrid` (`1` or `2`).
@@ -335,6 +344,9 @@ pub struct ReplayRowsArgs {
     /// 5' uses reverse.
     #[arg(long, value_enum, default_value_t = SoloStrandArg::Forward)]
     pub solo_strand: SoloStrandArg,
+    /// How to count UMIs that a cell has in several genes.
+    #[arg(long, value_enum, default_value_t, conflicts_with = "audit_multigene")]
+    pub umi_filter: UmiFilter,
     /// Print the multi-gene ambiguity audit (the EM upside bound) instead of emitting a matrix.
     #[arg(long)]
     pub audit_multigene: bool,
@@ -363,791 +375,30 @@ impl From<SoloStrandArg> for anno::assign::SoloStrand {
     }
 }
 
-/// Legacy/test archive writer. Production ingest uses [`write_archive_sections`] with a logical
-/// v2 provenance manifest; this helper intentionally preserves the prior core-only byte contract
-/// for compatibility fixtures.
-#[allow(dead_code)]
-pub fn write_archive(
-    x: &Extracted,
-    out: &Path,
-    level: i32,
-    chunk_bp: u32,
-    genome_sig: Option<&evidence_io::genome::GenomeSig>,
-) -> Result<Vec<(String, u64, u64)>> {
-    write_archive_sections(
-        x,
-        SectionWriter::create(out, level)?,
-        level,
-        chunk_bp,
-        genome_sig,
-        ArchiveExtensions::default(),
-    )?
-    .finish()
-}
-
-struct PreparedTerminalTails {
-    metadata: TerminalTailMetadata,
-    routes: Vec<TerminalTailRoute>,
-    sections: Vec<(String, Vec<u8>)>,
-}
-
-fn prepare_terminal_tails(
-    x: &Extracted,
-    tails: &ExtractedTerminalTails,
-    chunk_bp: u32,
-    chunk_records: usize,
-) -> Result<PreparedTerminalTails> {
-    let mut sections = Vec::new();
-    let mut routes = Vec::new();
-    let mut tail_cursor = 0usize;
-    let mut molecule_start = 0usize;
-    let mut chunk = 0u32;
-    while molecule_start < x.mols.len() {
-        let chrom = x.mols[molecule_start].chrom;
-        let bin_start = (x.mols[molecule_start].anchor() / chunk_bp) * chunk_bp;
-        let bin_end = bin_start
-            .checked_add(chunk_bp)
-            .context("terminal-tail molecule chunk boundary overflow")?;
-        let mut molecule_end = molecule_start;
-        while molecule_end < x.mols.len()
-            && x.mols[molecule_end].chrom == chrom
-            && x.mols[molecule_end].anchor() < bin_end
-            && (chunk_records == 0
-                || molecule_end - molecule_start < chunk_records
-                || x.mols[molecule_end].anchor() == x.mols[molecule_end - 1].anchor())
-        {
-            molecule_end += 1;
-        }
-        if tail_cursor < tails.molecules.len()
-            && tails.molecules[tail_cursor].molecule_ordinal < molecule_start as u64
-        {
-            bail!("terminal-tail attachments are not in molecule order");
-        }
-        let selected_start = tail_cursor;
-        while tail_cursor < tails.molecules.len()
-            && tails.molecules[tail_cursor].molecule_ordinal < molecule_end as u64
-        {
-            tail_cursor += 1;
-        }
-        if selected_start != tail_cursor {
-            let selected = &tails.molecules[selected_start..tail_cursor];
-            let mut encoded = Vec::with_capacity(selected.len());
-            let mut min_anchor = u32::MAX;
-            let mut max_anchor = 0u32;
-            let mut event_count = 0usize;
-            for molecule_events in selected {
-                let ordinal = usize::try_from(molecule_events.molecule_ordinal)
-                    .context("terminal-tail molecule ordinal exceeds usize")?;
-                let molecule = x
-                    .mols
-                    .get(ordinal)
-                    .context("terminal-tail attachment references an absent molecule")?;
-                if molecule.chrom != chrom {
-                    bail!("terminal-tail attachment chromosome differs from its molecule");
-                }
-                let mut events = Vec::with_capacity(molecule_events.events.len());
-                for &(anchor, signal) in &molecule_events.events {
-                    let anchor_delta = i64::from(anchor) - i64::from(molecule.anchor());
-                    events.push(EncodedTerminalTailEvent {
-                        anchor_delta,
-                        reverse: molecule.strand_rev,
-                        signal,
-                    });
-                    min_anchor = min_anchor.min(anchor);
-                    max_anchor = max_anchor.max(anchor);
-                    event_count += 1;
-                }
-                encoded.push(EncodedTerminalTailMolecule {
-                    local_ordinal: u32::try_from(ordinal - molecule_start)
-                        .context("terminal-tail local molecule ordinal exceeds u32")?,
-                    events,
-                });
-            }
-            let molecule_count = u32::try_from(molecule_end - molecule_start)
-                .context("terminal-tail ordinary chunk size exceeds u32")?;
-            sections.push((
-                format!("tail.c{chunk}"),
-                terminal_tail::encode_chunk(molecule_count, &encoded)?,
-            ));
-            routes.push(TerminalTailRoute {
-                chunk,
-                chrom,
-                min_anchor,
-                max_anchor,
-                selected_molecules: u32::try_from(selected.len())
-                    .context("terminal-tail selected count exceeds u32")?,
-                events: u32::try_from(event_count)
-                    .context("terminal-tail event count exceeds u32")?,
-            });
-        }
-        molecule_start = molecule_end;
-        chunk = chunk
-            .checked_add(1)
-            .context("terminal-tail chunk id overflow")?;
-    }
-    if tail_cursor != tails.molecules.len() {
-        bail!("terminal-tail attachment references an absent molecule");
-    }
-    let selected_molecules = tails.molecules.len() as u64;
-    let events = tails.molecules.iter().try_fold(0u64, |sum, molecule| {
-        sum.checked_add(molecule.events.len() as u64)
-            .context("terminal-tail event total overflow")
-    })?;
-    let metadata = TerminalTailMetadata::new(
-        selected_molecules,
-        events,
-        u32::try_from(routes.len()).context("terminal-tail route count exceeds u32")?,
-    );
-    metadata.validate()?;
-    Ok(PreparedTerminalTails {
-        metadata,
-        routes,
-        sections,
-    })
-}
-
-#[derive(Clone, Copy, Default)]
-struct ArchiveExtensions<'a> {
-    access_index: bool,
-    chunk_records: usize,
-    compression_tuning: bool,
-    alignment_provenance: Option<&'a AlignmentProvenanceManifest>,
-    junction_catalogue_bytes: Option<&'a [u8]>,
-    terminal_tails: Option<&'a ExtractedTerminalTails>,
-    genome_reference_binding: Option<&'a GenomeReferenceBinding>,
-}
-
-fn write_archive_sections(
-    x: &Extracted,
-    mut w: SectionWriter,
-    level: i32,
-    chunk_bp: u32,
-    genome_sig: Option<&evidence_io::genome::GenomeSig>,
-    extensions: ArchiveExtensions<'_>,
-) -> Result<SectionWriter> {
-    // Sections are built first and compressed in one rayon pass at the end — zstd-19 over the
-    // chunk payloads is the ingest wall-clock, and it parallelizes embarrassingly.
-    let mut sections: Vec<(String, Vec<u8>)> = Vec::new();
-
-    if chunk_bp == 0 {
-        bail!("archive chunk size must be positive");
-    }
-    if extensions.terminal_tails.is_some() && extensions.alignment_provenance.is_none() {
-        bail!("terminal-tail evidence requires a logical v2 alignment-provenance manifest");
-    }
-    if let Some(manifest) = extensions.alignment_provenance {
-        let rule_declared = manifest.ingest.terminal_tail_rule.as_deref()
-            == Some(terminal_tail::TERMINAL_TAIL_RULE);
-        if rule_declared != extensions.terminal_tails.is_some() {
-            bail!("terminal-tail capability and provenance extraction rule disagree");
-        }
-    }
-    match (
-        extensions
-            .alignment_provenance
-            .and_then(|manifest| manifest.alignment.junction_catalogue.as_ref()),
-        extensions.junction_catalogue_bytes,
-    ) {
-        (Some(catalogue), Some(bytes)) => {
-            if catalogue.identity.bytes != bytes.len() as u64
-                || catalogue.identity.blake3 != blake3::hash(bytes).to_hex().as_str()
-            {
-                bail!("junction catalogue bytes disagree with their provenance identity");
-            }
-        }
-        (None, None) => {}
-        _ => bail!("junction catalogue manifest and exact-byte section must occur together"),
-    }
-    if extensions.alignment_provenance.is_some() {
-        match (genome_sig, extensions.genome_reference_binding) {
-            (Some(signature), Some(binding)) if &binding.signature == signature => {
-                binding.validate()?;
-            }
-            (None, None) => {}
-            _ => bail!("logical-v2 genome signature and reference binding must occur together"),
-        }
-    }
-    let prepared_tails = extensions
-        .terminal_tails
-        .map(|tails| prepare_terminal_tails(x, tails, chunk_bp, extensions.chunk_records))
-        .transpose()?;
-
-    let mut meta = serde_json::Map::new();
-    meta.insert("mols".into(), serde_json::json!(x.mols.len()));
-    meta.insert("edges".into(), serde_json::json!(x.edges.len()));
-    meta.insert("cells".into(), serde_json::json!(x.cells.len()));
-    meta.insert("shapes".into(), serde_json::json!(x.shapes.len()));
-    meta.insert("patterns".into(), serde_json::json!(x.patterns.len()));
-    meta.insert("classes".into(), serde_json::json!(x.n_classes));
-    meta.insert("chunk_bp".into(), serde_json::json!(chunk_bp));
-    meta.insert("chunk_streams".into(), serde_json::json!(10u32));
-    meta.insert("coc_block".into(), serde_json::json!(COC_BLOCK));
-    meta.insert("codec".into(), serde_json::json!("rans2"));
-    if extensions.access_index {
-        meta.insert(
-            "access_index".into(),
-            serde_json::json!(crate::accessindex::SCHEMA),
-        );
-    }
-    if extensions.chunk_records != 0 {
-        meta.insert(
-            "chunk_record_target".into(),
-            serde_json::json!(extensions.chunk_records),
-        );
-    }
-    if let Some(sig) = genome_sig {
-        meta.insert("genome_sig".into(), serde_json::to_value(sig)?);
-    }
-    if let Some(binding) = extensions.genome_reference_binding {
-        meta.insert(
-            "genome_reference_binding".into(),
-            serde_json::to_value(binding)?,
-        );
-    }
-    if extensions.alignment_provenance.is_some() {
-        meta.insert(
-            "evidence_schema".into(),
-            serde_json::json!(MOLECULAR_EVIDENCE_SCHEMA),
-        );
-        meta.insert(
-            "alignment_provenance".into(),
-            serde_json::json!(ALIGNMENT_PROVENANCE_SCHEMA),
-        );
-    }
-    if let Some(prepared) = &prepared_tails {
-        meta.insert(
-            "terminal_tail".into(),
-            serde_json::to_value(&prepared.metadata)?,
-        );
-    }
-    if let Some(names) = &x.cell_names {
-        if names.len() != x.cells.len() {
-            bail!(
-                "cell_names length ({}) disagrees with cells length ({})",
-                names.len(),
-                x.cells.len()
-            );
-        }
-        if names.iter().any(|n| n.is_empty() || n.contains('\n') || n.contains('\r')) {
-            bail!("cell_names entries must be non-empty single-line strings");
-        }
-        meta.insert(
-            "cell_barcode_encoding".into(),
-            serde_json::json!("names"),
-        );
-    }
-    if let Some(hybrid) = &x.umi_hybrid {
-        meta.insert(
-            "umi_encoding".into(),
-            serde_json::json!(crate::umicodec::ENCODING_ID),
-        );
-        meta.insert("umi_hybrid".into(), serde_json::to_value(&hybrid.stats)?);
-    }
-    sections.push(("meta".into(), serde_json::to_string(&meta)?.into_bytes()));
-    if let Some(manifest) = extensions.alignment_provenance {
-        sections.push((
-            ALIGNMENT_PROVENANCE_SECTION.into(),
-            manifest.to_canonical_json()?,
-        ));
-    }
-    if let Some(bytes) = extensions.junction_catalogue_bytes {
-        sections.push((JUNCTION_CATALOGUE_SECTION.into(), bytes.to_vec()));
-    }
-    sections.push(("chroms".into(), x.chrom_names.join("\n").into_bytes()));
-
-    let mut cells = Vec::with_capacity(x.cells.len() * 4);
-    for c in &x.cells {
-        cells.extend_from_slice(&c.to_le_bytes());
-    }
-    sections.push(("cells".into(), cells));
-    if let Some(names) = &x.cell_names {
-        sections.push(("cell_names".into(), names.join("\n").into_bytes()));
-    }
-
-    let mut shp = Vec::new();
-    for sdef in &x.shapes {
-        put_varint(&mut shp, sdef.blocks.len() as u64);
-        for (off, len) in &sdef.blocks {
-            put_varint(&mut shp, *off as u64);
-            put_varint(&mut shp, *len as u64);
-        }
-    }
-    sections.push(("shapes".into(), shp));
-
-    // Patterns with the measured same-shape flag: 78.7% of alternatives share the applying row's
-    // anchor shape, so those store one flag bit instead of a shape id.
-    let mut pat = Vec::new();
-    for pdef in &x.patterns {
-        put_varint(&mut pat, pdef.len() as u64);
-        for a in pdef {
-            let same = a.shape == SAME_SHAPE;
-            put_varint(
-                &mut pat,
-                ((a.chrom as u64) << 2) | ((same as u64) << 1) | (a.strand_flip as u64),
-            );
-            put_svarint(&mut pat, a.offset);
-            if !same {
-                put_varint(&mut pat, a.shape as u64);
-            }
-        }
-    }
-    sections.push(("patterns".into(), pat));
-
-    // ---- Chunks: contiguous runs of molecules with one (chrom, bin) each; per-chunk streams are
-    // length-prefixed and concatenated into a single zstd frame (the chunk is the access unit). ----
-    struct ChunkMeta {
-        chrom: u32,
-        bin_start: u32,
-        n_mols: u32,
-        class_base: u32,
-        max_anchor: u32,
-        n_cells: u32,
-    }
-    let mut chunk_meta: Vec<ChunkMeta> = Vec::new();
-    let mut junctions: FxHashMap<(u32, u32, u32), u32> = FxHashMap::default();
-    let mut j_postings: Vec<Vec<u32>> = Vec::new();
-    let mut cell_postings: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-
-    let mut next_class = 0u32;
-    let mut i = 0usize;
-    let mut chunk_idx = 0u32;
-    // Cell is a pure function of the UMI class because classes are global (cell, value) sets. A
-    // 22.16-million-molecule benchmark archive had zero violations of this invariant, so cell is
-    // stored once per class in fresh-introduction order. COC_BLOCK-sized sections ("coc.<b>",
-    // first value absolute, rest deltas) let queries decompress only the blocks containing classes
-    // they touch, while full loads decode blocks in parallel.
-    // Absolute values collected; each block is encoded BOTH as delta-varints and as rANS over
-    // absolute ids at the end, and the smaller wins (a one-byte codec tag per block). Benchmarks
-    // showed delta coding runs 15% above the independent-symbol bound when cell locality vanishes.
-    let mut coc_vals: Vec<u32> = Vec::new();
-    struct PendingChunk {
-        idx: u32,
-        anchor_s: Vec<u8>,
-        layout_s: Vec<u8>,
-        rep_shape_s: Vec<u8>,
-        mm_shape_s: Vec<u8>,
-        mm_pat_s: Vec<u8>,
-        class_v: Vec<u64>,
-        weight_v: Vec<u64>,
-        rep_pos_v: Vec<u64>,
-        mm_pos_v: Vec<u64>,
-        mm_w_v: Vec<u64>,
-    }
-    let mut pending: Vec<PendingChunk> = Vec::new();
-    let mut rans_counts = [[0u64; evidence_io::rans::NSYM]; 5];
-    while i < x.mols.len() {
-        let chrom = x.mols[i].chrom;
-        let bin_start = (x.mols[i].anchor() / chunk_bp) * chunk_bp;
-        let bin_end = bin_start + chunk_bp;
-        let mut j = i;
-        while j < x.mols.len()
-            && x.mols[j].chrom == chrom
-            && x.mols[j].anchor() < bin_end
-            && (extensions.chunk_records == 0
-                || j - i < extensions.chunk_records
-                || x.mols[j].anchor() == x.mols[j - 1].anchor())
-        {
-            j += 1;
-        }
-        let bin_start = if extensions.chunk_records == 0 {
-            bin_start
-        } else {
-            x.mols[i].anchor()
-        };
-        let mols = &x.mols[i..j];
-
-        let (mut anchor_s, mut layout_s) = (Vec::new(), Vec::new());
-        let (mut rep_shape_s, mut mm_shape_s, mut mm_pat_s) = (Vec::new(), Vec::new(), Vec::new());
-        // Value-collected streams use rANS with global static tables because zstd sits above the
-        // order-0 value bound on these streams. Context-structured streams remain varint+zstd,
-        // where zstd beats memoryless coding.
-        let (mut class_v, mut weight_v, mut rep_pos_v, mut mm_pos_v, mut mm_w_v) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let class_base = next_class;
-        let mut lanchor = bin_start;
-        for m in mols {
-            let anchor = m.anchor();
-            put_varint(&mut anchor_s, (anchor - lanchor) as u64);
-            lanchor = anchor;
-            if m.umi_class == next_class {
-                class_v.push(0u64);
-                coc_vals.push(m.cell);
-                next_class += 1;
-            } else {
-                class_v.push((next_class - m.umi_class) as u64);
-            }
-            // Chains are position-sorted at extraction, so for any molecule with chains the first
-            // stored rep IS the anchor — its offset is elided with no flag (implied by
-            // n_chains > 0). The invariant is enforced here, not assumed.
-            let elide_first_rep = !m.chains.is_empty();
-            if elide_first_rep && m.chains[0].reps[0].0 != anchor {
-                anyhow::bail!(
-                    "chain order invariant broken: first rep {} != anchor {anchor}",
-                    m.chains[0].reps[0].0
-                );
-            }
-            layout_s.push(m.strand_rev as u8);
-            put_varint(&mut layout_s, m.chains.len() as u64);
-            put_varint(&mut layout_s, m.mms.len() as u64);
-            cell_postings.entry(m.cell).or_default().push(chunk_idx);
-            let mut note_junctions = |pos: u32, shape: u32| {
-                let sdef = &x.shapes[shape as usize];
-                for wpair in sdef.blocks.windows(2) {
-                    let key = (chrom, pos + wpair[0].0 + wpair[0].1, pos + wpair[1].0);
-                    let next = junctions.len() as u32;
-                    let jid = *junctions.entry(key).or_insert_with(|| {
-                        j_postings.push(Vec::new());
-                        next
-                    });
-                    j_postings[jid as usize].push(chunk_idx);
-                }
-            };
-            let mut first_rep = true;
-            for ch in &m.chains {
-                weight_v.push(((ch.weight as u64) << 1) | ((ch.reps.len() == 2) as u64));
-                for (pos, shape) in &ch.reps {
-                    if !(first_rep && elide_first_rep) {
-                        rep_pos_v.push((*pos - anchor) as u64);
-                    }
-                    first_rep = false;
-                    put_varint(&mut rep_shape_s, *shape as u64);
-                    note_junctions(*pos, *shape);
-                }
-            }
-            for (pos, shape, pattern, weight) in &m.mms {
-                mm_pos_v.push((*pos - anchor) as u64);
-                put_varint(&mut mm_shape_s, *shape as u64);
-                put_varint(&mut mm_pat_s, *pattern as u64);
-                mm_w_v.push(*weight as u64);
-                note_junctions(*pos, *shape);
-            }
-        }
-
-        evidence_io::rans::count(&class_v, &mut rans_counts[0]);
-        evidence_io::rans::count(&weight_v, &mut rans_counts[1]);
-        evidence_io::rans::count(&rep_pos_v, &mut rans_counts[2]);
-        evidence_io::rans::count(&mm_pos_v, &mut rans_counts[3]);
-        evidence_io::rans::count(&mm_w_v, &mut rans_counts[4]);
-        pending.push(PendingChunk {
-            idx: chunk_idx,
-            anchor_s,
-            layout_s,
-            rep_shape_s,
-            mm_shape_s,
-            mm_pat_s,
-            class_v,
-            weight_v,
-            rep_pos_v,
-            mm_pos_v,
-            mm_w_v,
-        });
-        let max_anchor = mols.last().map(|m| m.anchor()).unwrap_or(bin_start);
-        let n_cells_chunk = {
-            let set: FxHashSet<u32> = mols.iter().map(|m| m.cell).collect();
-            set.len() as u32
-        };
-        chunk_meta.push(ChunkMeta {
-            chrom,
-            bin_start,
-            n_mols: mols.len() as u32,
-            class_base,
-            max_anchor,
-            n_cells: n_cells_chunk,
-        });
-        chunk_idx += 1;
-        i = j;
-    }
-
-    // Global static tables from whole-dataset counts, then parallel chunk assembly. Table 6
-    // models the cell-of-class values (absolute ids) for the per-block codec choice.
-    let mut coc_counts = [0u64; evidence_io::rans::NSYM];
-    let coc_u64: Vec<u64> = coc_vals.iter().map(|v| *v as u64).collect();
-    evidence_io::rans::count(&coc_u64, &mut coc_counts);
-    let tables: Vec<evidence_io::rans::Table> = rans_counts
-        .iter()
-        .chain(std::iter::once(&coc_counts))
-        .map(evidence_io::rans::Table::from_counts)
-        .collect::<Result<_>>()?;
-    let mut tbl_raw = Vec::new();
-    for t in &tables {
-        t.serialize(&mut tbl_raw);
-    }
-    sections.push(("rans.tables".into(), tbl_raw));
-    let coc_blocks: Vec<(String, Vec<u8>)> = coc_u64
-        .par_chunks(COC_BLOCK as usize)
-        .enumerate()
-        .map(|(b, vals)| {
-            // Candidate A: absolute first, zigzag deltas after (the v1.3 coding).
-            let mut a = vec![0u8];
-            put_varint(&mut a, vals[0]);
-            let mut last = vals[0] as i64;
-            for v in &vals[1..] {
-                put_svarint(&mut a, *v as i64 - last);
-                last = *v as i64;
-            }
-            // Candidate B: rANS over absolute ids with the global coc table.
-            let mut bpay = vec![1u8];
-            evidence_io::rans::encode(vals, &tables[5], &mut bpay);
-            (
-                format!("coc.{b}"),
-                if bpay.len() < a.len() { bpay } else { a },
-            )
-        })
-        .collect();
-    let assembled: Vec<(String, Vec<u8>)> = pending
-        .par_iter()
-        .map(|p| {
-            let mut chunk = Vec::new();
-            let rans_seg = |vals: &[u64], t: &evidence_io::rans::Table, chunk: &mut Vec<u8>| {
-                let mut seg = Vec::new();
-                evidence_io::rans::encode(vals, t, &mut seg);
-                put_varint(chunk, seg.len() as u64);
-                chunk.extend_from_slice(&seg);
-            };
-            let byte_seg = |bytes: &[u8], chunk: &mut Vec<u8>| {
-                put_varint(chunk, bytes.len() as u64);
-                chunk.extend_from_slice(bytes);
-            };
-            byte_seg(&p.anchor_s, &mut chunk);
-            rans_seg(&p.class_v, &tables[0], &mut chunk);
-            byte_seg(&p.layout_s, &mut chunk);
-            rans_seg(&p.weight_v, &tables[1], &mut chunk);
-            rans_seg(&p.rep_pos_v, &tables[2], &mut chunk);
-            byte_seg(&p.rep_shape_s, &mut chunk);
-            rans_seg(&p.mm_pos_v, &tables[3], &mut chunk);
-            byte_seg(&p.mm_shape_s, &mut chunk);
-            byte_seg(&p.mm_pat_s, &mut chunk);
-            rans_seg(&p.mm_w_v, &tables[4], &mut chunk);
-            (format!("c{}", p.idx), chunk)
-        })
-        .collect();
-    sections.extend(assembled);
-    drop(pending);
-
-    let mut cm = Vec::new();
-    for c in &chunk_meta {
-        put_varint(&mut cm, c.chrom as u64);
-        put_varint(&mut cm, c.bin_start as u64);
-        put_varint(&mut cm, c.n_mols as u64);
-        put_varint(&mut cm, c.class_base as u64);
-        put_varint(&mut cm, (c.max_anchor - c.bin_start) as u64);
-        put_varint(&mut cm, c.n_cells as u64);
-    }
-    sections.push(("index.chunks".into(), cm));
-    if extensions.access_index {
-        let index = crate::accessindex::Index::build(x, chunk_meta.iter().map(|c| c.n_mols))?;
-        sections.push((crate::accessindex::SECTION.into(), index.encode()));
-    }
-    sections.extend(coc_blocks);
-    if let Some(prepared) = prepared_tails {
-        sections.push((
-            terminal_tail::TERMINAL_TAIL_INDEX_SECTION.into(),
-            terminal_tail::encode_index(&prepared.routes)?,
-        ));
-        sections.extend(prepared.sections);
-    }
-
-    // Junction catalogue + postings, sorted by coordinate for range-friendly lookup.
-    {
-        let mut cat: Vec<((u32, u32, u32), u32)> = junctions.into_iter().collect();
-        cat.sort_unstable_by_key(|(k, _)| *k);
-        let mut jc = Vec::new();
-        let (mut lch, mut ld) = (u32::MAX, 0u32);
-        for ((ch, d, a), _) in &cat {
-            if *ch != lch {
-                lch = *ch;
-                ld = 0;
-            }
-            put_varint(&mut jc, *ch as u64);
-            put_varint(&mut jc, (*d - ld) as u64);
-            ld = *d;
-            put_varint(&mut jc, (*a - *d) as u64);
-        }
-        sections.push(("index.junctions".into(), jc));
-        let mut jp = Vec::new();
-        for (_, old_id) in &cat {
-            let posts = &j_postings[*old_id as usize];
-            // Total supporting children (a cheap genome-wide support count served from the index
-            // alone); chunk list deduplicated for the postings walk.
-            put_varint(&mut jp, posts.len() as u64);
-            let mut uniq: Vec<u32> = posts.clone();
-            uniq.dedup();
-            put_varint(&mut jp, uniq.len() as u64);
-            let mut last = 0u32;
-            for c in uniq {
-                put_varint(&mut jp, (c - last) as u64);
-                last = c;
-            }
-        }
-        sections.push(("index.jpost".into(), jp));
-    }
-
-    // Cell postings: for each cell id in order, the chunks it appears in.
-    {
-        let mut cp = Vec::new();
-        for cell in 0..x.cells.len() as u32 {
-            match cell_postings.get(&cell) {
-                Some(posts) => {
-                    let mut uniq = posts.clone();
-                    uniq.dedup();
-                    put_varint(&mut cp, uniq.len() as u64);
-                    let mut last = 0u32;
-                    for c in uniq {
-                        put_varint(&mut cp, (c - last) as u64);
-                        last = c;
-                    }
-                }
-                None => put_varint(&mut cp, 0),
-            }
-        }
-        sections.push(("index.cellpost".into(), cp));
-    }
-
-    let mut edg = Vec::new();
-    if let Some(hybrid) = &x.umi_hybrid {
-        let raw = hybrid
-            .encoded_bytes
-            .as_ref()
-            .context("cell-hybrid archive writer requires encoded umi.hybrid bytes")?;
-        sections.push((crate::umicodec::SECTION.into(), raw.clone()));
-    } else {
-        let mut la = 0i64;
-        for (a, b) in &x.edges {
-            put_svarint(&mut edg, *a as i64 - la);
-            la = *a as i64;
-            put_varint(&mut edg, (*b - *a) as u64);
-        }
-    }
-    sections.push(("edges".into(), edg));
-
-    // One parallel compression pass, then a serial ordered write.
-    // Fine access units must not multiply simultaneous high-level zstd contexts
-    // with the host's CPU count. Keep default construction unchanged, and bound
-    // the opt-in fine-chunk path to four compression workers.
-    let compress_sections = || {
-        sections
-            .into_par_iter()
-            .map(|(name, raw)| {
-                let block = name
-                    .strip_prefix("coc.")
-                    .and_then(|v| v.parse::<usize>().ok());
-                let is_shapes = name == "shapes";
-                let mut best = (name, raw.len(), evidence_io::format::compress(&raw, level)?);
-                if extensions.compression_tuning {
-                    let mut consider = |name: String, candidate: Vec<u8>| -> Result<()> {
-                        if candidate == raw {
-                            return Ok(());
-                        }
-                        let comp = evidence_io::format::compress(&candidate, level)?;
-                        // Inline header and authenticated directory both repeat the section name.
-                        if comp.len() + 2 * name.len() < best.2.len() + 2 * best.0.len() {
-                            best = (name, candidate.len(), comp);
-                        }
-                        Ok(())
-                    };
-                    if let Some(block) = block {
-                        let start = block * COC_BLOCK as usize;
-                        let vals = &coc_u64[start..coc_u64.len().min(start + COC_BLOCK as usize)];
-                        let mut delta = vec![0];
-                        put_varint(&mut delta, vals[0]);
-                        for pair in vals.windows(2) {
-                            put_svarint(&mut delta, pair[1] as i64 - pair[0] as i64);
-                        }
-                        let mut rans = vec![1];
-                        evidence_io::rans::encode(vals, &tables[5], &mut rans);
-                        let mut runs = vec![2];
-                        let mut i = 0;
-                        while i < vals.len() {
-                            let mut j = i + 1;
-                            while j < vals.len() && vals[j] == vals[i] {
-                                j += 1;
-                            }
-                            put_varint(&mut runs, vals[i]);
-                            put_varint(&mut runs, (j - i) as u64);
-                            i = j;
-                        }
-                        for candidate in [delta, rans, runs] {
-                            consider(format!("coc.{block}"), candidate)?;
-                        }
-                    } else if is_shapes {
-                        consider(
-                            crate::shapecodec::SECTION.into(),
-                            crate::shapecodec::encode(&x.shapes)?,
-                        )?;
-                    }
-                }
-                Ok(best)
-            })
-            .collect::<Result<Vec<(String, usize, Vec<u8>)>>>()
-    };
-    let compressed = if extensions.chunk_records != 0 || extensions.compression_tuning {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon::current_num_threads().min(4))
-            .build()?
-            .install(compress_sections)?
-    } else {
-        compress_sections()?
-    };
-    for (name, raw_len, comp) in &compressed {
-        w.section_precompressed(name, *raw_len as u64, comp)?;
-    }
-
-    Ok(w)
-}
-
-/// Report pattern-dictionary measurements at ingest without changing the archive format.
-pub fn pattern_stats(x: &Extracted) {
-    use rustc_hash::FxHashSet;
-    let mut alts = 0u64;
-    let mut same_shape = 0u64;
-    let mut hops: FxHashSet<(u32, i64)> = FxHashSet::default();
-    let mut anchor_shape_hits = 0u64;
-    for (pi, pdef) in x.patterns.iter().enumerate() {
-        let _ = pi;
-        // The anchor is the offset-0 entry; its shape is the reference for the same-shape flag.
-        let anchor_shape = pdef.iter().find(|a| a.offset == 0).map(|a| a.shape);
-        for a in pdef {
-            alts += 1;
-            hops.insert((a.chrom, a.offset));
-            if Some(a.shape) == anchor_shape {
-                same_shape += 1;
-                if a.offset != 0 {
-                    anchor_shape_hits += 1;
-                }
-            }
-        }
-    }
-    let _ = anchor_shape_hits;
-    // Projected dictionary sizes: current entry = (chrom+flip varint ~1-4B, offset svarint ~1-5B,
-    // shape varint ~1-3B) vs factored = hop-id varint into a hop vocabulary + same-shape bit.
-    println!(
-        "pattern #3 stats: {} patterns, {} alt entries, {} distinct (chrom,offset) hops ({:.2}x hop sharing), {:.1}% alts share the anchor's shape",
-        x.patterns.len(),
-        alts,
-        hops.len(),
-        alts as f64 / hops.len().max(1) as f64,
-        100.0 * same_shape as f64 / alts.max(1) as f64
-    );
-}
-
-/// Classes per cell-of-class block; each block is its own section ("coc.<b>") so it can be
-/// decompressed independently.
+/// Classes per cell-of-class section ("coc.<i>").
 pub const COC_BLOCK: u32 = 1 << 16;
+
+/// Molecule layout this version writes: native geometry coded with archive-wide context models.
+const CODEC: &str = "context-rans-v3";
+/// Independently decodable parts of a chunk: which molecules, and their reads.
+const CODEC_STREAMS: u32 = 2;
 
 /// Layout guard: decoding the wrong per-chunk stream count or cell-of-class layout produces
 /// garbage rather than an error, so reject every unexpected value.
 fn check_layout(meta: &serde_json::Value) -> Result<()> {
+    let codec = meta["codec"].as_str().unwrap_or("varint");
     let streams = meta["chunk_streams"].as_u64().unwrap_or(11);
-    if streams != 10 {
-        bail!("archive chunk layout has {streams} streams; this reader expects 10 — re-ingest with the current binary");
+    let expected = match codec {
+        CODEC => CODEC_STREAMS as u64,
+        v2::CODEC => v2::CODEC_STREAMS,
+        _ => bail!("archive stream codec is {codec}; this reader expects {CODEC} or {} — re-ingest with the current binary", v2::CODEC),
+    };
+    if streams != expected {
+        bail!("archive chunk layout has {streams} streams; {codec} archives have {expected} — re-ingest with the current binary");
     }
     let coc = meta["coc_block"].as_u64().unwrap_or(0);
     if coc != COC_BLOCK as u64 {
         bail!("archive coc_block is {coc}; this reader expects {COC_BLOCK} — re-ingest with the current binary");
-    }
-    let codec = meta["codec"].as_str().unwrap_or("varint");
-    if codec != "rans2" {
-        bail!("archive stream codec is {codec}; this reader expects rans2 — re-ingest with the current binary");
     }
     Ok(())
 }
@@ -1183,132 +434,6 @@ fn check_provenance_layout(meta: &serde_json::Value, ingest: &IngestProvenance) 
     Ok(())
 }
 
-/// The six rANS tables: five chunk streams (class, weight, rep.pos, mm.pos, mm.weight) plus the
-/// cell-of-class value table used by rANS-coded coc blocks.
-pub fn read_rans_tables(r: &mut SectionReader) -> Result<Vec<evidence_io::rans::Table>> {
-    let raw = r.read("rans.tables")?;
-    let mut c = Cursor::new(&raw);
-    let tables: Vec<_> = (0..6)
-        .map(|_| evidence_io::rans::Table::deserialize(&mut c))
-        .collect::<Result<_>>()?;
-    if !c.is_empty() {
-        bail!(
-            "rans.tables has {} trailing bytes",
-            raw.len() - c.position()
-        );
-    }
-    Ok(tables)
-}
-
-/// Decode one coc block. First byte tags the codec the writer chose for this block:
-/// 0 = absolute-then-deltas, 1 = rANS over absolute ids (global coc table).
-fn decode_coc_block(
-    comp: &[u8],
-    raw_len: usize,
-    coc_table: &evidence_io::rans::Table,
-) -> Result<Vec<u32>> {
-    let raw = evidence_io::format::decompress(comp, raw_len)?;
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    match raw[0] {
-        0 => {
-            let mut c = Cursor::new(&raw[1..]);
-            let mut out = Vec::with_capacity(COC_BLOCK as usize);
-            if c.is_empty() {
-                return Ok(out);
-            }
-            let mut last = i64::try_from(c.varint()?).context("cell id exceeds i64")?;
-            out.push(u32::try_from(last).context("cell id exceeds u32")?);
-            while !c.is_empty() {
-                last = last
-                    .checked_add(c.svarint()?)
-                    .context("cell-id delta overflow")?;
-                out.push(u32::try_from(last).context("cell id is negative or exceeds u32")?);
-            }
-            Ok(out)
-        }
-        1 => evidence_io::rans::decode_limited(&raw[1..], coc_table, COC_BLOCK as usize)?
-            .into_iter()
-            .map(|v| u32::try_from(v).context("cell id exceeds u32"))
-            .collect(),
-        2 => {
-            let mut c = Cursor::new(&raw[1..]);
-            let mut out = Vec::new();
-            while !c.is_empty() {
-                let value = u32::try_from(c.varint()?).context("cell id exceeds u32")?;
-                let count = usize::try_from(c.varint()?).context("cell run exceeds usize")?;
-                if count == 0 || count > COC_BLOCK as usize - out.len() {
-                    bail!("invalid cell run length");
-                }
-                out.resize(out.len() + count, value);
-            }
-            Ok(out)
-        }
-        b => bail!("unknown coc block codec {b}"),
-    }
-}
-
-fn decode_shapes(raw: &[u8]) -> Result<Vec<Shape>> {
-    let mut c = Cursor::new(raw);
-    let mut shapes = Vec::new();
-    while !c.is_empty() {
-        let n = usize::try_from(c.varint()?).context("shape block count exceeds usize")?;
-        let remaining = raw.len() - c.position();
-        if n > remaining / 2 {
-            bail!("shape declares {n} blocks in only {remaining} remaining bytes");
-        }
-        let mut blocks = Vec::with_capacity(n);
-        for _ in 0..n {
-            let offset = u32::try_from(c.varint()?).context("shape block offset exceeds u32")?;
-            let length = u32::try_from(c.varint()?).context("shape block length exceeds u32")?;
-            offset
-                .checked_add(length)
-                .context("shape block coordinate overflow")?;
-            blocks.push((offset, length));
-        }
-        shapes.push(Shape { blocks });
-    }
-    Ok(shapes)
-}
-
-fn read_shapes(reader: &mut SectionReader) -> Result<Vec<Shape>> {
-    match (reader.has("shapes"), reader.has(crate::shapecodec::SECTION)) {
-        (true, false) => decode_shapes(&reader.read("shapes")?),
-        (false, true) => crate::shapecodec::decode(&reader.read(crate::shapecodec::SECTION)?),
-        _ => bail!("archive must have exactly one supported shape dictionary"),
-    }
-}
-
-fn decode_patterns(raw: &[u8]) -> Result<Vec<Vec<PatAlt>>> {
-    let mut c = Cursor::new(raw);
-    let mut patterns = Vec::new();
-    while !c.is_empty() {
-        let n = usize::try_from(c.varint()?).context("pattern length exceeds usize")?;
-        let remaining = raw.len() - c.position();
-        if n > remaining / 2 {
-            bail!("pattern declares {n} alternatives in only {remaining} remaining bytes");
-        }
-        let mut alts = Vec::with_capacity(n);
-        for _ in 0..n {
-            let cf = c.varint()?;
-            let same = (cf >> 1) & 1 == 1;
-            alts.push(PatAlt {
-                chrom: u32::try_from(cf >> 2).context("pattern chromosome exceeds u32")?,
-                strand_flip: cf & 1 == 1,
-                offset: c.svarint()?,
-                shape: if same {
-                    SAME_SHAPE
-                } else {
-                    u32::try_from(c.varint()?).context("pattern shape exceeds u32")?
-                },
-            });
-        }
-        patterns.push(alts);
-    }
-    Ok(patterns)
-}
-
 fn required_meta_u32(meta: &serde_json::Value, key: &str) -> Result<u32> {
     let value = meta
         .get(key)
@@ -1323,470 +448,6 @@ fn required_meta_usize(meta: &serde_json::Value, key: &str) -> Result<usize> {
         .and_then(serde_json::Value::as_u64)
         .with_context(|| format!("archive meta.{key} is missing or is not an unsigned integer"))?;
     usize::try_from(value).with_context(|| format!("archive meta.{key} exceeds usize"))
-}
-
-/// Shared decode of the dictionary sections.
-pub struct Dicts {
-    pub cells: Vec<u32>,
-    pub cell_names: Option<Vec<String>>,
-    pub umi_hybrid: Option<crate::umicodec::HybridUmiStore>,
-    pub shapes: Vec<Shape>,
-    pub patterns: Vec<Vec<PatAlt>>,
-    pub chrom_names: Vec<String>,
-    /// Cell id per UMI class, in class order. Cell is a pure function of class, so it is stored
-    /// once per class instead of once per molecule in each chunk.
-    pub cell_of_class: Vec<u32>,
-    pub rans_tables: Vec<evidence_io::rans::Table>,
-    pub n_classes: u32,
-    pub n_mols: usize,
-}
-
-pub fn read_dicts(r: &mut SectionReader) -> Result<Dicts> {
-    let meta: serde_json::Value = serde_json::from_slice(&r.read("meta")?)?;
-    // Layout guard: a reader decoding the wrong number of per-chunk streams produces garbage, not
-    // an error — learned the hard way when a rebuilt binary read an older archive mid-analysis.
-    check_layout(&meta)?;
-    let chrom_names: Vec<String> = String::from_utf8_lossy(&r.read("chroms")?)
-        .lines()
-        .map(|s| s.to_string())
-        .collect();
-    let cells_raw = r.read("cells")?;
-    if cells_raw.len() % 4 != 0 {
-        bail!("cells section has {} trailing byte(s)", cells_raw.len() % 4);
-    }
-    let cells: Vec<u32> = cells_raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&bytes| u32::from_le_bytes(bytes))
-        .collect();
-    let cell_names = match meta
-        .get("cell_barcode_encoding")
-        .and_then(serde_json::Value::as_str)
-    {
-        None => None,
-        Some("names") => {
-            let raw = r.read("cell_names")?;
-            let text = std::str::from_utf8(&raw)
-                .context("archive cell_names dictionary is not UTF-8")?;
-            let names: Vec<String> = if text.is_empty() {
-                Vec::new()
-            } else {
-                text.split('\n').map(|s| s.to_string()).collect()
-            };
-            if names.len() != cells.len() {
-                bail!(
-                    "cell_names section has {} entries for {} cells",
-                    names.len(),
-                    cells.len()
-                );
-            }
-            Some(names)
-        }
-        Some(other) => bail!("unsupported cell_barcode_encoding {other:?}"),
-    };
-    let shapes = read_shapes(r)?;
-    let patterns = decode_patterns(&r.read("patterns")?)?;
-    let rans_tables = read_rans_tables(r)?;
-    let n_classes = required_meta_u32(&meta, "classes")?;
-    let n_blocks = n_classes.div_ceil(COC_BLOCK) as usize;
-    let blocks: Vec<Vec<u32>> = (0..n_blocks)
-        .into_par_iter()
-        .map(|b| {
-            let (comp, raw_len) = r.read_compressed_at(&format!("coc.{b}"))?;
-            decode_coc_block(&comp, raw_len, &rans_tables[5])
-        })
-        .collect::<Result<_>>()?;
-    let cell_of_class: Vec<u32> = blocks.concat();
-    if cell_of_class.len() != n_classes as usize {
-        anyhow::bail!(
-            "coc blocks hold {} entries for {} classes",
-            cell_of_class.len(),
-            n_classes
-        );
-    }
-    let umi_hybrid = match meta
-        .get("umi_encoding")
-        .and_then(serde_json::Value::as_str)
-    {
-        None => None,
-        Some(enc) if enc == crate::umicodec::ENCODING_ID => {
-            let raw = r.read(crate::umicodec::SECTION)?;
-            Some(crate::umicodec::HybridUmiStore::decode(
-                &raw,
-                cells.len(),
-                &cell_of_class,
-            )?)
-        }
-        Some(other) => bail!("unsupported umi_encoding {other:?}"),
-    };
-    Ok(Dicts {
-        cells,
-        cell_names,
-        umi_hybrid,
-        shapes,
-        patterns,
-        chrom_names,
-        cell_of_class,
-        rans_tables,
-        n_classes,
-        n_mols: required_meta_usize(&meta, "mols")?,
-    })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChunkInfo {
-    pub chrom: u32,
-    pub bin_start: u32,
-    pub n_mols: u32,
-    pub class_base: u32,
-    pub max_anchor: u32,
-    pub n_cells: u32,
-}
-
-/// One decoded terminal-tail event attached to a stable serialized molecule record.
-/// `molecule_ordinal` is global within the archive; `(chunk, local_molecule_ordinal)` is the
-/// equivalent routing key for bounded readers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TerminalTailRecord {
-    pub molecule_ordinal: u64,
-    pub chunk: u32,
-    pub local_molecule_ordinal: u32,
-    pub cell: u32,
-    pub umi_class: u32,
-    pub chrom: u32,
-    pub strand_rev: bool,
-    pub anchor: u32,
-    pub signal: TerminalTailSignal,
-}
-
-/// Projection sufficient to resolve sparse tail attachments. The complete chunk
-/// payload remains authenticated, but unrelated child geometry is not decoded.
-pub struct MoleculeIdentity {
-    pub class: u32,
-    pub anchor: u32,
-    pub reverse: bool,
-}
-
-pub fn decode_chunk_identities(
-    raw: &[u8],
-    info: &ChunkInfo,
-    tables: &[evidence_io::rans::Table],
-) -> Result<Vec<MoleculeIdentity>> {
-    let mut c = Cursor::new(raw);
-    let mut streams = [&[][..]; 10];
-    for stream in &mut streams {
-        let len = usize::try_from(c.varint()?).context("chunk stream length overflow")?;
-        *stream = c.take(len)?;
-    }
-    if !c.is_empty() {
-        bail!("chunk has trailing bytes");
-    }
-    let table = tables.first().context("missing class rANS table")?;
-    let classes = evidence_io::rans::decode_limited(streams[1], table, info.n_mols as usize)?;
-    if classes.len() != info.n_mols as usize || streams[2].len() < info.n_mols as usize * 3 {
-        bail!("identity projection cardinality mismatch");
-    }
-    let mut anchors = Cursor::new(streams[0]);
-    let mut layout = Cursor::new(streams[2]);
-    let (mut anchor, mut next) = (info.bin_start, info.class_base);
-    let mut out = Vec::with_capacity(classes.len());
-    for token in classes {
-        anchor = anchor
-            .checked_add(u32::try_from(anchors.varint()?)?)
-            .context("anchor overflow")?;
-        if anchor > info.max_anchor {
-            bail!("anchor outside chunk envelope");
-        }
-        let class = if token == 0 {
-            let class = next;
-            next = next.checked_add(1).context("class overflow")?;
-            class
-        } else {
-            next.checked_sub(u32::try_from(token)?)
-                .context("class backreference underflow")?
-        };
-        let strand = layout.byte()?;
-        let chains = layout.varint()?;
-        let mms = layout.varint()?;
-        if strand > 1 || (chains == 0 && mms == 0) {
-            bail!("invalid projected molecule layout");
-        }
-        out.push(MoleculeIdentity {
-            class,
-            anchor,
-            reverse: strand != 0,
-        });
-    }
-    if !anchors.is_empty() || !layout.is_empty() {
-        bail!("identity projection has trailing values");
-    }
-    Ok(out)
-}
-
-pub fn read_chunk_index(r: &mut SectionReader) -> Result<Vec<ChunkInfo>> {
-    let raw = r.read("index.chunks")?;
-    let mut c = Cursor::new(&raw);
-    let mut out = Vec::new();
-    while !c.is_empty() {
-        let chrom = u32::try_from(c.varint()?).context("chunk chromosome id exceeds u32")?;
-        let bin_start = u32::try_from(c.varint()?).context("chunk start exceeds u32")?;
-        let n_mols = u32::try_from(c.varint()?).context("chunk molecule count exceeds u32")?;
-        let class_base = u32::try_from(c.varint()?).context("chunk class base exceeds u32")?;
-        let max_delta = u32::try_from(c.varint()?).context("chunk max-anchor delta exceeds u32")?;
-        let max_anchor = bin_start
-            .checked_add(max_delta)
-            .context("chunk max-anchor overflow")?;
-        let n_cells = u32::try_from(c.varint()?).context("chunk cell count exceeds u32")?;
-        out.push(ChunkInfo {
-            chrom,
-            bin_start,
-            n_mols,
-            class_base,
-            max_anchor,
-            n_cells,
-        });
-    }
-    Ok(out)
-}
-
-/// Decode one chunk section into molecule records. `cell_of_class` is the global per-class cell
-/// table from the dictionaries; backref molecules routinely reference classes introduced in other
-/// chunks (same cell+UMI at another locus), so cell resolution is global by construction. Pass
-/// `None` to defer cell resolution (lazy queries): `cell` is then `u32::MAX` and callers resolve
-/// via `LazyArchive::cell_of` for the molecules they actually touch.
-pub fn decode_chunk(
-    raw: &[u8],
-    info: &ChunkInfo,
-    cell_of_class: Option<&[u32]>,
-    tables: &[evidence_io::rans::Table],
-) -> Result<Vec<MolRec>> {
-    if tables.len() < 5 {
-        bail!("chunk decoder needs five rANS tables, got {}", tables.len());
-    }
-    let mut top = Cursor::new(raw);
-    let mut streams: Vec<&[u8]> = Vec::with_capacity(10);
-    for _ in 0..10 {
-        let len = usize::try_from(top.varint()?).context("chunk stream length is too large")?;
-        streams.push(top.take(len)?);
-    }
-    if !top.is_empty() {
-        bail!("chunk has {} trailing bytes", raw.len() - top.position());
-    }
-    let (mut anchor_c, mut layout_c) = (Cursor::new(streams[0]), Cursor::new(streams[2]));
-    let (mut rep_shape_c, mut mm_shape_c, mut mm_pat_c) = (
-        Cursor::new(streams[5]),
-        Cursor::new(streams[7]),
-        Cursor::new(streams[8]),
-    );
-    // The byte-layout stream gives tight bounds for every rANS stream. Probe it before allocating
-    // decoded vectors so a corrupt count cannot amplify a small chunk into unbounded work.
-    let mut layout_probe = Cursor::new(streams[2]);
-    if info.n_mols as usize > streams[2].len() / 3 {
-        bail!("layout stream is too short for {} molecules", info.n_mols);
-    }
-    let (mut n_chains_total, mut n_mms_total, mut mols_with_chains) = (0usize, 0usize, 0usize);
-    for _ in 0..info.n_mols {
-        layout_probe.byte()?;
-        let n_chains =
-            usize::try_from(layout_probe.varint()?).context("chain count is too large")?;
-        let n_mms =
-            usize::try_from(layout_probe.varint()?).context("multimapper count is too large")?;
-        n_chains_total = n_chains_total
-            .checked_add(n_chains)
-            .context("chain count overflow")?;
-        n_mms_total = n_mms_total
-            .checked_add(n_mms)
-            .context("multimapper count overflow")?;
-        mols_with_chains += usize::from(n_chains > 0);
-    }
-    if !layout_probe.is_empty() {
-        bail!("layout stream has trailing bytes");
-    }
-    // rANS streams pre-decode fully; the chunk is the access unit so this is the working set.
-    let class_v = evidence_io::rans::decode_limited(streams[1], &tables[0], info.n_mols as usize)?;
-    let weight_v = evidence_io::rans::decode_limited(streams[3], &tables[1], n_chains_total)?;
-    if weight_v.len() != n_chains_total {
-        bail!(
-            "weight stream has {} values for {n_chains_total} chains",
-            weight_v.len()
-        );
-    }
-    let n_reps_total = weight_v.iter().try_fold(0usize, |sum, w| {
-        sum.checked_add(if w & 1 == 1 { 2 } else { 1 })
-            .context("representative count overflow")
-    })?;
-    let n_rep_positions = n_reps_total
-        .checked_sub(mols_with_chains)
-        .context("representative elision count underflow")?;
-    let rep_pos_v = evidence_io::rans::decode_limited(streams[4], &tables[2], n_rep_positions)?;
-    let mm_pos_v = evidence_io::rans::decode_limited(streams[6], &tables[3], n_mms_total)?;
-    let mm_w_v = evidence_io::rans::decode_limited(streams[9], &tables[4], n_mms_total)?;
-    if class_v.len() != info.n_mols as usize {
-        bail!(
-            "class stream has {} values for {} molecules",
-            class_v.len(),
-            info.n_mols
-        );
-    }
-    let (mut ci, mut wi, mut rpi, mut mpi, mut mwi) = (0usize, 0usize, 0usize, 0usize, 0usize);
-
-    let mut mols = Vec::with_capacity(info.n_mols as usize);
-    let (mut lanchor, mut next_class) = (info.bin_start, info.class_base);
-    for _ in 0..info.n_mols {
-        let anchor_delta = u32::try_from(anchor_c.varint()?).context("anchor delta exceeds u32")?;
-        let anchor = lanchor
-            .checked_add(anchor_delta)
-            .context("anchor coordinate overflow")?;
-        lanchor = anchor;
-        let ctok = *class_v.get(ci).context("class stream underrun")?;
-        ci += 1;
-        let umi_class = if ctok == 0 {
-            let id = next_class;
-            next_class = next_class.checked_add(1).context("UMI class id overflow")?;
-            id
-        } else {
-            let backref = u32::try_from(ctok).context("UMI class back-reference exceeds u32")?;
-            next_class
-                .checked_sub(backref)
-                .context("UMI class back-reference underflow")?
-        };
-        let cell = match cell_of_class {
-            Some(t) => *t
-                .get(umi_class as usize)
-                .ok_or_else(|| anyhow::anyhow!("class {umi_class} beyond cellofclass table"))?,
-            None => u32::MAX,
-        };
-        let strand_rev = layout_c.byte()? != 0;
-        let n_chains = usize::try_from(layout_c.varint()?).context("chain count is too large")?;
-        let elide_first_rep = n_chains > 0;
-        let n_mms =
-            usize::try_from(layout_c.varint()?).context("multimapper count is too large")?;
-        if n_chains > weight_v.len().saturating_sub(wi) {
-            bail!("chunk declares more chains than the weight stream contains");
-        }
-        if n_mms > mm_pos_v.len().saturating_sub(mpi) || n_mms > mm_w_v.len().saturating_sub(mwi) {
-            bail!("chunk declares more multimappers than its value streams contain");
-        }
-        let mut chains: SmallVec<[MolChain; 1]> = SmallVec::with_capacity(n_chains);
-        let mut first_rep = true;
-        for _ in 0..n_chains {
-            let wv = *weight_v.get(wi).context("chain-weight stream underrun")?;
-            wi += 1;
-            let weight = u32::try_from(wv >> 1).context("chain weight exceeds u32")?;
-            let two = wv & 1 == 1;
-            let mut reps: SmallVec<[(u32, u32); 2]> = SmallVec::new();
-            for _ in 0..if two { 2 } else { 1 } {
-                let pos = if first_rep && elide_first_rep {
-                    anchor
-                } else {
-                    let delta = u32::try_from(
-                        *rep_pos_v
-                            .get(rpi)
-                            .context("representative-position stream underrun")?,
-                    )
-                    .context("representative-position delta exceeds u32")?;
-                    rpi += 1;
-                    anchor
-                        .checked_add(delta)
-                        .context("representative position overflow")?
-                };
-                first_rep = false;
-                let shape = u32::try_from(rep_shape_c.varint()?)
-                    .context("representative shape id exceeds u32")?;
-                reps.push((pos, shape));
-            }
-            chains.push(MolChain { weight, reps });
-        }
-        let mut mms: SmallVec<[(u32, u32, u32, u32); 1]> = SmallVec::with_capacity(n_mms);
-        for _ in 0..n_mms {
-            let delta = u32::try_from(
-                *mm_pos_v
-                    .get(mpi)
-                    .context("multimapper-position stream underrun")?,
-            )
-            .context("multimapper-position delta exceeds u32")?;
-            let mp = anchor
-                .checked_add(delta)
-                .context("multimapper position overflow")?;
-            mpi += 1;
-            let mw = u32::try_from(
-                *mm_w_v
-                    .get(mwi)
-                    .context("multimapper-weight stream underrun")?,
-            )
-            .context("multimapper weight exceeds u32")?;
-            mwi += 1;
-            let shape =
-                u32::try_from(mm_shape_c.varint()?).context("multimapper shape id exceeds u32")?;
-            let pattern =
-                u32::try_from(mm_pat_c.varint()?).context("multimapper pattern id exceeds u32")?;
-            mms.push((mp, shape, pattern, mw));
-        }
-        mols.push(MolRec {
-            cell,
-            umi_class,
-            chrom: info.chrom,
-            strand_rev,
-            chains,
-            mms,
-        });
-    }
-    if ci != class_v.len()
-        || wi != weight_v.len()
-        || rpi != rep_pos_v.len()
-        || mpi != mm_pos_v.len()
-        || mwi != mm_w_v.len()
-    {
-        bail!(
-            "chunk value-stream length mismatch: class {ci}/{}, weight {wi}/{}, rep.pos {rpi}/{}, mm.pos {mpi}/{}, mm.weight {mwi}/{}",
-            class_v.len(),
-            weight_v.len(),
-            rep_pos_v.len(),
-            mm_pos_v.len(),
-            mm_w_v.len()
-        );
-    }
-    for (name, cursor) in [
-        ("anchor", &anchor_c),
-        ("layout", &layout_c),
-        ("rep.shape", &rep_shape_c),
-        ("mm.shape", &mm_shape_c),
-        ("mm.pattern", &mm_pat_c),
-    ] {
-        if !cursor.is_empty() {
-            bail!("chunk {name} stream has trailing bytes");
-        }
-    }
-    Ok(mols)
-}
-
-/// Lazy archive access for queries: opens with meta + chrom names only; every dictionary loads on
-/// first use, and cell-of-class blocks decompress individually as classes are touched. This keeps
-/// query-open cost flat as archives grow; eager loading took 0.69 s on an approximately
-/// 100-million-molecule benchmark archive.
-pub struct LazyArchive {
-    access_index: Option<crate::accessindex::Index>,
-    has_access_index: bool,
-    r: SectionReader,
-    pub chrom_names: Vec<String>,
-    pub chrom_digest: String,
-    /// Present iff the archive was stamped with the reference genome's signature.
-    pub genome_sig: Option<evidence_io::genome::GenomeSig>,
-    /// Loaded eagerly: every chunk decode needs them and they are ~4 KB.
-    pub rans_tables: Vec<evidence_io::rans::Table>,
-    n_classes: u32,
-    coc_cache: HbMap<u32, Vec<u32>>,
-    cells: Option<Vec<u32>>,
-    /// Arc so query code can hold the dictionary while the reader is borrowed mutably —
-    /// previously callers deep-cloned the whole shape table per query.
-    shapes: Option<std::sync::Arc<Vec<Shape>>>,
-    /// Loaded only for queries that expand multimapper alternatives.
-    patterns: Option<std::sync::Arc<Vec<Vec<PatAlt>>>>,
-    /// `None` means the extraction rule was not run and callers must report unavailable, never
-    /// biological zero. An empty, present capability is represented by zero metadata counts.
-    terminal_tail: Option<TerminalTailMetadata>,
-    terminal_tail_routes: Option<Vec<TerminalTailRoute>>,
 }
 
 fn archive_capabilities(
@@ -2032,551 +693,6 @@ fn archive_capabilities(
     ))
 }
 
-impl LazyArchive {
-    pub fn class_count(&self) -> u32 {
-        self.n_classes
-    }
-    pub fn open(path: &Path) -> Result<LazyArchive> {
-        let mut r = SectionReader::open(path)?;
-        let meta: serde_json::Value = serde_json::from_slice(&r.read("meta")?)?;
-        check_layout(&meta)?;
-        let (_, terminal_tail, _) = archive_capabilities(&mut r, &meta, false)?;
-        let has_access_index = r.has(crate::accessindex::SECTION);
-        if meta.get("access_index").is_some() != has_access_index
-            || meta
-                .get("access_index")
-                .is_some_and(|v| v.as_str() != Some(crate::accessindex::SCHEMA))
-            || (has_access_index && r.content_commitment().is_none())
-        {
-            bail!("partial or unsupported access-index capability");
-        }
-        let chrom_bytes = r.read("chroms")?;
-        let chrom_text = std::str::from_utf8(&chrom_bytes)
-            .context("archive chromosome dictionary is not UTF-8")?;
-        let chrom_names = chrom_text.lines().map(|s| s.to_string()).collect();
-        let chrom_digest = blake3::hash(&chrom_bytes).to_hex().to_string();
-        let rans_tables = read_rans_tables(&mut r)?;
-        let genome_sig = meta
-            .get("genome_sig")
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        Ok(LazyArchive {
-            access_index: None,
-            has_access_index,
-            r,
-            chrom_names,
-            chrom_digest,
-            genome_sig,
-            rans_tables,
-            n_classes: required_meta_u32(&meta, "classes")?,
-            coc_cache: HbMap::new(),
-            cells: None,
-            shapes: None,
-            patterns: None,
-            terminal_tail,
-            terminal_tail_routes: None,
-        })
-    }
-
-    /// Whether the terminal-tail extraction rule was evaluated. `Some` with zero events is a
-    /// measured zero; `None` is unavailable evidence and must fail a requested tail predicate.
-    pub fn terminal_tail_capability(&self) -> Option<&TerminalTailMetadata> {
-        self.terminal_tail.as_ref()
-    }
-
-    /// Sparse terminal-tail routes, decoded only when requested.
-    pub fn terminal_tail_routes(&mut self) -> Result<Option<&[TerminalTailRoute]>> {
-        let Some(metadata) = self.terminal_tail.as_ref() else {
-            return Ok(None);
-        };
-        if self.terminal_tail_routes.is_none() {
-            let chunks = read_chunk_index(&mut self.r)?;
-            let raw = self.r.read(terminal_tail::TERMINAL_TAIL_INDEX_SECTION)?;
-            let routes = terminal_tail::decode_index(&raw, chunks.len())?;
-            let selected = routes.iter().try_fold(0u64, |sum, route| {
-                sum.checked_add(u64::from(route.selected_molecules))
-                    .context("terminal-tail selected-molecule total overflow")
-            })?;
-            let events = routes.iter().try_fold(0u64, |sum, route| {
-                sum.checked_add(u64::from(route.events))
-                    .context("terminal-tail event total overflow")
-            })?;
-            if routes.len() != metadata.chunks as usize
-                || selected != metadata.selected_molecules
-                || events != metadata.events
-            {
-                bail!("terminal-tail index cardinalities disagree with capability metadata");
-            }
-            let routed_sections: BTreeSet<String> = routes
-                .iter()
-                .map(|route| format!("tail.c{}", route.chunk))
-                .collect();
-            let actual_sections: BTreeSet<String> = self
-                .r
-                .names()
-                .filter(|name| name.starts_with("tail.c"))
-                .map(str::to_owned)
-                .collect();
-            if routed_sections != actual_sections {
-                bail!("terminal-tail sparse index and routed sections disagree");
-            }
-            self.terminal_tail_routes = Some(routes);
-        }
-        Ok(self.terminal_tail_routes.as_deref())
-    }
-
-    /// Decode one routed tail section and attach it to its already-decoded ordinary molecule
-    /// chunk. This validates chromosome, strand, route envelope, counts, and local identity before
-    /// returning query-friendly records; corrupt or mismatched side evidence therefore fails
-    /// closed rather than being silently detached from its molecule.
-    pub fn terminal_tail_records(
-        &mut self,
-        route: TerminalTailRoute,
-        info: &ChunkInfo,
-        molecule_base: u64,
-        molecules: &[MolRec],
-    ) -> Result<Vec<TerminalTailRecord>> {
-        let identities = molecules
-            .iter()
-            .map(|m| MoleculeIdentity {
-                class: m.umi_class,
-                anchor: m.anchor(),
-                reverse: m.strand_rev,
-            })
-            .collect::<Vec<_>>();
-        if molecules.iter().any(|m| m.chrom != info.chrom) {
-            bail!("terminal-tail molecule chromosome mismatch");
-        }
-        self.terminal_tail_records_projected(route, info, molecule_base, &identities)
-    }
-
-    pub fn terminal_tail_records_projected(
-        &mut self,
-        route: TerminalTailRoute,
-        info: &ChunkInfo,
-        molecule_base: u64,
-        molecules: &[MoleculeIdentity],
-    ) -> Result<Vec<TerminalTailRecord>> {
-        let known_route = self
-            .terminal_tail_routes()?
-            .context("terminal-tail capability is unavailable")?
-            .contains(&route);
-        if !known_route {
-            bail!("terminal-tail route is not present in the archive index");
-        }
-        if route.chrom != info.chrom || molecules.len() != info.n_mols as usize {
-            bail!("terminal-tail route does not match its ordinary molecule chunk");
-        }
-        let raw = self.r.read(&format!("tail.c{}", route.chunk))?;
-        let decoded = terminal_tail::decode_chunk(&raw, info.n_mols)?;
-        if decoded.len() != route.selected_molecules as usize {
-            bail!("terminal-tail routed selected-molecule count mismatch");
-        }
-        let mut records = Vec::with_capacity(route.events as usize);
-        let mut min_anchor = u32::MAX;
-        let mut max_anchor = 0u32;
-        for selected in decoded {
-            let molecule = &molecules[selected.local_ordinal as usize];
-            let cell = self.cell_of(molecule.class)?;
-            for event in selected.events {
-                if event.reverse != molecule.reverse {
-                    bail!("terminal-tail event strand disagrees with its attached molecule");
-                }
-                let anchor = i64::from(molecule.anchor)
-                    .checked_add(event.anchor_delta)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .context("terminal-tail anchor is outside the u32 coordinate range")?;
-                min_anchor = min_anchor.min(anchor);
-                max_anchor = max_anchor.max(anchor);
-                records.push(TerminalTailRecord {
-                    molecule_ordinal: molecule_base
-                        .checked_add(u64::from(selected.local_ordinal))
-                        .context("terminal-tail global molecule ordinal overflow")?,
-                    chunk: route.chunk,
-                    local_molecule_ordinal: selected.local_ordinal,
-                    cell,
-                    umi_class: molecule.class,
-                    chrom: info.chrom,
-                    strand_rev: molecule.reverse,
-                    anchor,
-                    signal: event.signal,
-                });
-            }
-        }
-        if records.len() != route.events as usize
-            || min_anchor != route.min_anchor
-            || max_anchor != route.max_anchor
-        {
-            bail!("terminal-tail route envelope or event count disagrees with its section");
-        }
-        Ok(records)
-    }
-
-    pub fn reader(&mut self) -> &mut SectionReader {
-        &mut self.r
-    }
-
-    pub fn access_index(&mut self) -> Result<Option<&crate::accessindex::Index>> {
-        if self.has_access_index && self.access_index.is_none() {
-            let chunks = read_chunk_index(&mut self.r)?;
-            let raw = self.r.read(crate::accessindex::SECTION)?;
-            let index = crate::accessindex::Index::decode(
-                &raw,
-                chunks.len(),
-                self.n_classes,
-                self.chrom_names.len(),
-            )?;
-            index.validate_bases(chunks.iter().map(|c| c.class_base))?;
-            self.access_index = Some(index);
-        }
-        Ok(self.access_index.as_ref())
-    }
-
-    /// Split borrow for parallel chunk decode: the reader (mutable, for compressed reads) and the
-    /// rANS tables (shared, for the decode workers) at the same time.
-    pub fn reader_and_tables(&mut self) -> (&mut SectionReader, &[evidence_io::rans::Table]) {
-        (&mut self.r, &self.rans_tables)
-    }
-
-    /// Packed barcode per cell id (loads the cells dict on first call).
-    pub fn cells(&mut self) -> Result<&[u32]> {
-        if self.cells.is_none() {
-            let raw = self.r.read("cells")?;
-            if raw.len() % 4 != 0 {
-                bail!("cells section has {} trailing byte(s)", raw.len() % 4);
-            }
-            self.cells = Some(
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&bytes| u32::from_le_bytes(bytes))
-                    .collect(),
-            );
-        }
-        Ok(self.cells.as_deref().unwrap())
-    }
-
-    pub fn shapes(&mut self) -> Result<std::sync::Arc<Vec<Shape>>> {
-        if self.shapes.is_none() {
-            self.shapes = Some(std::sync::Arc::new(read_shapes(&mut self.r)?));
-        }
-        Ok(self.shapes.clone().unwrap())
-    }
-
-    pub fn patterns(&mut self) -> Result<std::sync::Arc<Vec<Vec<PatAlt>>>> {
-        if self.patterns.is_none() {
-            let raw = self.r.read("patterns")?;
-            self.patterns = Some(std::sync::Arc::new(decode_patterns(&raw)?));
-        }
-        Ok(self.patterns.clone().unwrap())
-    }
-
-    /// Decode (in parallel) every cell-of-class block the given classes touch, into the cache.
-    /// `cell_of` then serves the callers' per-class lookups without serial block decodes — the
-    /// serial path was 60%+ of a junction query's wall (rANS over 64Ki ids per touched block).
-    pub fn prefetch_coc(&mut self, classes: impl Iterator<Item = u32>) -> Result<()> {
-        let mut need: Vec<u32> = classes.map(|c| c / COC_BLOCK).collect();
-        need.sort_unstable();
-        need.dedup();
-        need.retain(|b| !self.coc_cache.contains_key(b));
-        let (reader, tables) = (&self.r, &self.rans_tables);
-        let decoded: Vec<(u32, Vec<u32>)> = need
-            .par_iter()
-            .map(|b| {
-                let (comp, raw_len) = reader.read_compressed_at(&format!("coc.{b}"))?;
-                Ok((*b, decode_coc_block(&comp, raw_len, &tables[5])?))
-            })
-            .collect::<Result<_>>()?;
-        for (b, block) in decoded {
-            self.coc_cache.insert(b, block);
-        }
-        Ok(())
-    }
-
-    /// Release decoded cell-of-class blocks between bounded full-scan batches. Targeted queries
-    /// benefit from retaining this cache, while a cohort reducer can safely re-prefetch a block
-    /// if a later chromosome touches it again.
-    pub fn clear_coc_cache(&mut self) {
-        self.coc_cache.clear();
-    }
-
-    /// Cell id for a class whose COC block has already been prefetched. This read-only variant
-    /// lets full-scan reducers classify independent decoded chunks in parallel without putting a
-    /// lock around the lazy cache.
-    pub fn cell_of_cached(&self, class: u32) -> Result<u32> {
-        if class >= self.n_classes {
-            bail!("class {class} beyond {} classes", self.n_classes);
-        }
-        let block = class / COC_BLOCK;
-        self.coc_cache
-            .get(&block)
-            .and_then(|values| values.get((class % COC_BLOCK) as usize))
-            .copied()
-            .with_context(|| {
-                format!("cell-of-class block {block} was not prefetched for class {class}")
-            })
-    }
-
-    /// Cell id for one class, decoding only that class's coc block.
-    pub fn cell_of(&mut self, class: u32) -> Result<u32> {
-        if class >= self.n_classes {
-            bail!("class {class} beyond {} classes", self.n_classes);
-        }
-        let b = class / COC_BLOCK;
-        if !self.coc_cache.contains_key(&b) {
-            let (comp, raw_len) = self.r.read_compressed(&format!("coc.{b}"))?;
-            let block = decode_coc_block(&comp, raw_len, &self.rans_tables[5])?;
-            self.coc_cache.insert(b, block);
-        }
-        self.coc_cache
-            .get(&b)
-            .and_then(|block| block.get((class % COC_BLOCK) as usize))
-            .copied()
-            .with_context(|| format!("cell-of-class block {b} is truncated for class {class}"))
-    }
-}
-
-fn read_edges(r: &mut SectionReader) -> Result<Vec<(u32, u32)>> {
-    let raw = r.read("edges")?;
-    let mut c = Cursor::new(&raw);
-    let mut edges = Vec::new();
-    let mut la = 0i64;
-    while !c.is_empty() {
-        let a = (la + c.svarint()?) as u32;
-        la = a as i64;
-        let b = a + c.varint()? as u32;
-        edges.push((a, b));
-    }
-    Ok(edges)
-}
-
-/// Dictionaries and directory for bounded Gene replay. `x.mols` stays empty: decoded records are
-/// classified and released batch by batch.
-struct StreamingReplayArchive {
-    reader: SectionReader,
-    chunks: Vec<ChunkInfo>,
-    x: Extracted,
-    cell_of_class: Vec<u32>,
-    rans_tables: Vec<evidence_io::rans::Table>,
-    n_mols: usize,
-}
-
-type StreamingReplayResult = (FxHashMap<(u32, u32), u32>, AssignmentStats, u64);
-
-impl StreamingReplayArchive {
-    fn open(path: &Path) -> Result<Self> {
-        let mut reader = SectionReader::open(path)?;
-        let d = read_dicts(&mut reader)?;
-        let chunks = read_chunk_index(&mut reader)?;
-        let edges = read_edges(&mut reader)?;
-        let Dicts {
-            cells,
-            cell_names,
-            umi_hybrid,
-            shapes,
-            patterns,
-            chrom_names,
-            cell_of_class,
-            rans_tables,
-            n_classes,
-            n_mols,
-        } = d;
-        let indexed_mols: usize = chunks.iter().map(|c| c.n_mols as usize).sum();
-        if indexed_mols != n_mols {
-            bail!("molecule count mismatch: {indexed_mols} indexed vs {n_mols} in meta");
-        }
-        Ok(Self {
-            reader,
-            chunks,
-            x: Extracted {
-                mols: Vec::new(),
-                edges,
-                umi_hybrid,
-                cells,
-                cell_names,
-                shapes,
-                patterns,
-                n_classes,
-                chrom_names,
-            },
-            cell_of_class,
-            rans_tables,
-            n_mols,
-        })
-    }
-
-    fn replay(
-        &self,
-        anno: &anno::Annotation,
-        solo_strand: anno::assign::SoloStrand,
-        gene_full: bool,
-    ) -> Result<StreamingReplayResult> {
-        let mut replay = ReplayRowsAccumulator::with_model(&self.x, anno, solo_strand, gene_full);
-        replay.reserve_assignments(self.n_mols);
-        // Two access units per worker smooth decode density and amortize reducer barriers while
-        // retaining bounded memory use in complete-command peak-RSS measurements.
-        let batch_size = rayon::current_num_threads().max(1) * 2;
-        let mut decoded_mols = 0usize;
-        for (batch_no, batch) in self.chunks.chunks(batch_size).enumerate() {
-            let first = batch_no * batch_size;
-            let decoded: Vec<Vec<MolRec>> = batch
-                .par_iter()
-                .enumerate()
-                .map(|(j, info)| {
-                    let i = first + j;
-                    let (comp, raw_len) = self.reader.read_compressed_at(&format!("c{i}"))?;
-                    let raw = evidence_io::format::decompress(&comp, raw_len)?;
-                    decode_chunk(&raw, info, Some(&self.cell_of_class), &self.rans_tables)
-                })
-                .collect::<Result<_>>()?;
-            decoded_mols += decoded.iter().map(Vec::len).sum::<usize>();
-            replay.add_archive_chunks(&decoded);
-        }
-        if decoded_mols != self.n_mols {
-            bail!(
-                "molecule count mismatch: {decoded_mols} decoded vs {} in meta",
-                self.n_mols
-            );
-        }
-        Ok(replay.finish_with_stats())
-    }
-    /// Decode the archive in the same bounded batches as streaming Gene replay, but reduce each
-    /// batch immediately to packed (class,gene,evidence-kind) support words.  The final EM owns
-    /// only CSR labels and shard-local numeric state; `x.mols` remains empty throughout.
-    fn packed_em_accumulator(
-        &self,
-        anno: &anno::Annotation,
-        gene_full: bool,
-        solo_strand: anno::assign::SoloStrand,
-        support_memory_budget: usize,
-    ) -> Result<crate::rows::PackedEmAccumulator> {
-        let mut em = crate::rows::PackedEmAccumulator::new(
-            &self.x,
-            anno,
-            self.n_mols,
-            gene_full,
-            solo_strand,
-            support_memory_budget,
-        )?;
-        let threads = rayon::current_num_threads().max(1);
-        // Record count is only a decode-window hint, not the support-spill decision. Eight
-        // access units keep large-input decoder scratch small; classification still subdivides
-        // them into 65k tasks and uses the Rayon pool. Actual support volume controls spilling.
-        // Small estimated inputs retain the two-per-thread decode window.
-        let batch_size = if em.small_decode_window() {
-            threads.min(8)
-        } else {
-            threads * 2
-        };
-        let mut decoded_mols = 0usize;
-        for (batch_no, batch) in self.chunks.chunks(batch_size).enumerate() {
-            let first = batch_no * batch_size;
-            let decoded: Vec<Vec<MolRec>> = batch
-                .par_iter()
-                .enumerate()
-                .map(|(j, info)| {
-                    let i = first + j;
-                    let (comp, raw_len) = self.reader.read_compressed_at(&format!("c{i}"))?;
-                    let raw = evidence_io::format::decompress(&comp, raw_len)?;
-                    decode_chunk(&raw, info, Some(&self.cell_of_class), &self.rans_tables)
-                })
-                .collect::<Result<_>>()?;
-            decoded_mols += decoded.iter().map(Vec::len).sum::<usize>();
-            em.add_archive_chunks(&decoded, &self.x, anno)?;
-        }
-        if decoded_mols != self.n_mols {
-            bail!(
-                "molecule count mismatch: {decoded_mols} decoded vs {} in meta",
-                self.n_mols
-            );
-        }
-        Ok(em)
-    }
-}
-
-pub fn read_archive(path: &Path) -> Result<Extracted> {
-    let mut r = SectionReader::open(path)?;
-    read_archive_from_reader(&mut r)
-}
-
-/// Decode the complete archive and bind provenance to that exact open reader. Rooted v2 identity
-/// is directory-only; the additional legacy full-file scan occurs only on this opt-in path.
-pub(crate) fn read_archive_with_identity(
-    path: &Path,
-) -> Result<(Extracted, ArchiveContentIdentity)> {
-    let mut reader = SectionReader::open(path)?;
-    let extracted = read_archive_from_reader(&mut reader)?;
-    let identity = archive_identity(&reader)?;
-    Ok((extracted, identity))
-}
-
-fn read_archive_from_reader(r: &mut SectionReader) -> Result<Extracted> {
-    let d = read_dicts(r)?;
-    let chunks = read_chunk_index(r)?;
-
-    // Parallel pread + decompress + decode: one fused worker per chunk.
-    let per_chunk: Vec<Vec<MolRec>> = (0..chunks.len())
-        .into_par_iter()
-        .map(|i| {
-            let (c, raw_len) = r.read_compressed_at(&format!("c{i}"))?;
-            let raw = evidence_io::format::decompress(&c, raw_len)?;
-            decode_chunk(&raw, &chunks[i], Some(&d.cell_of_class), &d.rans_tables)
-        })
-        .collect::<Result<_>>()?;
-    let total: usize = per_chunk.iter().map(|v| v.len()).sum();
-    if total != d.n_mols {
-        bail!(
-            "molecule count mismatch: {total} decoded vs {} in meta",
-            d.n_mols
-        );
-    }
-    // Parallel move-concat into one Vec: on an approximately 100-million-molecule benchmark
-    // archive, serial `extend` walked about 9 GB of records.
-    // Disjoint destination ranges per chunk; sources are forgotten without dropping the moved-out
-    // elements (their allocations are still freed).
-    let mut offsets = Vec::with_capacity(per_chunk.len());
-    let mut acc = 0usize;
-    for v in &per_chunk {
-        offsets.push(acc);
-        acc += v.len();
-    }
-    let mut mols: Vec<MolRec> = Vec::with_capacity(total);
-    {
-        let base_addr = mols.as_mut_ptr() as usize;
-        per_chunk.into_par_iter().zip(offsets).for_each(|(v, off)| {
-            let mut v = std::mem::ManuallyDrop::new(v);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    v.as_ptr(),
-                    (base_addr as *mut MolRec).add(off),
-                    v.len(),
-                );
-                // Free the source allocation without dropping the moved-out records.
-                let (ptr, cap) = (v.as_mut_ptr(), v.capacity());
-                drop(Vec::from_raw_parts(
-                    ptr as *mut std::mem::MaybeUninit<MolRec>,
-                    0,
-                    cap,
-                ));
-            }
-        });
-        unsafe { mols.set_len(total) };
-    }
-
-    let edges = read_edges(r)?;
-
-    Ok(Extracted {
-        mols,
-        edges,
-        umi_hybrid: d.umi_hybrid,
-        cells: d.cells,
-        cell_names: d.cell_names,
-        shapes: d.shapes,
-        patterns: d.patterns,
-        n_classes: d.n_classes,
-        chrom_names: d.chrom_names,
-    })
-}
-
 #[derive(Parser)]
 pub struct EmArgs {
     pub archive: PathBuf,
@@ -2694,42 +810,31 @@ pub struct EmArgs {
     pub plot: Option<PathBuf>,
 }
 
-fn read_em_evaluation_barcodes(path: &PathBuf, cells: &[u32]) -> Result<Vec<bool>> {
+/// Cell of a barcode in a user's list, which may carry the `-1` that some pipelines append.
+fn listed_cell(cells: &CellLookup, barcode: &str) -> Result<Option<u32>> {
+    let plain = barcode.strip_suffix("-1").unwrap_or(barcode);
+    match cells.find(barcode) {
+        Ok(Some(cell)) => Ok(Some(cell)),
+        _ => cells.find(plain),
+    }
+}
+
+fn read_em_evaluation_barcodes(path: &PathBuf, cells: &Barcodes) -> Result<Vec<bool>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read evaluation barcodes {}", path.display()))?;
-    let cell_ids: HbMap<u32, usize> = cells.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let lookup = cells.lookup()?;
     let mut selected = vec![false; cells.len()];
     for (line, text) in text.lines().enumerate() {
         let barcode = text.trim();
         if barcode.is_empty() {
             continue;
         }
-        let barcode = barcode.strip_suffix("-1").unwrap_or(barcode);
-        let packed = if barcode.len() == 16 {
-            umi::pack(barcode.as_bytes())
-        } else {
-            None
-        }
-        .with_context(|| {
-            format!(
-                "{}:{}: expected a 16-base A/C/G/T barcode (optional -1 suffix)",
-                path.display(),
-                line + 1
-            )
-        })?;
-        let &cell = cell_ids.get(&packed).with_context(|| {
-            format!(
-                "{}:{}: barcode {barcode} is not in the archive",
-                path.display(),
-                line + 1
-            )
-        })?;
-        if std::mem::replace(&mut selected[cell], true) {
-            bail!(
-                "{}:{}: duplicate evaluation barcode {barcode}",
-                path.display(),
-                line + 1
-            );
+        let at = format!("{}:{}", path.display(), line + 1);
+        let cell = listed_cell(&lookup, barcode)
+            .map_err(|error| anyhow::anyhow!("{at}: {error} (optional -1 suffix)"))?
+            .with_context(|| format!("{at}: barcode {barcode} is not in the archive"))?;
+        if std::mem::replace(&mut selected[cell as usize], true) {
+            bail!("{at}: duplicate evaluation barcode {barcode}");
         }
     }
     if !selected.iter().any(|v| *v) {
@@ -2738,13 +843,14 @@ fn read_em_evaluation_barcodes(path: &PathBuf, cells: &[u32]) -> Result<Vec<bool
     Ok(selected)
 }
 
-fn read_em_groups(path: &PathBuf, cells: &[u32], collapse: bool) -> Result<crate::rows::EmGroups> {
+fn read_em_groups(
+    path: &PathBuf,
+    cells: &Barcodes,
+    collapse: bool,
+) -> Result<crate::rows::EmGroups> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read EM group map {}", path.display()))?;
-    let mut cell_id: HbMap<u32, u32> = HbMap::with_capacity(cells.len());
-    for (id, &barcode) in cells.iter().enumerate() {
-        cell_id.insert(barcode, id as u32);
-    }
+    let lookup = cells.lookup()?;
     let mut rows: Vec<(u32, String)> = Vec::new();
     let mut seen: HbMap<u32, usize> = HbMap::new();
     for (line_no, line) in text.lines().enumerate() {
@@ -2760,22 +866,9 @@ fn read_em_groups(path: &PathBuf, cells: &[u32], collapse: bool) -> Result<crate
                 line_no + 1
             );
         }
-        let barcode = fields[0].strip_suffix("-1").unwrap_or(fields[0]);
-        if barcode.len() != 16 {
-            bail!(
-                "{}:{}: barcode must contain exactly 16 A/C/G/T bases",
-                path.display(),
-                line_no + 1
-            );
-        }
-        let packed = umi::pack(barcode.as_bytes()).with_context(|| {
-            format!(
-                "{}:{}: barcode must contain exactly 16 A/C/G/T bases",
-                path.display(),
-                line_no + 1
-            )
-        })?;
-        let Some(&id) = cell_id.get(&packed) else {
+        let found = listed_cell(&lookup, fields[0])
+            .map_err(|error| anyhow::anyhow!("{}:{}: {error}", path.display(), line_no + 1))?;
+        let Some(id) = found else {
             bail!(
                 "{}:{}: barcode {} is not in the archive cell dictionary",
                 path.display(),
@@ -2933,7 +1026,10 @@ pub fn run_em(args: EmArgs) -> Result<()> {
     let anno = anno::Annotation::from_path(&args.gtf)?;
     if args.star {
         let x = read_archive(&args.archive)?;
-        let m = crate::rows::em_star_matrix(&x, &anno, args.gene_full, args.solo_strand.into());
+        if let Some(note) = umi_filter_note(UmiFilter::Starsolo, &x) {
+            eprintln!("note: {note}");
+        }
+        let m = crate::rows::em_star_matrix(&x, &anno, args.gene_full, args.solo_strand.into())?;
         let out_dir = args.emit.as_ref().context("--star requires --emit")?;
         let barcodes = args
             .barcodes
@@ -2953,32 +1049,13 @@ pub fn run_em(args: EmArgs) -> Result<()> {
         }
         std::fs::write(out_dir.join("barcodes.tsv"), out_barcodes.join("\n") + "\n")?;
         let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(m.len());
-        if let Some(names) = &x.cell_names {
-            let mut name_col: HbMap<&str, u32> = HbMap::with_capacity(out_barcodes.len());
-            for (i, b) in out_barcodes.iter().enumerate() {
-                name_col.insert(*b, i as u32);
-            }
-            for ((cell, gene), v) in m {
-                let name = names[cell as usize].as_str();
-                let Some(col) = name_col.get(name) else {
-                    bail!("barcode {name} not in output list")
-                };
-                triplets.push((gene, *col, v));
-            }
-        } else {
-            let mut bc_col: HbMap<u32, u32> = HbMap::new(); // get-only after build: order never observed
-            for (i, b) in out_barcodes.iter().enumerate() {
-                if let Some(p) = umi::pack(b.as_bytes()) {
-                    bc_col.insert(p, i as u32);
-                }
-            }
-            for ((cell, gene), v) in m {
-                let packed = x.cells[cell as usize];
-                let Some(col) = bc_col.get(&packed) else {
-                    bail!("barcode not in output list")
-                };
-                triplets.push((gene, *col, v));
-            }
+        let cells = x.barcodes();
+        let columns = cells.columns(&out_barcodes)?;
+        for ((cell, gene), v) in m {
+            let Some(column) = columns[cell as usize] else {
+                bail!("barcode {} not in output list", cells.text(cell))
+            };
+            triplets.push((gene, column, v));
         }
         triplets.par_sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let mut mtx =
@@ -3018,6 +1095,7 @@ pub fn run_em(args: EmArgs) -> Result<()> {
                 "strand_policy": replay_strand_name(args.solo_strand),
                 "algorithm": "STAR-style per-cell EM",
                 "layer": "unique plus fractional multi-only counts",
+                "umi_filter": UmiFilter::Starsolo.name(),
                 "counting_unit": "unique replay UMIs after one-mismatch collapse plus fractional multi-only raw UMI classes",
                 "archive": args.archive,
                 "annotation": args.gtf,
@@ -3049,7 +1127,7 @@ pub fn run_em(args: EmArgs) -> Result<()> {
             args.gene_full,
             args.solo_strand.into(),
         );
-        (recovered, x.cells)
+        (recovered, x.barcodes())
     } else {
         let mut archive = StreamingReplayArchive::open(&args.archive)?;
         let em = archive.packed_em_accumulator(
@@ -3059,9 +1137,9 @@ pub fn run_em(args: EmArgs) -> Result<()> {
             support_memory_budget,
         )?;
         support_storage = em.support_storage();
-        let cells = std::mem::take(&mut archive.x.cells);
-        let cell_of_class = std::mem::take(&mut archive.cell_of_class);
-        drop(archive);
+        let packed = std::mem::take(&mut archive.x.cells);
+        let cells = Barcodes::new(packed, archive.x.cell_names.take());
+        let cell_of_class = archive.into_cell_of_class();
         let packed = em.finish(&cell_of_class, args.mask, args.seed)?;
         drop(cell_of_class);
         if let Some(path) = &args.candidate_genes_out {
@@ -3261,12 +1339,7 @@ pub fn run_em(args: EmArgs) -> Result<()> {
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect();
-        let mut bc_col: HbMap<u32, u32> = HbMap::new(); // get-only after build: order never observed
-        for (i, b) in out_barcodes.iter().enumerate() {
-            if let Some(p) = umi::pack(b.as_bytes()) {
-                bc_col.insert(p, i as u32);
-            }
-        }
+        let columns = cells.columns(&out_barcodes)?;
         std::fs::create_dir_all(out_dir)?;
         let mut feat =
             std::io::BufWriter::new(std::fs::File::create(out_dir.join("features.tsv"))?);
@@ -3276,11 +1349,10 @@ pub fn run_em(args: EmArgs) -> Result<()> {
         std::fs::write(out_dir.join("barcodes.tsv"), out_barcodes.join("\n") + "\n")?;
         let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(rec.len());
         for ((cell, gene), v) in rec {
-            let packed = cells[cell as usize];
-            let Some(col) = bc_col.get(&packed) else {
-                bail!("barcode not in output list")
+            let Some(column) = columns[cell as usize] else {
+                bail!("barcode {} not in output list", cells.text(cell))
             };
-            triplets.push((gene, *col, v));
+            triplets.push((gene, column, v));
         }
         triplets.par_sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let mut mtx = std::io::BufWriter::new(std::fs::File::create(out_dir.join("em.mtx"))?);
@@ -3364,96 +1436,133 @@ impl<W: Write> Write for DigestingWriter<W> {
     }
 }
 
-fn write_file_with_identity<F>(path: &Path, name: &str, produce: F) -> Result<ArtifactFileIdentity>
-where
-    F: FnOnce(&mut DigestingWriter<std::io::BufWriter<std::fs::File>>) -> Result<()>,
-{
-    let file = std::fs::File::create(path)
+/// Write one output file. Its identity is worked out on the way if a report needs it.
+fn write_output(
+    out_dir: &Path,
+    name: &str,
+    identify: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<Option<ArtifactFileIdentity>> {
+    let path = out_dir.join(name);
+    let file = std::fs::File::create(&path)
         .with_context(|| format!("creating replay artifact {}", path.display()))?;
-    let mut writer = DigestingWriter::new(std::io::BufWriter::new(file));
-    produce(&mut writer)?;
+    let mut file = std::io::BufWriter::new(file);
+    if !identify {
+        write(&mut file)?;
+        file.flush()?;
+        return Ok(None);
+    }
+    let mut writer = DigestingWriter::new(file);
+    write(&mut writer)?;
     writer.flush()?;
-    Ok(ArtifactFileIdentity {
+    Ok(Some(ArtifactFileIdentity {
         name: name.to_owned(),
         bytes: writer.bytes,
         blake3: writer.hasher.finalize().to_hex().to_string(),
-    })
+    }))
 }
 
-fn identity_for_bytes(name: &str, bytes: &[u8]) -> ArtifactFileIdentity {
-    ArtifactFileIdentity {
-        name: name.to_owned(),
-        bytes: bytes.len() as u64,
-        blake3: blake3::hash(bytes).to_hex().to_string(),
-    }
-}
-
-fn write_features<W: Write>(writer: &mut W, anno: &anno::Annotation) -> Result<()> {
+fn write_features(writer: &mut dyn Write, anno: &anno::Annotation) -> Result<()> {
     for (id, name) in anno.gene_ids.iter().zip(&anno.gene_names) {
         writeln!(writer, "{id}\t{name}\tGene Expression")?;
     }
     Ok(())
 }
 
-fn write_velocity_matrix<W: Write>(
-    writer: &mut W,
-    anno: &anno::Annotation,
-    barcode_count: usize,
-    triplets: &[(u32, u32, [u32; 3], bool)],
-    component: usize,
-) -> Result<()> {
-    writeln!(writer, "%%MatrixMarket matrix coordinate integer general")?;
-    writeln!(writer, "%")?;
-    writeln!(
-        writer,
-        "{} {} {}",
-        anno.gene_ids.len(),
-        barcode_count,
-        triplets.len()
-    )?;
-    for (gene, cell, values, _) in triplets {
-        writeln!(writer, "{} {} {}", gene + 1, cell + 1, values[component])?;
-    }
-    Ok(())
+/// The barcodes that make up the columns of a matrix, one per line.
+fn listed_barcodes(text: &str) -> Vec<&str> {
+    text.par_lines().map(str::trim).filter(|line| !line.is_empty()).collect()
 }
 
-fn write_velocity_completeness<W: Write>(
-    writer: &mut W,
-    triplets: &[(u32, u32, [u32; 3], bool)],
-) -> Result<()> {
-    for (gene, cell, _, complete) in triplets {
-        writeln!(writer, "{} {} {}", gene + 1, cell + 1, *complete as u8)?;
-    }
-    Ok(())
+/// Write the lists of genes and barcodes that a matrix refers to.
+fn write_axes(
+    anno: &anno::Annotation,
+    barcodes: &[&str],
+    out_dir: &Path,
+    identify: bool,
+) -> Result<Vec<ArtifactFileIdentity>> {
+    let features = |writer: &mut dyn Write| write_features(writer, anno);
+    let columns = |writer: &mut dyn Write| {
+        writer.write_all((barcodes.join("\n") + "\n").as_bytes())?;
+        Ok(())
+    };
+    let files = [
+        write_output(out_dir, "features.tsv", identify, features)?,
+        write_output(out_dir, "barcodes.tsv", identify, columns)?,
+    ];
+    Ok(files.into_iter().flatten().collect())
 }
 
-fn write_gene_matrix<W: Write>(
-    writer: &mut W,
+/// Counts by gene and column, in this order, for the cells whose barcode is listed.
+fn matrix_entries<T: Copy + Ord + Send + Sync>(
+    counts: &[((u32, u32), T)],
+    x: &Extracted,
+    barcodes: &[&str],
+    ignore_unlisted: bool,
+) -> Result<Vec<(u32, u32, T)>> {
+    let cells = x.barcodes();
+    let columns = cells.columns(barcodes)?;
+    let entries: Vec<_> = counts
+        .par_iter()
+        .map(|&((cell, gene), count)| Some((gene, columns[cell as usize]?, count)))
+        .collect();
+    let unlisted = entries.iter().position(Option::is_none);
+    if let Some(i) = unlisted.filter(|_| !ignore_unlisted) {
+        bail!("barcode {} not in output list", cells.text(counts[i].0 .0));
+    }
+    let mut entries: Vec<_> = entries.into_iter().flatten().collect();
+    entries.par_sort_unstable();
+    Ok(entries)
+}
+
+/// Write `(row, column, value)` entries, given as text blocks, as a Matrix Market file.
+fn write_matrix(
+    writer: &mut dyn Write,
     anno: &anno::Annotation,
     barcode_count: usize,
-    triplet_count: usize,
+    entry_count: usize,
     blocks: &[String],
 ) -> Result<()> {
     writeln!(writer, "%%MatrixMarket matrix coordinate integer general")?;
     writeln!(writer, "%")?;
-    writeln!(
-        writer,
-        "{} {} {}",
-        anno.gene_ids.len(),
-        barcode_count,
-        triplet_count
-    )?;
+    writeln!(writer, "{} {barcode_count} {entry_count}", anno.gene_ids.len())?;
+    write_blocks(writer, blocks)
+}
+
+fn write_blocks(writer: &mut dyn Write, blocks: &[String]) -> Result<()> {
     for block in blocks {
         writer.write_all(block.as_bytes())?;
     }
     Ok(())
 }
 
+/// One line per entry: gene and barcode numbers, counted from 1, and a value.
+fn entry_lines<T: Sync>(
+    entries: &[T],
+    entry: impl Fn(&T) -> (u32, u32, u32) + Sync,
+) -> Vec<String> {
+    entries
+        .par_chunks(1 << 20)
+        .map(|chunk| {
+            let mut text = String::with_capacity(chunk.len() * 16);
+            for (gene, cell, value) in chunk.iter().map(&entry) {
+                push_u32(&mut text, gene + 1);
+                text.push(' ');
+                push_u32(&mut text, cell + 1);
+                text.push(' ');
+                push_u32(&mut text, value);
+                text.push('\n');
+            }
+            text
+        })
+        .collect()
+}
+
 /// STARsolo Velocyto layout: features/barcodes plus spliced/unspliced/ambiguous.mtx sharing one
 /// (gene, cell) entry set. Uniform reporting hashes bytes during the existing write pass.
 #[allow(clippy::too_many_arguments)]
 fn emit_velocity(
-    counts: &FxHashMap<(u32, u32), ([u32; 3], bool)>,
+    counts: &VelocityCounts,
     x: &Extracted,
     anno: &anno::Annotation,
     barcodes: &PathBuf,
@@ -3469,92 +1578,29 @@ fn emit_velocity(
         owned_barcodes = std::fs::read_to_string(barcodes)?;
         &owned_barcodes
     };
-    let out_barcodes: Vec<&str> = bc_text
-        .lines()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .collect();
+    let out_barcodes = listed_barcodes(bc_text);
     std::fs::create_dir_all(out_dir)?;
-    let mut files = Vec::new();
-    if report {
-        files.push(write_file_with_identity(
-            &out_dir.join("features.tsv"),
-            "features.tsv",
-            |writer| write_features(writer, anno),
-        )?);
-    } else {
-        let mut writer =
-            std::io::BufWriter::new(std::fs::File::create(out_dir.join("features.tsv"))?);
-        write_features(&mut writer, anno)?;
-        writer.flush()?;
-    }
-    let barcode_bytes = out_barcodes.join("\n") + "\n";
-    std::fs::write(out_dir.join("barcodes.tsv"), barcode_bytes.as_bytes())?;
-    if report {
-        files.push(identity_for_bytes("barcodes.tsv", barcode_bytes.as_bytes()));
-    }
-
-    let mut triplets: Vec<(u32, u32, [u32; 3], bool)> = Vec::with_capacity(counts.len());
-    if let Some(names) = &x.cell_names {
-        let mut name_col: HbMap<&str, u32> = HbMap::with_capacity(out_barcodes.len());
-        for (index, barcode) in out_barcodes.iter().enumerate() {
-            name_col.insert(*barcode, index as u32);
-        }
-        for ((cell, gene), (counts, complete)) in counts {
-            let name = names[*cell as usize].as_str();
-            let Some(column) = name_col.get(name) else {
-                if ignore_unlisted {
-                    continue;
-                }
-                bail!("barcode {name} not in output list");
-            };
-            triplets.push((*gene, *column, *counts, *complete));
-        }
-    } else {
-        let mut bc_col: HbMap<u32, u32> = HbMap::new();
-        for (index, barcode) in out_barcodes.iter().enumerate() {
-            if let Some(packed) = umi::pack(barcode.as_bytes()) {
-                bc_col.insert(packed, index as u32);
-            }
-        }
-        for ((cell, gene), (counts, complete)) in counts {
-            let packed = x.cells[*cell as usize];
-            let Some(column) = bc_col.get(&packed) else {
-                if ignore_unlisted {
-                    continue;
-                }
-                bail!("barcode not in output list");
-            };
-            triplets.push((*gene, *column, *counts, *complete));
-        }
-    }
-    triplets.par_sort_unstable();
+    let (files, entries) = rayon::join(
+        || write_axes(anno, &out_barcodes, out_dir, report),
+        || matrix_entries(counts, x, &out_barcodes, ignore_unlisted),
+    );
+    let (mut files, entries) = (files?, entries?);
     let matrix_names = ["spliced.mtx", "unspliced.mtx", "ambiguous.mtx"];
-    for (component, name) in matrix_names.iter().enumerate() {
-        if report {
-            files.push(write_file_with_identity(
-                &out_dir.join(name),
-                name,
-                |writer| {
-                    write_velocity_matrix(writer, anno, out_barcodes.len(), &triplets, component)
-                },
-            )?);
-        } else {
-            let mut writer = std::io::BufWriter::new(std::fs::File::create(out_dir.join(name))?);
-            write_velocity_matrix(&mut writer, anno, out_barcodes.len(), &triplets, component)?;
-        }
-    }
-    if report {
-        files.push(write_file_with_identity(
-            &out_dir.join("entries.complete.tsv"),
-            "entries.complete.tsv",
-            |writer| write_velocity_completeness(writer, &triplets),
-        )?);
-    } else {
-        let mut writer =
-            std::io::BufWriter::new(std::fs::File::create(out_dir.join("entries.complete.tsv"))?);
-        write_velocity_completeness(&mut writer, &triplets)?;
-    }
+    let matrices: Vec<_> = matrix_names
+        .par_iter()
+        .enumerate()
+        .map(|(component, name)| {
+            let blocks = entry_lines(&entries, |(gene, cell, (n, _))| (*gene, *cell, n[component]));
+            write_output(out_dir, name, report, |writer| {
+                write_matrix(writer, anno, out_barcodes.len(), entries.len(), &blocks)
+            })
+        })
+        .collect::<Result<_>>()?;
+    files.extend(matrices.into_iter().flatten());
+    let blocks =
+        entry_lines(&entries, |(gene, cell, (_, complete))| (*gene, *cell, u32::from(*complete)));
+    let name = "entries.complete.tsv";
+    files.extend(write_output(out_dir, name, report, |writer| write_blocks(writer, &blocks))?);
     Ok(report.then(|| {
         let matrices: Vec<MexManifest> = matrix_names
             .iter()
@@ -3565,7 +1611,7 @@ fn emit_velocity(
                 barcodes: "barcodes.tsv".into(),
                 feature_count: anno.gene_ids.len(),
                 barcode_count: out_barcodes.len(),
-                nonzero_count: triplets.len(),
+                nonzero_count: entries.len(),
                 index_base: 1,
                 value_type: "integer".into(),
             })
@@ -3585,7 +1631,7 @@ fn emit_velocity(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_matrix(
-    counts: &FxHashMap<(u32, u32), u32>,
+    counts: &[((u32, u32), u32)],
     x: &Extracted,
     anno: &anno::Annotation,
     barcodes: &PathBuf,
@@ -3601,99 +1647,18 @@ fn emit_matrix(
         owned_barcodes = std::fs::read_to_string(barcodes)?;
         &owned_barcodes
     };
-    let out_barcodes: Vec<&str> = bc_text
-        .lines()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .collect();
+    let out_barcodes = listed_barcodes(bc_text);
     std::fs::create_dir_all(out_dir)?;
-    let mut files = Vec::new();
-    if report {
-        files.push(write_file_with_identity(
-            &out_dir.join("features.tsv"),
-            "features.tsv",
-            |writer| write_features(writer, anno),
-        )?);
-    } else {
-        let mut writer =
-            std::io::BufWriter::new(std::fs::File::create(out_dir.join("features.tsv"))?);
-        write_features(&mut writer, anno)?;
-        writer.flush()?;
-    }
-    let barcode_bytes = out_barcodes.join("\n") + "\n";
-    std::fs::write(out_dir.join("barcodes.tsv"), barcode_bytes.as_bytes())?;
-    if report {
-        files.push(identity_for_bytes("barcodes.tsv", barcode_bytes.as_bytes()));
-    }
-
-    let mut triplets: Vec<(u32, u32, u32)> = Vec::with_capacity(counts.len());
-    if let Some(names) = &x.cell_names {
-        let mut name_col: HbMap<&str, u32> = HbMap::with_capacity(out_barcodes.len());
-        for (index, barcode) in out_barcodes.iter().enumerate() {
-            name_col.insert(*barcode, index as u32);
-        }
-        for ((cell, gene), count) in counts {
-            let name = names[*cell as usize].as_str();
-            let Some(column) = name_col.get(name) else {
-                if ignore_unlisted {
-                    continue;
-                }
-                bail!("barcode {name} not in output list");
-            };
-            triplets.push((*gene, *column, *count));
-        }
-    } else {
-        let mut bc_col: HbMap<u32, u32> = HbMap::new();
-        for (index, barcode) in out_barcodes.iter().enumerate() {
-            if let Some(packed) = umi::pack(barcode.as_bytes()) {
-                bc_col.insert(packed, index as u32);
-            }
-        }
-        for ((cell, gene), count) in counts {
-            let packed = x.cells[*cell as usize];
-            let Some(column) = bc_col.get(&packed) else {
-                if ignore_unlisted {
-                    continue;
-                }
-                bail!("barcode not in output list");
-            };
-            triplets.push((*gene, *column, *count));
-        }
-    }
-    triplets.par_sort_unstable();
-    let blocks: Vec<String> = triplets
-        .par_chunks(1 << 20)
-        .map(|chunk| {
-            let mut text = String::with_capacity(chunk.len() * 16);
-            for (gene, cell, count) in chunk {
-                push_u32(&mut text, gene + 1);
-                text.push(' ');
-                push_u32(&mut text, cell + 1);
-                text.push(' ');
-                push_u32(&mut text, *count);
-                text.push('\n');
-            }
-            text
-        })
-        .collect();
-    if report {
-        files.push(write_file_with_identity(
-            &out_dir.join("matrix.mtx"),
-            "matrix.mtx",
-            |writer| write_gene_matrix(writer, anno, out_barcodes.len(), triplets.len(), &blocks),
-        )?);
-    } else {
-        let mut writer =
-            std::io::BufWriter::new(std::fs::File::create(out_dir.join("matrix.mtx"))?);
-        write_gene_matrix(
-            &mut writer,
-            anno,
-            out_barcodes.len(),
-            triplets.len(),
-            &blocks,
-        )?;
-        writer.flush()?;
-    }
+    let (files, entries) = rayon::join(
+        || write_axes(anno, &out_barcodes, out_dir, report),
+        || matrix_entries(counts, x, &out_barcodes, ignore_unlisted),
+    );
+    let (mut files, entries) = (files?, entries?);
+    let blocks = entry_lines(&entries, |t| *t);
+    let write = |writer: &mut dyn Write| {
+        write_matrix(writer, anno, out_barcodes.len(), entries.len(), &blocks)
+    };
+    files.extend(write_output(out_dir, "matrix.mtx", report, write)?);
     Ok(report.then(|| {
         let primary = MexManifest {
             format: "matrix_market_coordinate".into(),
@@ -3702,7 +1667,7 @@ fn emit_matrix(
             barcodes: "barcodes.tsv".into(),
             feature_count: anno.gene_ids.len(),
             barcode_count: out_barcodes.len(),
-            nonzero_count: triplets.len(),
+            nonzero_count: entries.len(),
             index_base: 1,
             value_type: "integer".into(),
         };
@@ -3731,6 +1696,16 @@ fn push_u32(s: &mut String, mut v: u32) {
         }
     }
     s.push_str(std::str::from_utf8(&buf[i..]).unwrap());
+}
+
+/// Print the bytes that each column of the molecule chunks takes.
+pub(crate) fn print_columns(columns: &ColumnBits) {
+    println!("{:<20} {:>12}", "molecule column", "bytes");
+    for ((_, name, _), bits) in COLUMNS.iter().zip(columns) {
+        if *bits > 0.0 {
+            println!("{name:<20} {:>12.0}", bits / 8.0);
+        }
+    }
 }
 
 pub fn run_ingest(args: IngestArgs) -> Result<()> {
@@ -3770,56 +1745,64 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     // Every newly ingested archive is logical molecular-evidence v2. Snapshot the whitelist (when
     // using whitelist mode) and derive the BAM identity from the same held file that supplies
     // extraction so the root-bound manifest never describes a path reopened after evidence creation.
-    let whitelist_snapshot = args
+    let mut whitelist_snapshot = args
         .whitelist
         .as_deref()
         .map(stable_utf8_file)
         .transpose()?;
     let genome_input_thread = args.genome.as_deref().map(start_genome_input).transpose()?;
     // Genome hashing overlaps BAM extraction; joined (and validated) before the meta is written.
-    let archive_extraction = match bam_tag_spec {
-        None => extract_rows_for_archive(
-            &args.bam,
-            &whitelist_snapshot
-                .as_ref()
-                .expect("whitelist presence validated")
-                .0,
-            umi_cfg,
-            args.locus_gap,
-            args.terminal_tails,
-            args.geometry_fidelity,
-        )?,
-        Some((cb_tag, ub_tag)) => extract_rows_for_archive_bam_tags(
-            &args.bam,
+    let barcodes = match bam_tag_spec {
+        None => {
+            let snapshot = whitelist_snapshot.as_mut().expect("whitelist presence validated");
+            BarcodeMode::Whitelist(parse_whitelist_text_strict(&std::mem::take(&mut snapshot.0))?)
+        }
+        Some((cb_tag, ub_tag)) => BarcodeMode::BamTags {
             cb_tag,
             ub_tag,
-            args.reject_n_cb,
-            umi_cfg,
-            args.locus_gap,
-            args.terminal_tails,
-            args.geometry_fidelity,
-        )?,
+            reject_n_cb: args.reject_n_cb,
+        },
     };
-    let x = archive_extraction.evidence;
-    let terminal_tails = archive_extraction.terminal_tails;
-    let bam_programs = archive_extraction.bam_programs;
+    let mut extraction = extract::extract(
+        &args.bam,
+        barcodes,
+        &ExtractOptions {
+            locus_gap: args.locus_gap,
+            identity: true,
+            terminal_tails: args.terminal_tails,
+            all_geometries: args.geometry_fidelity,
+            class_chroms: umi_cfg.needs_class_chroms(),
+            tile_bp: chunk_bp,
+            max_chunk_records: args.chunk_records,
+        },
+    )?;
+    let extracted_identity = extraction.required_identity()?;
+    let bam_programs = std::mem::take(&mut extraction.programs);
+    let mut store = extraction.evidence;
+    let umis = store.umi_evidence(umi_cfg)?;
+    store.drop_umis();
+    crate::allocator::release_free_memory();
     let bam_identity = FileContentIdentity {
         scheme: "full-file-blake3-v1",
-        blake3: archive_extraction.bam_identity.blake3,
-        bytes: archive_extraction.bam_identity.bytes,
+        blake3: extracted_identity.blake3,
+        bytes: extracted_identity.bytes,
+    };
+    let n_edges = match &umis {
+        UmiEvidence::Edges(edges) => edges.len() as u64,
+        UmiEvidence::Hybrid(_) => 0,
     };
     eprintln!(
-        "extracted: {} molecules, {} edges, {} cells, {} shapes, {} patterns, {} classes ({:.1}s)",
-        x.mols.len(),
-        x.edges.len(),
-        x.cells.len(),
-        x.shapes.len(),
-        x.patterns.len(),
-        x.n_classes,
+        "extracted: {} molecules, {} edges, {} cells, {} splice chains, {} multimapper patterns, {} classes ({:.1}s)",
+        store.n_records,
+        n_edges,
+        store.n_cells(),
+        store.chains.len(),
+        store.patterns.len(),
+        store.n_classes,
         t0.elapsed().as_secs_f32()
     );
-    if let Some(hyb) = &x.umi_hybrid {
-        let s = &hyb.stats;
+    if let UmiEvidence::Hybrid(section) = &umis {
+        let s = &section.stats;
         eprintln!(
             "umi hybrid (L={}, d={}, scope={}): empty={} cells, local_edges={} cells ({} edges), concrete_raw={} cells, concrete_delta={} cells ({} classes), short_circuited={}",
             s.umi_len,
@@ -3834,9 +1817,6 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             s.short_circuited_cells
         );
     }
-    if !reporting {
-        pattern_stats(&x);
-    }
     let mut genome_file_identity = None;
     let genome_sig = match genome_input_thread {
         Some(thread) => {
@@ -3850,7 +1830,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     };
     let genome_sig = match genome_sig {
         Some(sig) => {
-            let missing: Vec<&String> = x
+            let missing: Vec<&String> = store
                 .chrom_names
                 .iter()
                 .filter(|n| sig.contig(n).is_none())
@@ -3958,8 +1938,8 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             locus_gap: args.locus_gap,
             chunk_bp,
             zstd_level: args.zstd_level,
-            molecule_chunk_streams: 10,
-            molecule_codec: "rans2".into(),
+            molecule_chunk_streams: CODEC_STREAMS,
+            molecule_codec: CODEC.into(),
             barcode_correction: match args.barcode_source {
                 BarcodeSourceArg::Whitelist => "unique-hamming1-quality-pseudocount-v1".into(),
                 BarcodeSourceArg::BamTags => format!(
@@ -3978,7 +1958,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
                     edge_scope,
                 } => format!(
                     "{}:d{}:{}",
-                    crate::umicodec::ENCODING_ID,
+                    crate::umicodec::ENCODING_IDS[1],
                     hamming_d,
                     edge_scope.as_str()
                 ),
@@ -3996,37 +1976,22 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         },
     };
     manifest.validate()?;
-    let terminal_tail_summary = if reporting {
-        terminal_tails
-            .as_ref()
-            .map(|tails| {
-                prepare_terminal_tails(&x, tails, chunk_bp, args.chunk_records)
-                    .map(|prepared| prepared.metadata)
-            })
-            .transpose()?
-    } else {
-        None
+    let options = WriteOptions {
+        level: args.zstd_level,
+        chunk_bp,
+        chunk_records: args.chunk_records,
+        access_index: args.access_index,
+        terminal_tails: args.terminal_tails,
+        genome_sig: genome_sig.as_ref(),
+        alignment_provenance: Some(&manifest),
+        junction_catalogue_bytes: junction_catalogue_bytes.as_deref(),
+        genome_reference_binding: genome_reference_binding.as_ref(),
     };
-    let (acct, output_identity) = if reporting {
+    let (acct, written, output_identity) = if reporting {
         let (temporary, writer) = temporary_ingest_writer(&args.out, args.zstd_level)?;
         let staging_guard = writer.try_clone_file()?;
         let result = (|| -> Result<_> {
-            let writer = write_archive_sections(
-                &x,
-                writer,
-                args.zstd_level,
-                chunk_bp,
-                genome_sig.as_ref(),
-                ArchiveExtensions {
-                    access_index: args.access_index,
-                    chunk_records: args.chunk_records,
-                    compression_tuning: args.compression_tuning,
-                    alignment_provenance: Some(&manifest),
-                    junction_catalogue_bytes: junction_catalogue_bytes.as_deref(),
-                    terminal_tails: terminal_tails.as_ref(),
-                    genome_reference_binding: genome_reference_binding.as_ref(),
-                },
-            )?;
+            let (writer, written) = write_archive_sections(&store, &umis, writer, &options)?;
             let (accounting, output_file, commitment) = writer.finish_with_file()?;
             let output_reader = SectionReader::from_file(output_file.try_clone()?)?;
             if output_reader.content_commitment() != Some(commitment) {
@@ -4042,31 +2007,16 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
             for warning in outcome.warnings {
                 eprintln!("warning: {warning}");
             }
-            Ok((accounting, identity))
+            Ok((accounting, written, Some(identity)))
         })();
         if result.is_err() {
             warn_on_failed_staging_cleanup(&temporary, &staging_guard);
         }
-        let (accounting, identity) = result?;
-        (accounting, Some(identity))
+        result?
     } else {
-        let writer = write_archive_sections(
-            &x,
-            SectionWriter::create(&args.out, args.zstd_level)?,
-            args.zstd_level,
-            chunk_bp,
-            genome_sig.as_ref(),
-            ArchiveExtensions {
-                access_index: args.access_index,
-                chunk_records: args.chunk_records,
-                compression_tuning: args.compression_tuning,
-                alignment_provenance: Some(&manifest),
-                junction_catalogue_bytes: junction_catalogue_bytes.as_deref(),
-                terminal_tails: terminal_tails.as_ref(),
-                genome_reference_binding: genome_reference_binding.as_ref(),
-            },
-        )?;
-        (writer.finish()?, None)
+        let writer = SectionWriter::create(&args.out, args.zstd_level)?;
+        let (writer, written) = write_archive_sections(&store, &umis, writer, &options)?;
+        (writer.finish()?, written, None)
     };
     let total: u64 = acct.iter().map(|(_, _, c)| *c).sum();
     if !reporting {
@@ -4074,13 +2024,14 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         for (n, r, c) in &acct {
             println!("{n:<14} {r:>12} {c:>12}");
         }
+        print_columns(&written.columns);
         println!(
             "{:<14} {:>12} {:>12}  ({:.2} bits/molecule over {} molecules)",
             "TOTAL",
             "",
             total,
-            8.0 * total as f64 / x.mols.len().max(1) as f64,
-            x.mols.len()
+            8.0 * total as f64 / store.n_records.max(1) as f64,
+            store.n_records
         );
         println!(
             "wrote {} ({} bytes)",
@@ -4110,7 +2061,7 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
         molecules: u64,
         edges: u64,
         cells: u64,
-        shapes: u64,
+        splice_chains: u64,
         patterns: u64,
         umi_classes: u64,
         sections: u64,
@@ -4127,25 +2078,25 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     let summary = IngestSummary {
         inputs: &inputs,
         output_archive: &output_identity,
-        molecules: x.mols.len() as u64,
-        edges: x.edges.len() as u64,
-        cells: x.cells.len() as u64,
-        shapes: x.shapes.len() as u64,
-        patterns: x.patterns.len() as u64,
-        umi_classes: x.n_classes as u64,
+        molecules: store.n_records,
+        edges: n_edges,
+        cells: store.n_cells() as u64,
+        splice_chains: store.chains.len() as u64,
+        patterns: store.patterns.len() as u64,
+        umi_classes: store.n_classes as u64,
         sections: acct.len() as u64,
         raw_section_bytes,
         compressed_payload_bytes: total,
-        bits_per_molecule: 8.0 * total as f64 / x.mols.len().max(1) as f64,
+        bits_per_molecule: 8.0 * total as f64 / store.n_records.max(1) as f64,
         genome_signature: genome_sig.as_ref(),
         molecular_evidence_schema: MOLECULAR_EVIDENCE_SCHEMA,
         alignment_provenance: &manifest,
-        terminal_tail_status: if terminal_tail_summary.is_some() {
+        terminal_tail_status: if written.terminal_tails.is_some() {
             "available"
         } else {
             "unavailable"
         },
-        terminal_tail: terminal_tail_summary.as_ref(),
+        terminal_tail: written.terminal_tails.as_ref(),
         genome_reference_binding: genome_reference_binding.as_ref(),
     };
     let mut parameters = BTreeMap::new();
@@ -4237,6 +2188,20 @@ pub fn run_ingest(args: IngestArgs) -> Result<()> {
     Ok(())
 }
 
+/// Velocyto counts and where they come from.
+struct VelocityRun<'a> {
+    counts: (VelocityCounts, u64),
+    x: &'a Extracted,
+    molecules: usize,
+    anno: &'a anno::Annotation,
+    annotation_identity: Option<&'a DigestIdentity>,
+    /// Of an archive, or of a BAM.
+    archive_identity: Option<&'a ArchiveContentIdentity>,
+    raw_identity: Option<&'a FileContentIdentity>,
+    /// Seconds until the input was open.
+    t_load: f32,
+}
+
 pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     let reporting = preflight_artifact_report(&args.report, &[&args.out_dir])?;
     if reporting {
@@ -4288,18 +2253,99 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     };
     let t0 = std::time::Instant::now();
     let solo_strand = args.solo_strand.into();
-    let streaming_gene = !args.from_bam
-        && !args.from_molecule_bam
-        && !args.eager
-        && !args.velocity
-        && !args.audit_multigene;
-    if streaming_gene {
-        let archive = StreamingReplayArchive::open(&args.input)?;
-        let t_open = t0.elapsed().as_secs_f32();
-        let (anno, annotation_identity) = load_replay_annotation(&args.gtf, reporting)?;
+    let publish_velocity = |run: VelocityRun<'_>| -> Result<()> {
+        let (counts, umis) = &run.counts;
+        let artifact = emit_velocity(
+            counts,
+            run.x,
+            run.anno,
+            &args.barcodes,
+            barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
+            &args.out_dir,
+            reporting,
+            args.ignore_unlisted_barcodes,
+        )?;
+        if reporting {
+            let input_identity = if let Some(identity) = run.archive_identity {
+                serde_json::to_value(identity)?
+            } else {
+                serde_json::to_value(
+                    run.raw_identity
+                        .context("uniform velocity replay lacks an input identity")?,
+                )?
+            };
+            let annotation_identity = run
+                .annotation_identity
+                .expect("reporting replay bound annotation identity");
+            let context = replay_report_context(
+                &args,
+                run.archive_identity,
+                annotation_identity,
+                replay_warnings(&args, run.x),
+            )?;
+            let summary = ReplayReportSummary {
+                source_kind: if args.from_bam {
+                    "bam"
+                } else if args.from_molecule_bam {
+                    "molecule_bam"
+                } else {
+                    "archive"
+                },
+                input_identity,
+                annotation_identity: annotation_identity.clone(),
+                barcode_identity: barcode_snapshot
+                    .as_ref()
+                    .map(|(_, identity)| identity.clone()),
+                whitelist_identity: whitelist_snapshot
+                    .as_ref()
+                    .map(|(_, identity)| identity.clone()),
+                strand_policy: replay_strand_name(args.solo_strand),
+                velocity: true,
+                multigene_audit: false,
+                molecules: run.molecules as u64,
+                assigned_molecules: None,
+                assignment_statistics: None,
+                counted_umis: Some(*umis),
+                matrix_entries: Some(counts.len() as u64),
+                audit: None,
+                artifact,
+            };
+            emit_replay_report(&args, &summary, &context, metadata_path.as_deref())?;
+        }
+        eprintln!(
+            "velocity: {} molecules -> {umis} UMIs in {} (cell,gene) entries | load {:.1}s, total {:.1}s",
+            run.molecules, counts.len(), run.t_load, t0.elapsed().as_secs_f32()
+        );
+        Ok(())
+    };
+    let streaming =
+        !args.from_bam && !args.from_molecule_bam && !args.eager && !args.audit_multigene;
+    if streaming {
+        let open = || (StreamingReplayArchive::open(&args.input), t0.elapsed().as_secs_f32());
+        let ((archive, t_open), annotation) =
+            rayon::join(open, || load_replay_annotation(&args.gtf, reporting));
+        let archive = archive?;
+        if let Some(note) = umi_filter_note(args.umi_filter, &archive.x) {
+            eprintln!("note: {note}");
+        }
+        let (anno, annotation_identity) = annotation?;
         let t_anno = t0.elapsed().as_secs_f32();
+        if args.velocity {
+            let identity = reporting.then(|| archive_identity(&archive.reader)).transpose()?;
+            publish_velocity(VelocityRun {
+                counts: archive.velocity(&anno, solo_strand, args.umi_filter)?,
+                x: &archive.x,
+                molecules: archive.n_mols,
+                anno: &anno,
+                annotation_identity: annotation_identity.as_ref(),
+                archive_identity: identity.as_ref(),
+                raw_identity: None,
+                t_load: t_open,
+            })?;
+            exit_without_teardown();
+        }
         let (counts, assignment_stats, total) =
-            archive.replay(&anno, solo_strand, args.gene_full)?;
+            archive.replay(&anno, solo_strand, args.gene_full, args.umi_filter)?;
         let t_replay = t0.elapsed().as_secs_f32();
         let artifact = emit_matrix(
             &counts,
@@ -4316,15 +2362,11 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             let annotation_identity = annotation_identity
                 .as_ref()
                 .expect("reporting replay bound annotation identity");
-            let warnings = vec![
-                "MEX component files retain the legacy in-place directory behavior; metadata.json is written last as a completion marker, but the directory is not atomically published."
-                    .into(),
-            ];
             let context = replay_report_context(
                 &args,
                 Some(&source_identity),
                 annotation_identity,
-                warnings,
+                replay_warnings(&args, &archive.x),
             )?;
             let summary = ReplayReportSummary {
                 source_kind: "archive",
@@ -4358,55 +2400,35 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
     let mut decoded_archive_identity = None;
     let mut raw_input_identity = None;
     let x = if args.from_bam {
-        if let Some((cb_tag, ub_tag)) = bam_tag_spec {
-            if reporting {
-                let (extracted, identity) = extract_rows_with_identity_bam_tags(
-                    &args.input,
-                    cb_tag,
-                    ub_tag,
-                    args.reject_n_cb,
-                    umi_cfg,
-                    args.locus_gap,
-                    args.geometry_fidelity,
-                )?;
-                raw_input_identity = Some(report_file_identity(identity));
-                extracted
-            } else {
-                extract_rows_bam_tags(
-                    &args.input,
-                    cb_tag,
-                    ub_tag,
-                    args.reject_n_cb,
-                    umi_cfg,
-                    args.locus_gap,
-                    args.geometry_fidelity,
-                )?
+        let barcodes = match (bam_tag_spec, &whitelist_snapshot) {
+            (Some((cb_tag, ub_tag)), _) => BarcodeMode::BamTags {
+                cb_tag,
+                ub_tag,
+                reject_n_cb: args.reject_n_cb,
+            },
+            (None, Some((text, _))) => BarcodeMode::Whitelist(parse_whitelist_text_strict(text)?),
+            (None, None) => {
+                let whitelist = args
+                    .whitelist
+                    .as_ref()
+                    .context("--whitelist required with --from-bam")?;
+                BarcodeMode::Whitelist(crate::build::load_whitelist(whitelist)?)
             }
-        } else {
-            let wl = args
-                .whitelist
-                .as_ref()
-                .context("--whitelist required with --from-bam")?;
-            if let Some((whitelist_text, _)) = &whitelist_snapshot {
-                let (extracted, identity) = extract_rows_with_identity(
-                    &args.input,
-                    whitelist_text,
-                    umi_cfg,
-                    args.locus_gap,
-                    args.geometry_fidelity,
-                )?;
-                raw_input_identity = Some(report_file_identity(identity));
-                extracted
-            } else {
-                extract_rows_configured(
-                    &args.input,
-                    wl,
-                    umi_cfg,
-                    args.locus_gap,
-                    args.geometry_fidelity,
-                )?
-            }
-        }
+        };
+        let (extracted, identity) = extract::extract(
+            &args.input,
+            barcodes,
+            &ExtractOptions {
+                locus_gap: args.locus_gap,
+                identity: reporting,
+                all_geometries: args.geometry_fidelity,
+                class_chroms: umi_cfg.needs_class_chroms(),
+                ..Default::default()
+            },
+        )?
+        .into_extracted(umi_cfg)?;
+        raw_input_identity = identity.map(report_file_identity);
+        extracted
     } else if args.from_molecule_bam {
         if args.whitelist.is_some() {
             bail!("--whitelist is not used with --from-molecule-bam");
@@ -4487,78 +2509,23 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
         emit_replay_report(&args, &summary, &context, None)?;
         return Ok(());
     }
+    if let Some(note) = umi_filter_note(args.umi_filter, &x) {
+        eprintln!("note: {note}");
+    }
     if args.velocity {
-        let (vc, n_counted) = crate::rows::velocity_rows_stranded(&x, &anno, solo_strand);
-        let artifact = emit_velocity(
-            &vc,
-            &x,
-            &anno,
-            &args.barcodes,
-            barcode_snapshot.as_ref().map(|(text, _)| text.as_str()),
-            &args.out_dir,
-            reporting,
-            args.ignore_unlisted_barcodes,
-        )?;
-        if reporting {
-            let source_archive_identity = decoded_archive_identity.as_ref();
-            let input_identity = if let Some(identity) = source_archive_identity {
-                serde_json::to_value(identity)?
-            } else {
-                serde_json::to_value(
-                    raw_input_identity
-                        .as_ref()
-                        .context("uniform velocity replay lacks an input identity")?,
-                )?
-            };
-            let annotation_identity = annotation_identity
-                .as_ref()
-                .expect("reporting replay bound annotation identity");
-            let context = replay_report_context(
-                &args,
-                source_archive_identity,
-                annotation_identity,
-                vec![
-                    "MEX component files retain the legacy in-place directory behavior; metadata.json is written last as a completion marker, but the directory is not atomically published."
-                        .into(),
-                ],
-            )?;
-            let summary = ReplayReportSummary {
-                source_kind: if args.from_bam {
-                    "bam"
-                } else if args.from_molecule_bam {
-                    "molecule_bam"
-                } else {
-                    "archive"
-                },
-                input_identity,
-                annotation_identity: annotation_identity.clone(),
-                barcode_identity: barcode_snapshot
-                    .as_ref()
-                    .map(|(_, identity)| identity.clone()),
-                whitelist_identity: whitelist_snapshot
-                    .as_ref()
-                    .map(|(_, identity)| identity.clone()),
-                strand_policy: replay_strand_name(args.solo_strand),
-                velocity: true,
-                multigene_audit: false,
-                molecules: x.mols.len() as u64,
-                assigned_molecules: None,
-                assignment_statistics: None,
-                counted_umis: Some(n_counted),
-                matrix_entries: Some(vc.len() as u64),
-                audit: None,
-                artifact,
-            };
-            emit_replay_report(&args, &summary, &context, metadata_path.as_deref())?;
-        }
-        eprintln!(
-            "velocity: {} molecules -> {} UMIs in {} (cell,gene) entries | load {t_load:.1}s, total {:.1}s",
-            x.mols.len(), n_counted, vc.len(), t0.elapsed().as_secs_f32()
-        );
-        return Ok(());
+        return publish_velocity(VelocityRun {
+            counts: crate::velocity::velocity_rows(&x, &anno, solo_strand, args.umi_filter)?,
+            x: &x,
+            molecules: x.mols.len(),
+            anno: &anno,
+            annotation_identity: annotation_identity.as_ref(),
+            archive_identity: decoded_archive_identity.as_ref(),
+            raw_identity: raw_input_identity.as_ref(),
+            t_load,
+        });
     }
     let (counts, assignment_stats, total) =
-        crate::rows::replay_rows_model(&x, &anno, solo_strand, args.gene_full);
+        crate::rows::replay_rows_model(&x, &anno, solo_strand, args.gene_full, args.umi_filter)?;
     let t_replay = t0.elapsed().as_secs_f32();
     let artifact = emit_matrix(
         &counts,
@@ -4588,10 +2555,7 @@ pub fn run_replay_rows(args: ReplayRowsArgs) -> Result<()> {
             &args,
             source_archive_identity,
             annotation_identity,
-            vec![
-                "MEX component files retain the legacy in-place directory behavior; metadata.json is written last as a completion marker, but the directory is not atomically published."
-                    .into(),
-            ],
+            replay_warnings(&args, &x),
         )?;
         let summary = ReplayReportSummary {
             source_kind: if args.from_bam {
@@ -5455,6 +3419,19 @@ fn load_replay_annotation(
     ))
 }
 
+/// Counting like STARsolo takes knowledge that older archives do not have.
+fn umi_filter_note(umi_filter: UmiFilter, x: &Extracted) -> Option<&'static str> {
+    let known = x.umi_hybrid.as_ref().is_some_and(|umis| umis.sequences.is_some());
+    (umi_filter == UmiFilter::Starsolo && !known).then_some(
+        "This input does not tell which of two neighbouring UMIs has the greater sequence and which UMIs repeat a single base, so a few counts differ from those of STARsolo. An archive ingested again with this version has both.",
+    )
+}
+
+fn replay_warnings(args: &ReplayRowsArgs, x: &Extracted) -> Vec<String> {
+    let mex = "MEX component files retain the legacy in-place directory behavior; metadata.json is written last as a completion marker, but the directory is not atomically published.";
+    [Some(mex), umi_filter_note(args.umi_filter, x)].into_iter().flatten().map(Into::into).collect()
+}
+
 fn replay_report_context(
     args: &ReplayRowsArgs,
     archive_identity: Option<&ArchiveContentIdentity>,
@@ -5476,6 +3453,9 @@ fn replay_report_context(
     );
     parameters.insert("velocity".into(), serde_json::json!(args.velocity));
     parameters.insert("gene_full".into(), serde_json::json!(args.gene_full));
+    if !args.audit_multigene {
+        parameters.insert("umi_filter".into(), serde_json::json!(args.umi_filter.name()));
+    }
     parameters.insert(
         "assignment_statistics_scope".into(),
         serde_json::json!("all input records; not restricted to called nuclei"),
@@ -6489,30 +4469,6 @@ pub fn run_stamp_genome(args: StampGenomeArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod astra_codec_tests {
-    use super::*;
-
-    #[test]
-    fn cell_runs_roundtrip_and_reject_invalid_expansion() {
-        let table = evidence_io::rans::Table::from_counts(&[0; evidence_io::rans::NSYM]).unwrap();
-        let decode = |raw: &[u8]| {
-            decode_coc_block(
-                &evidence_io::format::compress(raw, 1).unwrap(),
-                raw.len(),
-                &table,
-            )
-        };
-        assert_eq!(decode(&[2, 7, 3, 9, 1]).unwrap(), vec![7, 7, 7, 9]);
-        assert!(decode(&[2, 7]).is_err());
-        assert!(decode(&[2, 7, 0]).is_err());
-        assert!(decode(&[99]).is_err());
-        let mut overflow = vec![2, 7];
-        put_varint(&mut overflow, COC_BLOCK as u64 + 1);
-        assert!(decode(&overflow).is_err());
-    }
-}
-
 #[cfg(all(test, unix))]
 mod archive_input_stability_tests {
     use super::{read_em_groups, validate_archive_input, SectionReader, SectionWriter};
@@ -6530,7 +4486,8 @@ mod archive_input_stability_tests {
         std::fs::write(&path, "A\tgroup\n").unwrap();
         // `umi::pack("A")` and `umi::pack("AAAAAAAAAAAAAAAA")` have the same integer value;
         // external cell scopes must validate the barcode width before packing.
-        let cells = [evidence_io::umi::pack(b"AAAAAAAAAAAAAAAA").unwrap()];
+        let packed = evidence_io::umi::pack(b"AAAAAAAAAAAAAAAA").unwrap();
+        let cells = super::Barcodes::new(vec![packed], None);
         let error = match read_em_groups(&path, &cells, false) {
             Ok(_) => panic!("short barcode unexpectedly entered the EM group scope"),
             Err(error) => error,
@@ -6633,14 +4590,18 @@ mod archive_input_stability_tests {
         let archive_path = dir.join("multi.aie");
         write_archive(&x, &archive_path, 1, 1_000_000, None).unwrap();
 
-        let reader = SectionReader::open(&archive_path).unwrap();
-        assert!(reader.has("cell_names"));
-        drop(reader);
+        let declares_text = |path: &std::path::Path| {
+            let mut reader = SectionReader::open(path).unwrap();
+            assert!(!reader.has(crate::umicodec::SECTION));
+            let meta: serde_json::Value =
+                serde_json::from_slice(&reader.read("meta").unwrap()).unwrap();
+            meta.get("cell_barcode_encoding").is_some_and(|v| v == "names")
+        };
+        assert!(declares_text(&archive_path));
 
         let decoded = read_archive(&archive_path).unwrap();
         assert_eq!(decoded.cell_names.as_deref(), Some(names.as_slice()));
-        assert_eq!(decoded.cell_barcode_string(0), "ACGTACGTACGT");
-        assert_eq!(decoded.cell_barcode_string(1), "ACGTTGCA_TGCATGCA_GGCCAATT");
+        assert_eq!(decoded.barcodes().names().collect::<Vec<_>>(), names);
         let streaming = StreamingReplayArchive::open(&archive_path).unwrap();
         assert_eq!(streaming.x.cell_names.as_deref(), Some(names.as_slice()));
 
@@ -6652,10 +4613,11 @@ mod archive_input_stability_tests {
         .unwrap();
         let anno = anno::Annotation::from_path(&gtf).unwrap();
         let (counts_s, _, total_s) = streaming
-            .replay(&anno, anno::assign::SoloStrand::Forward, false)
+            .replay(&anno, anno::assign::SoloStrand::Forward, false, Default::default())
             .unwrap();
         let (counts_e, _, total_e) =
-            crate::rows::replay_rows_model(&decoded, &anno, anno::assign::SoloStrand::Forward, false);
+            crate::rows::replay_rows_model(&decoded, &anno, anno::assign::SoloStrand::Forward, false, Default::default())
+                .unwrap();
         assert_eq!(counts_s, counts_e);
         assert_eq!(total_s, 2);
         assert_eq!(total_e, 2);
@@ -6682,14 +4644,13 @@ mod archive_input_stability_tests {
         assert!(mtx_sub.contains("1 1 1\n"));
         assert!(!mtx_sub.contains("1 2 1\n"));
 
-        // Standard 16-bp packed archive (cell_names: None) must NOT write cell_names section.
+        // Packed 16-bp barcodes must not be declared as text.
         let mut x_packed = x;
         x_packed.cell_names = None;
         let packed_path = dir.join("packed.aie");
         write_archive(&x_packed, &packed_path, 1, 1_000_000, None).unwrap();
-        let packed_reader = SectionReader::open(&packed_path).unwrap();
-        assert!(!packed_reader.has("cell_names"));
-        assert!(!packed_reader.has(crate::umicodec::SECTION));
+        assert!(!declares_text(&packed_path));
+        assert_eq!(read_archive(&packed_path).unwrap().cells, x_packed.cells);
 
         std::fs::remove_dir_all(dir).ok();
     }
@@ -6698,7 +4659,7 @@ mod archive_input_stability_tests {
     fn cell_hybrid_archive_roundtrips_and_replays_identically_to_global_edges() {
         use super::{read_archive, write_archive, SectionReader, StreamingReplayArchive};
         use crate::rows::{MolChain, MolRec, PatAlt, SAME_SHAPE};
-        use crate::umicodec::{HybridUmiStore, UmiEdgeScope};
+        use crate::umicodec::{HybridEncoder, HybridUmiStore, UmiEdgeScope};
         use evidence_io::archive::Shape;
         use smallvec::smallvec;
 
@@ -6781,16 +4742,11 @@ mod archive_input_stability_tests {
             n_classes: 3,
             chrom_names: vec!["chr1".to_string()],
         };
-        let hyb = HybridUmiStore::build(
-            1,
-            8,
-            1,
-            UmiEdgeScope::All,
-            &[0, 0, 0],
-            &[u0, u1, u2],
-            None,
-        )
-        .unwrap();
+        let encoder = HybridEncoder::new(8, 1, UmiEdgeScope::All).unwrap();
+        let mut cells = crate::umicodec::CellBlocks::default();
+        encoder.cell(&[u0, u1, u2], |_, _| true, &mut cells);
+        let section = encoder.assemble(cells.iter(), Vec::new());
+        let hyb = HybridUmiStore::decode(&section.bytes, 1, &[0, 0, 0]).unwrap();
         let x_hyb = crate::rows::Extracted {
             mols,
             edges: vec![],
@@ -6814,10 +4770,10 @@ mod archive_input_stability_tests {
         let s_global = StreamingReplayArchive::open(&p_global).unwrap();
         let s_hyb = StreamingReplayArchive::open(&p_hyb).unwrap();
         let (cg, _, tg) = s_global
-            .replay(&anno, anno::assign::SoloStrand::Forward, false)
+            .replay(&anno, anno::assign::SoloStrand::Forward, false, Default::default())
             .unwrap();
         let (ch, _, th) = s_hyb
-            .replay(&anno, anno::assign::SoloStrand::Forward, false)
+            .replay(&anno, anno::assign::SoloStrand::Forward, false, Default::default())
             .unwrap();
         let decoded_hyb = read_archive(&p_hyb).unwrap();
         let (ce, _, te) = crate::rows::replay_rows_model(
@@ -6825,25 +4781,27 @@ mod archive_input_stability_tests {
             &anno,
             anno::assign::SoloStrand::Forward,
             false,
-        );
+            Default::default(),
+        )
+        .unwrap();
         assert_eq!(tg, 2);
         assert_eq!(th, 2);
         assert_eq!(te, 2);
         assert_eq!(cg, ch);
         assert_eq!(ch, ce);
 
-        // Velocity canon map also matches identically.
-        let vg = crate::rows::gene_canon_map_stranded(
-            &read_archive(&p_global).unwrap(),
-            &anno,
-            anno::assign::SoloStrand::Forward,
-        );
-        let vh = crate::rows::gene_canon_map_stranded(
-            &decoded_hyb,
-            &anno,
-            anno::assign::SoloStrand::Forward,
-        );
-        assert_eq!(vg, vh);
+        // So do the UMI corrections, which Velocyto counts reuse.
+        let corrections = |archive: &StreamingReplayArchive| {
+            let forward = anno::assign::SoloStrand::Forward;
+            let mut genes =
+                crate::rows::ReplayRowsAccumulator::with_strand(&archive.x, &anno, forward);
+            for chunk in archive.read(0, &archive.chunks).unwrap() {
+                genes.add(&chunk.mols, chunk.dictionary());
+            }
+            genes.finish_corrections().unwrap().concat()
+        };
+        assert_eq!(corrections(&s_global), corrections(&s_hyb));
+        assert_eq!(corrections(&s_hyb).len(), 1);
 
         std::fs::remove_dir_all(dir).ok();
     }

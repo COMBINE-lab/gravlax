@@ -324,7 +324,7 @@ class DistributionTests(unittest.TestCase):
             portability,
         )
         self.assertIn("--target ${{ matrix.target }}", portability)
-        self.assertEqual(portability.count("allocator: system"), 5)
+        self.assertEqual(portability.count("allocator: system"), 4)
         self.assertEqual(portability.count("allocator: mimalloc"), 2)
         self.assertIn('--features "${{ matrix.features }}"', portability)
         self.assertIn('--no-default-features', portability)

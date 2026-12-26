@@ -73,47 +73,65 @@ among them:
   negative overlap predicates can therefore remain indeterminate. Chains are position-sorted and the span-minimum representative
   comes first, so the anchor offset of the first representative is implied
   and never stored.
-- **UMI classes and edges, never values.** UMIs are stored as global
-  (cell, value) equivalence classes plus cell-scoped 1-mismatch adjacency
-  edges. Every collapse policy — 1MM tie-merging, multi-gene UMI filtering,
+- **UMI classes and their neighbours.** UMIs are stored as global (cell, value)
+  equivalence classes plus the pairs within a cell that are one mismatch
+  apart. Every collapse policy — 1MM tie-merging, multi-gene UMI filtering,
   velocity's cell-scoped intersection — is a function of these relations,
-  applied at replay with the target annotation in hand.
+  applied at replay with the target annotation in hand. In very dense cells
+  the UMIs themselves take less space than the pairs, and are stored instead.
+  Two facts about the sequences are kept besides, because STARsolo's rule
+  depends on them: how neighbouring UMIs are ordered, which decides ties, and
+  which UMIs repeat a single base, which it ignores.
 - **Cell-of-class, once per class.** The cell barcode is a pure function of
   the UMI class, so cell identity is stored once per class in a global
   section, not per molecule.
+- **Splice chains, interned.** A read's footprint is a start, the introns it
+  crosses, and its number of aligned bases. Reads crossing the same introns
+  share one dictionary entry wherever they start, so the dictionary grows with
+  the splicing that occurs in a sample and hardly with sequencing depth.
 - **Paralog patterns, interned.** A multimapper's alternative placements are
-  stored as an anchor-relative difference set — offsets, strand flips, and a
-  same-shape flag — interned in a dictionary shared across molecules and
-  cells.
+  stored relative to its anchor — offsets, strand flips, and whether the shape
+  is the same — in a dictionary shared across molecules and cells.
 
 ## Layout
 
 ```text
 header         magic "AIE0", container version
 provenance     canonical alignment manifest; optional exact junction catalogue
-dictionaries   cells (packed corrected barcodes, frequency-ordered)
-               shapes (block-length / junction-offset vectors)
-               junction catalogue (chrom, donor, acceptor)
-               paralog patterns (offset/flip vectors relative to anchor)
-               rANS tables (global static tables for the memoryless streams)
-cell-of-class  one cell id per UMI class, in 65,536-class blocks,
-               each block its own compressed frame with per-block codec choice
-chunks         per 4 Mb genomic bin: ten columnar streams in ONE compressed
-               frame per chunk (anchor, class, layout, weight, rep.pos, rep.shape,
-               mm.pos, mm.shape, mm.pattern, mm.weight)
-graph          cell-scoped 1-mismatch edges among global UMI classes
-indexes        genomic range → chunk · junction id → chunk postings
-               (with genome-wide support totals) · cell id → chunk postings
+dictionaries   barcodes (largest cells first)
+               chains (chromosome and introns; also yields the junction list)
+               paralog patterns (placements relative to the anchor)
+               models (statistics that the entropy coder uses, archive-wide)
+chunks         per 4 Mb genomic bin, split where data are dense: one part
+               says which molecules there are, the other how they align
+indexes        genomic range → chunk · junction → chunks (with genome-wide
+               support totals)
+cell-of-class  one cell id per UMI class, in sections of 65,536 classes that
+               are divided into blocks of 8,192
 optional tail  sparse tail route index · one event list per selected core chunk
+graph          UMI classes of a cell that are one mismatch apart
 footer         section directory (name, offset, raw length, compressed length)
 ```
 
+Molecules are coded value by value with an adaptive choice of statistics: the
+probabilities used for a value depend on what precedes it. How far a read
+starts behind the last one, for instance, is predicted from the gaps before it,
+and its splice chain from what other reads at the same place did. The
+[format specification](https://github.com/COMBINE-lab/gravlax/blob/main/docs-notes/format-spec.md)
+describes every section.
+
+Gravlax 0.2.3 and earlier wrote another layout, with whole footprints in a
+`shapes` dictionary and ten separately compressed streams per chunk. Every
+command still reads those archives and gives the same answers. The current
+layout holds the same evidence in 26–56% fewer bytes, measured on eight
+libraries: 26–31% on 10x 3′, 43–45% on 10x 5′, and more than half on Drop-seq and
+Parse. Older versions of Gravlax refuse to open it.
+
 ### Experimental archive improvements
 
-Version 0.2.0 adds four opt-in ingest switches. Existing
-archives remain readable; omitting the switches preserves the default encoding.
-The producer version recorded in authenticated provenance changes across releases,
-so unchanged encoding does not imply identical whole-file bytes or content roots.
+These ingest switches are optional. The producer version recorded in
+authenticated provenance changes across releases, so unchanged encoding does not
+imply identical whole-file bytes or content roots.
 
 - `--access-index` embeds root-authenticated `index.access` postings for repeated
   UMI classes, aligned-block tiles, and exact junctions in unique, direct and
@@ -122,10 +140,9 @@ so unchanged encoding does not imply identical whole-file bytes or content roots
   decoded molecular evidence still decides matches. `doctor --verify-content`
   reconstructs every posting and checks for omissions and extras. Construction
   and decoding currently limit this experimental index to ten million postings.
-- `--chunk-records 4096` targets smaller access units within genomic bins.
-  Equal-anchor records stay together, so this is not a hard record limit.
-  More chunks cost space; the high-level compression pass uses at most four
-  workers for this option to bound concurrent compression contexts.
+- `--chunk-records 4096` targets smaller access units within genomic bins. The
+  default is 262,144 records; 0 never splits a bin. Equal-anchor records stay
+  together, so this is not a hard record limit. More chunks cost space.
 - `--geometry-fidelity` stores each distinct accepted unique-read geometry once
   with its exact read multiplicity, within its original cell/UMI/locus record.
   A single-geometry chain needs no additional geometry; exceptional multi-geometry
@@ -137,26 +154,18 @@ so unchanged encoding does not imply identical whole-file bytes or content roots
   absent alignments, or biological absence. Older readers reject the unfamiliar
   provenance rule. The direct-BAM replay reference accepts the same switch with
   `replay-rows --from-bam`.
-  On 10x PBMC 5k it costs 27% more archive bytes (544.0 MB to 692.7 MB, 11.3 to
-  14.4 bits per read) and moves the ambiguous RNA-velocity component from 6.13%
+  On 10x PBMC 5k it costs 28% more archive bytes (385.5 MB to 491.9 MB, 8.0 to
+  10.2 bits per read) and moves the ambiguous RNA-velocity component from 6.13%
   to 4.67% deviation while leaving Gene counts near-unchanged; see
   [When to use geometry fidelity](/gravlax/cli/ingest-archive/#when-to-use-geometry-fidelity).
-- `--compression-tuning` compares final zstd frames, including repeated section
-  name overhead, instead of choosing cell-map encodings by intermediate length.
-  Candidates are delta, rANS and `(cell, run length)` coding (cell codec tag 2).
-  It also compares the ordinary shape dictionary with `shapes.factored`, magic
-  `SHPFACT1`: shared gap/internal-exon skeletons plus per-shape first offset and
-  first/last block lengths. Shape IDs and decoded geometry are unchanged. Exactly
-  one shape section is permitted. The reader bounds factored expansion to ten
-  million blocks. Existing encodings win ties; unsupported new encodings fail
-  closed in older readers. Compression tuning is experimental and adds ingest
-  work even when it cannot reduce an archive.
+- `--compression-tuning` chose between encodings of the older layout. It is still
+  accepted and has no effect.
 
 For example, construct and fully validate an experimental archive with:
 
 ```sh
 aie ingest-archive input.bam --whitelist barcodes.txt --out improved.aie \
-  --access-index --chunk-records 4096 --geometry-fidelity --compression-tuning
+  --access-index --chunk-records 4096 --geometry-fidelity
 aie doctor improved.aie --verify-content
 ```
 
@@ -287,23 +296,23 @@ only a present declaration with zero counts is a measured zero.
 
 ### Chunks are the access unit
 
-Genomic 4 Mb chunks are self-contained given the dictionaries: every stream is
-zstd-compressed per chunk (level 19 by default), with a static-table rANS
-stage on the five streams whose values are memoryless — the fitted tables live
-in a dictionary section so chunk decode stays independent. Gene-scale queries
-decode one or two chunks.
+A chunk covers 4 Mb of a chromosome or, where that would exceed 262,144 records,
+a part of it. Chunks are self-contained given the dictionaries, and the
+statistics of the entropy coder live in a dictionary section, so chunks decode
+independently and in parallel. Gene-scale queries decode one or two chunks, and
+queries that only need the identity of molecules decode half a chunk.
 
 ### Lazy open
 
 Opening an index reads only the header, chromosome table, and chunk directory;
-dictionaries load on first use and cell-of-class blocks decompress
+dictionaries load on first use and cell-of-class blocks are decoded
 individually as classes are touched. Open cost is **~10 ms, independent of
 archive size**. Full replays decode chunks and cell-of-class blocks in
 parallel.
 
 ### Compatibility fields
 
-`meta` records the stream layout (`chunk_streams`), cell-of-class block size
+`meta` records the stream layout (`chunk_streams`), cell-of-class section size
 (`coc_block`), and codec generation (`codec`). Readers **must refuse** values
 they do not understand rather than misread the file — the format versions
 forward, never silently.
@@ -311,17 +320,17 @@ forward, never silently.
 ## Size and fidelity
 
 Across four 10x datasets (blood, tumor, brain nuclei; 66.6M–383.9M reads),
-the index costs **11–18 bits per input read**:
+the index costs **8–13 bits per input read**:
 
-| artifact | typical size (66.6M-read PBMC) | vs index |
+| artifact | typical size (66.6M-read PBMC) | vs index, all four |
 |---|---|---|
-| FASTQ (R1+R2) | 5.0 GB | 32–49× |
-| BAM (all tags) | 4.2 GB | 26–37× |
-| CRAM 3.1 (archive mode, all tags) | 1.40 GB | 9.0–12.7× |
-| **evidence index (`.aie`)** | **111.1 MB** | — |
+| FASTQ (R1+R2) | 5.0 GB | 43–69× |
+| BAM (all tags) | 4.2 GB | 37–55× |
+| CRAM 3.1 (archive mode, all tags) | 1.40 GB | 12–18× |
+| **evidence index (`.aie`)** | **76.7 MB** | — |
 
 Section sizes are available from the container directory, and `aie dev debug`
-reconstructs detailed per-stream accounting for an archive.
+reports how many bytes each kind of value takes.
 
 ## Observable format properties
 

@@ -883,10 +883,14 @@ class ResolvedStep:
                     f"{where} compare-annotations must not declare a locus biological intent"
                 )
             compare_schemas = {
-                "gravlax.annotation.compare.v1",
+                "gravlax.annotation.compare.v2",
                 "gravlax.annotation.compare.count-deltas.v1",
-                "gravlax.annotation.compare.class-transitions.v1",
+                "gravlax.annotation.compare.class-transitions.v2",
                 "gravlax.annotation.compare.contributing-causes.v1",
+                "gravlax.annotation.compare.witnesses.v2",
+                # Plans resolved by Gravlax 0.2.
+                "gravlax.annotation.compare.v1",
+                "gravlax.annotation.compare.class-transitions.v1",
                 "gravlax.annotation.compare.witnesses.v1",
             }
             if not step.output_schema_ids or not set(step.output_schema_ids).issubset(

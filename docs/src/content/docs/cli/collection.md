@@ -28,7 +28,9 @@ identity. Duplicate IDs and encoded archive content are rejected; new-source
 build checks also detect duplicate resolved paths and inodes. Historical filesystem
 identities are not used to reject sources or deduplicate collection layers.
 `--shape-routes` derives source-root-bound exact intron-span
-routes without reading molecule chunks.
+routes without reading molecule chunks. It only affects archives written by
+Gravlax 0.2.3 and earlier; the dictionary of newer archives is small enough to
+be used directly.
 
 An incremental build adds an immutable layer:
 
@@ -106,7 +108,7 @@ identities and separately disclose resolved paths and the locations-manifest dig
 | `build` | `--base <COLLECTION>` | — | Extend an existing sidecar without rescanning its source indexes |
 | `build` | `--out <PATH>` | required | New `.aicollection` destination |
 | `build` | `--allow-unstamped` | off | Allow sources without a genome digest; chromosome dictionaries must still match |
-| `build` | `--shape-routes` | off | Add exact source-bound intron-span routes from shape dictionaries |
+| `build` | `--shape-routes` | off | Add exact source-bound intron-span routes from the shape dictionaries of archives that have one |
 | `build` | `--json` | off | Emit the command-specific JSON build summary |
 | `inspect` | `<COLLECTION>` | required | Collection to inspect |
 | `inspect` | `--verify-routes` | off | Decode and reconstruct every stored shape-route block |

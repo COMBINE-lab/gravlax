@@ -1232,6 +1232,7 @@ class Client:
         annotation_b_digest: Optional[str] = None,
         gene_key: str = "unversioned",
         solo_strand: str = "forward",
+        umi_filter: Optional[str] = None,
         max_molecule_witnesses: int = 10_000,
         max_row_transitions_per_molecule: int = 32,
         allow_identical: bool = False,
@@ -1240,6 +1241,7 @@ class Client:
 
         Final count deltas are exact B-minus-A results. Class transitions and
         contributing causes are deliberately not exposed as additive delta attribution.
+        ``umi_filter`` selects the counting rule as in :meth:`replay`.
         """
 
         gene_key = _choice(gene_key, {"unversioned", "exact"}, "gene_key")
@@ -1276,6 +1278,9 @@ class Client:
             args.append(_option("annotation-a-digest", annotation_a_digest))
         if annotation_b_digest is not None:
             args.append(_option("annotation-b-digest", annotation_b_digest))
+        if umi_filter is not None:
+            umi_filter = _choice(umi_filter, {"best-gene", "starsolo"}, "umi_filter")
+            args.append(_option("umi-filter", umi_filter))
         if allow_identical:
             args.append("--allow-identical")
         result = self.run(args)
@@ -1291,11 +1296,14 @@ class Client:
         gene_full: bool = False,
         velocity: bool = False,
         solo_strand: str = "forward",
+        umi_filter: Optional[str] = None,
         eager: bool = False,
     ) -> UniformResultBundle:
         """Write a MEX matrix and return its operation report.
 
         GeneFull counts overlaps with exon-derived gene spans, including introns.
+        ``umi_filter`` selects how UMIs in several genes count: ``"starsolo"``, the
+        default of ``aie``, or ``"best-gene"``, the rule of Gravlax 0.2.
         The barcode file orders output columns and must cover all counted barcodes.
         This does not call nuclei. Assignment statistics cover all input.
         """
@@ -1315,6 +1323,9 @@ class Client:
             args.append("--gene-full")
         if velocity:
             args.append("--velocity")
+        if umi_filter is not None:
+            umi_filter = _choice(umi_filter, {"best-gene", "starsolo"}, "umi_filter")
+            args.append(_option("umi-filter", umi_filter))
         if eager:
             args.append("--eager")
         args.extend(["--", _token(archive, "archive")])

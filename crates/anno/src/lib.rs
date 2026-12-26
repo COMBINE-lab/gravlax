@@ -10,6 +10,7 @@ pub mod intent;
 
 use anyhow::{bail, Context, Result};
 use hashbrown::HashMap as FxHashMap;
+use rayon::prelude::*;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -257,6 +258,309 @@ fn attr_b<'a>(attrs: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
         rest = &rest[p + key.len()..];
     }
     None
+}
+
+/// Bytes read from a GTF at a time, and the size of the pieces parsed in parallel.
+const GTF_BATCH: usize = 128 << 20;
+const GTF_PIECE: usize = 2 << 20;
+
+/// Whole lines of a file, followed by the start of the line the last read ended in.
+#[derive(Default)]
+struct LineBatch {
+    bytes: Vec<u8>,
+    /// End of the last complete line.
+    end: usize,
+}
+
+impl LineBatch {
+    fn lines(&self) -> &[u8] {
+        &self.bytes[..self.end]
+    }
+
+    fn rest(&self) -> &[u8] {
+        &self.bytes[self.end..]
+    }
+
+    fn start_with(&mut self, rest: &[u8]) {
+        self.bytes.clear();
+        self.bytes.extend_from_slice(rest);
+        self.end = 0;
+    }
+
+    /// Read `size` bytes, and more if they do not hold a complete line. The last line of the file
+    /// may lack its line end.
+    fn fill(&mut self, reader: &mut impl Read, size: usize) -> Result<()> {
+        self.bytes.reserve(size);
+        loop {
+            let before = self.bytes.len();
+            let read = reader.by_ref().take(size as u64).read_to_end(&mut self.bytes)?;
+            if read < size {
+                self.end = self.bytes.len();
+                return Ok(());
+            }
+            if let Some(at) = self.bytes[before..].iter().rposition(|&b| b == b'\n') {
+                self.end = before + at + 1;
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Split whole lines into ranges of about `size` bytes that end at line ends.
+fn line_ranges(mut data: &[u8], size: usize) -> Vec<&[u8]> {
+    let mut ranges = Vec::with_capacity(data.len() / size + 1);
+    while data.len() > size {
+        let Some(at) = data[size..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let (range, rest) = data.split_at(size + at + 1);
+        ranges.push(range);
+        data = rest;
+    }
+    if !data.is_empty() {
+        ranges.push(data);
+    }
+    ranges
+}
+
+/// Names numbered by first occurrence. Neighbouring lines mostly repeat the last name.
+#[derive(Default)]
+struct Names {
+    ids: FxHashMap<Vec<u8>, u32>,
+    last: Option<(Vec<u8>, u32)>,
+}
+
+impl Names {
+    fn get(&mut self, name: &[u8]) -> Option<u32> {
+        if let Some((last, id)) = &self.last {
+            if last == name {
+                return Some(*id);
+            }
+        }
+        let id = *self.ids.get(name)?;
+        self.remember(name, id);
+        Some(id)
+    }
+
+    fn insert(&mut self, name: &[u8]) -> u32 {
+        let id = self.ids.len() as u32;
+        self.ids.insert(name.to_vec(), id);
+        self.remember(name, id);
+        id
+    }
+
+    fn remember(&mut self, name: &[u8], id: u32) {
+        let (last, last_id) = self.last.get_or_insert_with(Default::default);
+        last.clear();
+        last.extend_from_slice(name);
+        *last_id = id;
+    }
+}
+
+fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str> {
+    std::str::from_utf8(bytes).with_context(|| format!("GTF {what} is not UTF-8"))
+}
+
+struct GtfTranscript {
+    id: String,
+    gene: u32,
+    chrom: u32,
+    strand_rev: bool,
+    exons: Vec<SourceExon>,
+}
+
+/// The exons in one range of lines. Its ids count from zero, by first occurrence in the range.
+#[derive(Default)]
+struct GtfPiece {
+    chroms: Vec<String>,
+    /// Identifier and name.
+    genes: Vec<(String, String)>,
+    transcripts: Vec<GtfTranscript>,
+}
+
+fn check_same_transcript(id: &str, a: (u32, u32, bool), b: (u32, u32, bool)) -> Result<()> {
+    if a != b {
+        bail!("transcript_id {id:?} is reused with a different gene, chromosome, or strand");
+    }
+    Ok(())
+}
+
+impl GtfPiece {
+    fn parse(lines: &[u8]) -> Result<Self> {
+        let mut piece = Self::default();
+        let (mut chroms, mut genes, mut transcripts) =
+            (Names::default(), Names::default(), Names::default());
+        for line in lines.split(|&b| b == b'\n') {
+            if line.is_empty() || line.first() == Some(&b'#') {
+                continue;
+            }
+            let lossy = || String::from_utf8_lossy(line).into_owned();
+            let mut f = line.split(|&b| b == b'\t');
+            let (Some(chrom), Some(_src), Some(feat)) = (f.next(), f.next(), f.next()) else {
+                bail!("malformed GTF line (fewer than 3 fields): {}", lossy())
+            };
+            if feat != b"exon" {
+                continue;
+            }
+            let (Some(start), Some(end), _, Some(strand), _, Some(attrs)) =
+                (f.next(), f.next(), f.next(), f.next(), f.next(), f.next())
+            else {
+                bail!("malformed exon line (expected 9 fields): {}", lossy())
+            };
+            let Some(gid) = attr_b(attrs, b"gene_id") else {
+                bail!("exon without gene_id: {}", lossy())
+            };
+            let Some(tid) = attr_b(attrs, b"transcript_id") else {
+                bail!("exon without transcript_id: {}", lossy())
+            };
+            let start_1: u32 = parse_u32(start).context("invalid exon start")?;
+            let end: u32 = parse_u32(end).context("exon end")?;
+            if start_1 == 0 || end < start_1 {
+                bail!("invalid exon interval {start_1}..{end}: {}", lossy());
+            }
+            let strand_rev = match strand {
+                b"+" => false,
+                b"-" => true,
+                _ => bail!(
+                    "invalid exon strand {:?}: {}",
+                    String::from_utf8_lossy(strand),
+                    lossy()
+                ),
+            };
+
+            let chrom = match chroms.get(chrom) {
+                Some(id) => id,
+                None => {
+                    piece.chroms.push(utf8(chrom, "chromosome name")?.to_owned());
+                    chroms.insert(chrom)
+                }
+            };
+            let gene_name = utf8(attr_b(attrs, b"gene_name").unwrap_or(gid), "gene_name")?;
+            let gene = match genes.get(gid) {
+                Some(id) => id,
+                None => {
+                    let id = utf8(gid, "gene_id")?;
+                    piece.genes.push((id.to_owned(), gene_name.to_owned()));
+                    genes.insert(gid)
+                }
+            };
+            let transcript = match transcripts.get(tid) {
+                Some(id) => {
+                    let t = &piece.transcripts[id as usize];
+                    let known = (t.gene, t.chrom, t.strand_rev);
+                    check_same_transcript(&t.id, known, (gene, chrom, strand_rev))?;
+                    id
+                }
+                None => {
+                    let id = utf8(tid, "transcript_id")?.to_owned();
+                    let exons = Vec::new();
+                    piece.transcripts.push(GtfTranscript { id, gene, chrom, strand_rev, exons });
+                    transcripts.insert(tid)
+                }
+            };
+            let id = attr_b(attrs, b"exon_id")
+                .map(|id| utf8(id, "exon_id").map(str::to_owned))
+                .transpose()?;
+            let interval = Exon { start: start_1 - 1, end };
+            piece.transcripts[transcript as usize].exons.push(SourceExon { interval, id });
+        }
+        Ok(piece)
+    }
+}
+
+/// The merged pieces of a GTF.
+#[derive(Default)]
+struct Models {
+    chroms: FxHashMap<String, u32>,
+    genes: FxHashMap<String, u32>,
+    gene_names: Vec<String>,
+    transcript_ids: FxHashMap<String, u32>,
+    transcripts: Vec<Transcript>,
+    source_exons: Vec<Vec<SourceExon>>,
+}
+
+impl Models {
+    /// Add the next piece of the file.
+    fn append(&mut self, piece: GtfPiece) -> Result<()> {
+        let chroms: Vec<u32> = piece
+            .chroms
+            .into_iter()
+            .map(|name| {
+                let next = self.chroms.len() as u32;
+                *self.chroms.entry(name).or_insert(next)
+            })
+            .collect();
+        let genes: Vec<u32> = piece
+            .genes
+            .into_iter()
+            .map(|(id, name)| {
+                let next = self.genes.len() as u32;
+                *self.genes.entry(id).or_insert_with(|| {
+                    self.gene_names.push(name);
+                    next
+                })
+            })
+            .collect();
+        for t in piece.transcripts {
+            let (gene, chrom) = (genes[t.gene as usize], chroms[t.chrom as usize]);
+            if let Some(&at) = self.transcript_ids.get(&t.id) {
+                let known = &self.transcripts[at as usize];
+                let known = (known.gene, known.chrom, known.strand_rev);
+                check_same_transcript(&t.id, known, (gene, chrom, t.strand_rev))?;
+                self.source_exons[at as usize].extend(t.exons);
+            } else {
+                self.transcript_ids.insert(t.id, self.transcripts.len() as u32);
+                self.source_exons.push(t.exons);
+                let exons = Vec::new();
+                self.transcripts.push(Transcript { gene, chrom, strand_rev: t.strand_rev, exons });
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Annotation {
+        self.transcripts
+            .par_iter_mut()
+            .zip(self.source_exons.par_iter_mut())
+            .for_each(|(transcript, exons)| {
+                exons.sort_by(|a, b| {
+                    let key = |e: &SourceExon| (e.interval.start, e.interval.end);
+                    key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id))
+                });
+                transcript.exons = merge_exons(exons);
+            });
+        let index = build_index(&self.transcripts);
+        Annotation {
+            gene_ids: in_id_order(self.genes),
+            gene_names: self.gene_names,
+            transcript_ids: in_id_order(self.transcript_ids).into_iter().map(Some).collect(),
+            source_exons: self.source_exons,
+            transcripts: self.transcripts,
+            chrom_ids: self.chroms,
+            index,
+        }
+    }
+}
+
+/// Merge touching and overlapping exons of a sorted list: some GENCODE transcripts carry duplicate
+/// exon records, and the assignment walk assumes disjoint sorted exons.
+fn merge_exons(sorted: &[SourceExon]) -> Vec<Exon> {
+    let mut merged: Vec<Exon> = Vec::with_capacity(sorted.len());
+    for exon in sorted.iter().map(|e| e.interval) {
+        match merged.last_mut() {
+            Some(last) if exon.start <= last.end => last.end = last.end.max(exon.end),
+            _ => merged.push(exon),
+        }
+    }
+    merged
+}
+
+fn in_id_order(names: FxHashMap<String, u32>) -> Vec<String> {
+    let mut ordered = vec![String::new(); names.len()];
+    for (name, id) in names {
+        ordered[id as usize] = name;
+    }
+    ordered
 }
 
 impl Annotation {
@@ -703,243 +1007,40 @@ impl Annotation {
         Self::from_gtf_reader(file)
     }
 
-    fn from_gtf_reader<R: Read>(reader: R) -> Result<Annotation> {
-        // Two-phase parallel parse. Phase 1 splits the file into line-aligned ranges and scans
-        // them in parallel, extracting per-exon field slices (chrom/gene/transcript/attrs +
-        // coordinates) — all the byte crunching. Phase 2 walks the records serially IN FILE
-        // ORDER, interning ids by first occurrence — identical id assignment to the old
-        // line-by-line loop at a fraction of the wall (the serial parse was ~1.5 s of every
-        // --gtf command). GTF is ASCII; strings are validated only when first interned.
-        struct Rec<'a> {
-            chrom: &'a [u8],
-            gid: &'a [u8],
-            tid: &'a [u8],
-            attrs: &'a [u8],
-            start: u32,
-            end: u32,
-            rev: bool,
+    /// Ids are assigned by first occurrence in the file. The file is read in batches of whole
+    /// lines, one batch ahead of the parser. Every batch is split into pieces that are parsed in
+    /// parallel, each with ids of its own, and the pieces are then merged in file order. The
+    /// merge handles a transcript once per piece and not once per exon.
+    fn from_gtf_reader<R: Read + Send>(reader: R) -> Result<Annotation> {
+        Self::from_gtf_batches(reader, GTF_BATCH, GTF_PIECE)
+    }
+
+    fn from_gtf_batches(
+        mut reader: impl Read + Send,
+        batch: usize,
+        piece: usize,
+    ) -> Result<Annotation> {
+        let mut models = Models::default();
+        let (mut data, mut next) = (LineBatch::default(), LineBatch::default());
+        data.fill(&mut reader, batch)?;
+        while !data.lines().is_empty() {
+            next.start_with(data.rest());
+            let (read, pieces) = rayon::join(
+                || next.fill(&mut reader, batch),
+                || {
+                    line_ranges(data.lines(), piece)
+                        .into_par_iter()
+                        .map(GtfPiece::parse)
+                        .collect::<Result<Vec<_>>>()
+                },
+            );
+            for piece in pieces? {
+                models.append(piece)?;
+            }
+            read?;
+            std::mem::swap(&mut data, &mut next);
         }
-
-        let mut gene_ids: Vec<String> = Vec::new();
-        let mut gene_names: Vec<String> = Vec::new();
-        // Owning only distinct identifiers lets completed GTF batches be dropped; the former
-        // borrowed-key maps pinned the whole 3.1 GB GENCODE file in memory.
-        let mut gene_lookup: FxHashMap<Vec<u8>, u32> = FxHashMap::new();
-        let mut chrom_lookup: FxHashMap<Vec<u8>, u32> = FxHashMap::new();
-        let mut tx_lookup: FxHashMap<Vec<u8>, u32> = FxHashMap::new();
-        let mut transcript_ids: Vec<Option<String>> = Vec::new();
-        let mut source_exons: Vec<Vec<SourceExon>> = Vec::new();
-        let mut transcripts: Vec<Transcript> = Vec::new();
-
-        use rayon::prelude::*;
-        use std::io::BufRead;
-        const INPUT_BATCH: usize = 192 << 20;
-        let mut reader = std::io::BufReader::with_capacity(8 << 20, reader);
-        loop {
-            let mut data = Vec::with_capacity(INPUT_BATCH + (1 << 20));
-            let n = reader
-                .by_ref()
-                .take(INPUT_BATCH as u64)
-                .read_to_end(&mut data)?;
-            if n == 0 {
-                break;
-            }
-            if data.last() != Some(&b'\n') {
-                reader.read_until(b'\n', &mut data)?;
-            }
-
-            // Parse line-aligned subranges in parallel, then intern strictly in file order.
-            let nchunks = (data.len() / (8 << 20)).clamp(1, 512);
-            let mut bounds = vec![0usize];
-            for k in 1..nchunks {
-                let mut p = k * data.len() / nchunks;
-                if p <= *bounds.last().unwrap() {
-                    continue;
-                }
-                while p < data.len() && data[p] != b'\n' {
-                    p += 1
-                }
-                p = (p + 1).min(data.len());
-                bounds.push(p);
-            }
-            bounds.push(data.len());
-            let parts: Vec<Vec<Rec>> = bounds
-                .par_windows(2)
-                .map(|w| -> Result<Vec<Rec>> {
-                    let mut out = Vec::new();
-                    for line in data[w[0]..w[1]].split(|&b| b == b'\n') {
-                        if line.is_empty() || line.first() == Some(&b'#') {
-                            continue;
-                        }
-                        let lossy = || String::from_utf8_lossy(line).into_owned();
-                        let mut f = line.split(|&b| b == b'\t');
-                        let (Some(chrom), Some(_src), Some(feat)) = (f.next(), f.next(), f.next())
-                        else {
-                            bail!("malformed GTF line (fewer than 3 fields): {}", lossy())
-                        };
-                        if feat != b"exon" {
-                            continue;
-                        }
-                        let (Some(start), Some(end), _, Some(strand), _, Some(attrs)) =
-                            (f.next(), f.next(), f.next(), f.next(), f.next(), f.next())
-                        else {
-                            bail!("malformed exon line (expected 9 fields): {}", lossy())
-                        };
-                        let Some(gid) = attr_b(attrs, b"gene_id") else {
-                            bail!("exon without gene_id: {}", lossy())
-                        };
-                        let Some(tid) = attr_b(attrs, b"transcript_id") else {
-                            bail!("exon without transcript_id: {}", lossy())
-                        };
-                        let start_1: u32 = parse_u32(start).context("invalid exon start")?;
-                        let e: u32 = parse_u32(end).context("exon end")?;
-                        if start_1 == 0 || e < start_1 {
-                            bail!("invalid exon interval {start_1}..{e}: {}", lossy());
-                        }
-                        let rev = match strand {
-                            b"+" => false,
-                            b"-" => true,
-                            _ => bail!(
-                                "invalid exon strand {:?}: {}",
-                                String::from_utf8_lossy(strand),
-                                lossy()
-                            ),
-                        };
-                        out.push(Rec {
-                            chrom,
-                            gid,
-                            tid,
-                            attrs,
-                            start: start_1 - 1,
-                            end: e,
-                            rev,
-                        });
-                    }
-                    Ok(out)
-                })
-                .collect::<Result<_>>()?;
-
-            for r in parts.iter().flatten() {
-                let chrom_id = match chrom_lookup.get(r.chrom) {
-                    Some(&id) => id,
-                    None => {
-                        std::str::from_utf8(r.chrom).context("GTF chromosome name is not UTF-8")?;
-                        let id = chrom_lookup.len() as u32;
-                        chrom_lookup.insert(r.chrom.to_vec(), id);
-                        id
-                    }
-                };
-                let gene_name_bytes = attr_b(r.attrs, b"gene_name").unwrap_or(r.gid);
-                let gene_name =
-                    std::str::from_utf8(gene_name_bytes).context("GTF gene_name is not UTF-8")?;
-                let gene = match gene_lookup.get(r.gid) {
-                    Some(&g) => g,
-                    None => {
-                        let gene_id =
-                            std::str::from_utf8(r.gid).context("GTF gene_id is not UTF-8")?;
-                        let g = gene_ids.len() as u32;
-                        gene_lookup.insert(r.gid.to_vec(), g);
-                        gene_ids.push(gene_id.to_owned());
-                        gene_names.push(gene_name.to_owned());
-                        g
-                    }
-                };
-                let txi = match tx_lookup.get(r.tid) {
-                    Some(&t) => {
-                        let transcript = &transcripts[t as usize];
-                        if (transcript.gene, transcript.chrom, transcript.strand_rev)
-                            != (gene, chrom_id, r.rev)
-                        {
-                            let transcript_id = transcript_ids[t as usize]
-                                .as_deref()
-                                .unwrap_or("<unavailable>");
-                            bail!(
-                                "transcript_id {transcript_id:?} is reused with a different gene, chromosome, or strand"
-                            );
-                        }
-                        t
-                    }
-                    None => {
-                        let transcript_id =
-                            std::str::from_utf8(r.tid).context("GTF transcript_id is not UTF-8")?;
-                        let t = transcripts.len() as u32;
-                        tx_lookup.insert(r.tid.to_vec(), t);
-                        transcript_ids.push(Some(transcript_id.to_owned()));
-                        source_exons.push(Vec::new());
-                        transcripts.push(Transcript {
-                            gene,
-                            chrom: chrom_id,
-                            strand_rev: r.rev,
-                            exons: Vec::new(),
-                        });
-                        t
-                    }
-                };
-                let exon_id = attr_b(r.attrs, b"exon_id")
-                    .map(|id| {
-                        std::str::from_utf8(id)
-                            .context("GTF exon_id is not UTF-8")
-                            .map(str::to_owned)
-                    })
-                    .transpose()?;
-                transcripts[txi as usize].exons.push(Exon {
-                    start: r.start,
-                    end: r.end,
-                });
-                source_exons[txi as usize].push(SourceExon {
-                    interval: Exon {
-                        start: r.start,
-                        end: r.end,
-                    },
-                    id: exon_id,
-                });
-            }
-        }
-
-        let chrom_ids: FxHashMap<String, u32> = chrom_lookup
-            .into_iter()
-            .map(|(name, id)| {
-                String::from_utf8(name)
-                    .context("GTF chromosome name is not UTF-8")
-                    .map(|name| (name, id))
-            })
-            .collect::<Result<_>>()?;
-
-        for (tx_index, t) in transcripts.iter_mut().enumerate() {
-            source_exons[tx_index].sort_by(|left, right| {
-                (left.interval.start, left.interval.end, left.id.as_deref()).cmp(&(
-                    right.interval.start,
-                    right.interval.end,
-                    right.id.as_deref(),
-                ))
-            });
-            let mut assignment_exons = std::mem::take(&mut t.exons);
-            assignment_exons.sort_by_key(|exon| (exon.start, exon.end));
-            // Merge touching/overlapping exons: some GENCODE transcripts carry duplicate exon
-            // records, and the assignment walk assumes disjoint sorted exons.
-            let mut merged: Vec<Exon> = Vec::with_capacity(assignment_exons.len());
-            for e in assignment_exons {
-                match merged.last_mut() {
-                    Some(last) if e.start <= last.end => {
-                        last.end = last.end.max(e.end);
-                    }
-                    _ => merged.push(e),
-                }
-            }
-            t.exons = merged;
-        }
-
-        let index = build_index(&transcripts);
-
-        Ok(Annotation {
-            gene_ids,
-            gene_names,
-            transcript_ids,
-            source_exons,
-            transcripts,
-            chrom_ids,
-            index,
-        })
+        Ok(models.finish())
     }
 
     /// Transcript indices whose span overlaps `[qs, qe)` on `chrom`. The prefix-max lets the
@@ -1052,6 +1153,48 @@ mod tests {
         );
         assert!(!t1.strand_rev);
         assert!(a.transcripts[1].strand_rev);
+    }
+
+    /// Where the file is cut into batches and pieces must not matter, also when a gene or a
+    /// transcript continues in the next piece or comes back later.
+    #[test]
+    fn parses_the_same_models_in_pieces_of_any_size() {
+        let mut text = String::from("#!genome-build test\n");
+        for i in 0..40u32 {
+            let (gene, tx, chrom) = (i % 7, i % 14, i % 7 / 3);
+            let strand = if gene % 2 == 0 { '+' } else { '-' };
+            let start = 1 + 100 * (39 - i);
+            text.push_str(&format!(
+                "chr{chrom}\tx\tgene\t{start}\t{}\t.\t{strand}\t.\tgene_id \"g{gene}\";\n",
+                start + 5
+            ));
+            text.push_str(&format!(
+                "chr{chrom}\tx\texon\t{start}\t{}\t.\t{strand}\t.\tgene_id \"g{gene}\"; \
+                 transcript_id \"t{tx}\"; gene_name \"N{gene}-{i}\"; exon_id \"e{i}\";\n",
+                start + 1500
+            ));
+        }
+        let parse = |text: &str, batch, piece| {
+            Annotation::from_gtf_batches(text.as_bytes(), batch, piece).unwrap()
+        };
+        let whole = parse(&text, 1 << 20, 1 << 20);
+        assert_eq!(whole.gene_ids[..3], ["g0", "g1", "g2"]);
+        assert_eq!(whole.gene_names[..3], ["N0-0", "N1-1", "N2-2"], "the first name counts");
+        let merged = whole.transcripts.iter().zip(&whole.source_exons);
+        assert!(merged.clone().any(|(t, exons)| t.exons.len() < exons.len()));
+        let bytes = whole.compiled_payload(true).unwrap();
+        for (batch, piece) in [(1, 1), (64, 16), (100, 1 << 20), (333, 50), (4096, 700)] {
+            for text in [text.as_str(), text.trim_end()] {
+                let cut = parse(text, batch, piece);
+                assert!(cut.compiled_payload(true).unwrap() == bytes, "{batch} {piece}");
+                assert_eq!(cut.chrom_ids, whole.chrom_ids);
+                assert_eq!(cut.index, whole.index);
+            }
+        }
+        assert!(parse("", 64, 16).transcripts.is_empty());
+        let reused = text.clone() + &text.replace("chr2\t", "chr1\t");
+        let error = Annotation::from_gtf_batches(reused.as_bytes(), 64, 16).err().unwrap();
+        assert!(error.to_string().contains("reused"), "{error}");
     }
 
     #[test]

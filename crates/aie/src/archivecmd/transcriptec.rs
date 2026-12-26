@@ -7,8 +7,12 @@
 //! explicitly no-compatible; otherwise record-level sets are intersected for the global `(cell,
 //! UMI-class)` identity, including occurrences in different archive chunks.
 
-use super::{decode_chunk, StreamingReplayArchive};
-use crate::rows::{placement_from_parts_into, Extracted, MolRec, SAME_SHAPE};
+use super::StreamingReplayArchive;
+use crate::barcodes::Barcodes;
+use crate::rows::{placement_from_parts_into, Dictionary, MolRec, SAME_SHAPE};
+#[cfg(test)]
+use crate::rows::Extracted;
+use crate::shapes::ChunkRecords;
 use anyhow::{bail, Context, Result};
 use evidence_io::{archive::Shape, Placement, Strand};
 use rayon::prelude::*;
@@ -285,22 +289,11 @@ pub fn derive_transcript_equivalence_classes_with_annotation(
 
     for (batch_number, batch) in replay.chunks.chunks(batch_size).enumerate() {
         let first = batch_number * batch_size;
-        let decoded: Vec<Vec<MolRec>> = batch
-            .par_iter()
-            .enumerate()
-            .map(|(offset, info)| {
-                let chunk_number = first + offset;
-                let (compressed, raw_len) = replay
-                    .reader
-                    .read_compressed_at(&format!("c{chunk_number}"))?;
-                let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                decode_chunk(&raw, info, Some(&replay.cell_of_class), &replay.rans_tables)
-            })
-            .collect::<Result<_>>()?;
+        let decoded = replay.read(first, batch)?;
         decoded_molecules = decoded_molecules
-            .checked_add(decoded.iter().map(Vec::len).sum::<usize>())
+            .checked_add(decoded.iter().map(|chunk| chunk.mols.len()).sum::<usize>())
             .context("decoded molecule count overflow")?;
-        accumulator.add_chunks(&decoded, &replay.x, annotation, options)?;
+        accumulator.add_chunks(&decoded, &replay.x.chrom_names, annotation, options)?;
     }
 
     if decoded_molecules != replay.n_mols {
@@ -309,7 +302,7 @@ pub fn derive_transcript_equivalence_classes_with_annotation(
             replay.n_mols
         );
     }
-    accumulator.finish(&replay.x.cells, annotation, options, &archive_identity)
+    accumulator.finish(&replay.x.barcodes(), annotation, options, &archive_identity)
 }
 
 /// In-memory counterpart used by scientific callers and focused regression tests.
@@ -323,13 +316,9 @@ pub fn derive_transcript_equivalence_classes_from_extracted(
     validate_transcript_identifiers(annotation)?;
     validate_options(annotation, options)?;
     let mut accumulator = ClassAccumulator::new(extracted.n_classes)?;
-    accumulator.add_chunks(
-        std::slice::from_ref(&extracted.mols),
-        extracted,
-        annotation,
-        options,
-    )?;
-    accumulator.finish(&extracted.cells, annotation, options, archive_identity)
+    let records = ChunkRecords::from(extracted);
+    accumulator.add_chunks(&[records], &extracted.chrom_names, annotation, options)?;
+    accumulator.finish(&extracted.barcodes(), annotation, options, archive_identity)
 }
 
 fn validate_transcript_identifiers(annotation: &anno::Annotation) -> Result<()> {
@@ -395,7 +384,6 @@ fn validate_options(
 }
 
 struct CompatibilityContext<'a> {
-    extracted: &'a Extracted,
     annotation: &'a anno::Annotation,
     archive_to_annotation_chrom: Vec<Option<u32>>,
     solo_strand: anno::assign::SoloStrand,
@@ -405,23 +393,21 @@ struct CompatibilityContext<'a> {
 
 impl<'a> CompatibilityContext<'a> {
     fn new(
-        extracted: &'a Extracted,
+        chrom_names: &[String],
         annotation: &'a anno::Annotation,
         options: &'a TranscriptEquivalenceOptions,
     ) -> Result<Self> {
-        let archive_to_annotation_chrom = extracted
-            .chrom_names
+        let archive_to_annotation_chrom = chrom_names
             .iter()
             .map(|name| annotation.chrom_ids.get(name).copied())
             .collect();
         let selector_windows_by_archive_chrom = if let Some(loci) = &options.selector_loci {
-            let archive_chroms: BTreeMap<&str, usize> = extracted
-                .chrom_names
+            let archive_chroms: BTreeMap<&str, usize> = chrom_names
                 .iter()
                 .enumerate()
                 .map(|(index, name)| (name.as_str(), index))
                 .collect();
-            let mut windows = vec![Vec::new(); extracted.chrom_names.len()];
+            let mut windows = vec![Vec::new(); chrom_names.len()];
             for locus in loci {
                 let &chrom = archive_chroms.get(locus.contig.as_str()).with_context(|| {
                     format!(
@@ -440,7 +426,6 @@ impl<'a> CompatibilityContext<'a> {
             None
         };
         Ok(Self {
-            extracted,
             annotation,
             archive_to_annotation_chrom,
             solo_strand: options.solo_strand,
@@ -529,12 +514,12 @@ fn placement_candidates(
     strand_rev: bool,
     shape_id: u32,
     nh: u16,
+    dictionary: Dictionary<'_>,
     context: &CompatibilityContext<'_>,
     scratch: &mut CompatibilityScratch,
 ) -> Result<bool> {
     scratch.current_candidates.clear();
-    let shape = context
-        .extracted
+    let shape = dictionary
         .shapes
         .get(shape_id as usize)
         .with_context(|| format!("archive placement references missing shape {shape_id}"))?;
@@ -666,6 +651,7 @@ impl CandidateReduction {
 
 fn classify_molecule(
     molecule: &MolRec,
+    dictionary: Dictionary<'_>,
     context: &CompatibilityContext<'_>,
     scratch: &mut CompatibilityScratch,
 ) -> Result<MoleculeObservation> {
@@ -703,6 +689,7 @@ fn classify_molecule(
                 molecule.strand_rev,
                 shape_id,
                 1,
+                dictionary,
                 context,
                 scratch,
             )?;
@@ -720,8 +707,7 @@ fn classify_molecule(
         represented_alignment_count = represented_alignment_count
             .checked_add(u64::from(weight))
             .context("represented alignment count overflow")?;
-        let alternatives = context
-            .extracted
+        let alternatives = dictionary
             .patterns
             .get(pattern_id as usize)
             .with_context(|| format!("archive record references missing pattern {pattern_id}"))?;
@@ -739,6 +725,7 @@ fn classify_molecule(
                 molecule.strand_rev != alternative.strand_flip,
                 shape_id,
                 2,
+                dictionary,
                 context,
                 scratch,
             )?;
@@ -869,17 +856,17 @@ impl ClassAccumulator {
 
     fn add_chunks(
         &mut self,
-        chunks: &[Vec<MolRec>],
-        extracted: &Extracted,
+        chunks: &[ChunkRecords],
+        chrom_names: &[String],
         annotation: &anno::Annotation,
         options: &TranscriptEquivalenceOptions,
     ) -> Result<()> {
-        let context = CompatibilityContext::new(extracted, annotation, options)?;
+        let context = CompatibilityContext::new(chrom_names, annotation, options)?;
         let observations: Vec<MoleculeObservation> = chunks
             .par_iter()
-            .flat_map_iter(|chunk| chunk.iter())
-            .map_init(CompatibilityScratch::default, |scratch, molecule| {
-                classify_molecule(molecule, &context, scratch)
+            .flat_map_iter(|chunk| chunk.mols.iter().map(|molecule| (molecule, chunk.dictionary())))
+            .map_init(CompatibilityScratch::default, |scratch, (molecule, dictionary)| {
+                classify_molecule(molecule, dictionary, &context, scratch)
             })
             .collect::<Result<_>>()?;
         for observation in observations {
@@ -901,7 +888,7 @@ impl ClassAccumulator {
 
     fn finish(
         self,
-        cells: &[u32],
+        barcodes: &Barcodes,
         annotation: &anno::Annotation,
         options: &TranscriptEquivalenceOptions,
         archive_identity: &TranscriptArchiveIdentity,
@@ -977,7 +964,7 @@ impl ClassAccumulator {
 
         assemble_report(
             resolved_classes,
-            cells,
+            barcodes,
             annotation,
             options,
             archive_identity,
@@ -1036,7 +1023,7 @@ fn transcript_ec_id(
 
 fn assemble_report(
     resolved_classes: Vec<ResolvedClass>,
-    packed_cells: &[u32],
+    barcodes: &Barcodes,
     annotation: &anno::Annotation,
     options: &TranscriptEquivalenceOptions,
     archive_identity: &TranscriptArchiveIdentity,
@@ -1045,12 +1032,12 @@ fn assemble_report(
     let mut sets: BTreeMap<Vec<String>, TranscriptSetAccumulator> = BTreeMap::new();
     let mut cell_class_counts: BTreeMap<u32, u64> = BTreeMap::new();
     for class in &resolved_classes {
-        if class.cell_id as usize >= packed_cells.len() {
+        if class.cell_id as usize >= barcodes.len() {
             bail!(
                 "UMI class {} references cell {} beyond the {}-cell dictionary",
                 class.umi_class,
                 class.cell_id,
-                packed_cells.len()
+                barcodes.len()
             );
         }
         if !class.transcript_ids.is_empty() {
@@ -1190,15 +1177,10 @@ fn assemble_report(
 
     let cells = cell_class_counts
         .into_iter()
-        .map(|(cell_id, class_count)| {
-            let barcode =
-                String::from_utf8(evidence_io::umi::unpack(packed_cells[cell_id as usize], 16))
-                    .expect("packed cell barcode always decodes to ASCII");
-            TranscriptCellSummary {
-                cell_id,
-                barcode,
-                class_count,
-            }
+        .map(|(cell_id, class_count)| TranscriptCellSummary {
+            cell_id,
+            barcode: barcodes.name(cell_id),
+            class_count,
         })
         .collect();
 

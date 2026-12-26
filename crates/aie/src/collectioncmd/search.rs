@@ -162,11 +162,22 @@ struct Design {
 #[derive(Clone, Debug)]
 struct Groups {
     names: Vec<String>,
-    /// Packed barcode -> group, one map per collection archive.
-    by_sample: Vec<FxHashMap<u32, usize>>,
+    /// Barcode -> group, one map per collection archive.
+    by_sample: Vec<FxHashMap<CellKey, usize>>,
     source: Option<PathBuf>,
     content_blake3: Option<String>,
     explicit: bool,
+}
+
+impl Groups {
+    /// Group of every cell of a sample, `u32::MAX` for those that no group contains.
+    fn of_cells(&self, sample: usize, cells: &Barcodes) -> Vec<u32> {
+        if !self.explicit {
+            return vec![0; cells.len()];
+        }
+        let groups = &self.by_sample[sample];
+        cells.keys().map(|cell| groups.get(&cell).map_or(u32::MAX, |&g| g as u32)).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -553,7 +564,7 @@ fn load_groups(collection: &Collection, path: Option<&Path>) -> Result<Groups> {
         .map(|(index, archive)| (archive.id.as_str(), index))
         .collect();
     let mut names = Vec::new();
-    let mut by_sample: Vec<FxHashMap<u32, usize>> = (0..collection.archives.len())
+    let mut by_sample: Vec<FxHashMap<CellKey, usize>> = (0..collection.archives.len())
         .map(|_| FxHashMap::default())
         .collect();
     for (line_index, raw) in lines.enumerate() {
@@ -569,8 +580,6 @@ fn load_groups(collection: &Collection, path: Option<&Path>) -> Result<Groups> {
                 fields[0]
             )
         })?;
-        let packed = crate::querycmd::pack_cell_barcode_16(fields[1])
-            .with_context(|| format!("cell-group map line {line_no} has an invalid barcode"))?;
         let group = names
             .iter()
             .position(|name| name == fields[2])
@@ -578,7 +587,7 @@ fn load_groups(collection: &Collection, path: Option<&Path>) -> Result<Groups> {
                 names.push(fields[2].to_owned());
                 names.len() - 1
             });
-        if by_sample[sample].insert(packed, group).is_some() {
+        if by_sample[sample].insert(CellKey::new(fields[1]), group).is_some() {
             bail!(
                 "cell-group map repeats sample {} barcode {}",
                 fields[0],
@@ -1477,9 +1486,7 @@ fn archive_packed_hits(
     budget: &ExactMatchBudget,
     shift: u32,
 ) -> Result<Vec<ChunkHits>> {
-    let shapes = archive.shapes()?;
-    let (reader, tables) = archive.reader_and_tables();
-    let reader = &*reader;
+    let reader = archive.chunks(false)?;
     // Chunks are decoded in groups that share one growing hit buffer. An archive's hits live
     // until it has been merged, so accumulating them in a few dozen buffers instead of one per
     // chunk keeps the allocator's growth slack to a fraction of the archive.
@@ -1493,14 +1500,8 @@ fn archive_packed_hits(
             let mut hits = Vec::new();
             let mut scratch = Vec::new();
             for &chunk_index in group {
-                // The compressed and decompressed chunk buffers are released before the molecules
-                // are matched, so a worker holds one chunk's worth rather than three.
-                let molecules = {
-                    let (compressed, raw_len) =
-                        reader.read_compressed_at(&format!("c{chunk_index}"))?;
-                    let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-                    decode_chunk(&raw, &chunks[chunk_index], None, tables)?
-                };
+                let ChunkRecords { mols: molecules, shapes, .. } =
+                    reader.read(chunk_index, &chunks[chunk_index])?;
                 let matcher = ChunkMatch {
                     shapes: &shapes,
                     wanted: &chunk_wanted[chunk_index],
@@ -1706,19 +1707,7 @@ fn exact_archive(
     )?;
     // Resolving each cell's group through a dense per-cell table keeps the aggregation free of
     // barcode hashing and lets out-of-scope cells be skipped with one comparison.
-    let cell_dictionary = archive.cells()?;
-    let group_of_cell: Vec<u32> = if groups.explicit {
-        cell_dictionary
-            .iter()
-            .map(|packed| {
-                groups.by_sample[sample]
-                    .get(packed)
-                    .map_or(u32::MAX, |&group| group as u32)
-            })
-            .collect()
-    } else {
-        vec![0u32; cell_dictionary.len()]
-    };
+    let group_of_cell = groups.of_cells(sample, archive.cells()?);
     let group_count = groups.names.len();
     let mut entities = Vec::new();
     let mut rows = Vec::new();
@@ -1999,12 +1988,7 @@ fn decode_tail_chunk(
             route.chunk
         )
     })?;
-    let molecules = {
-        let (reader, tables) = archive.reader_and_tables();
-        let (compressed, raw_len) = reader.read_compressed_at(&format!("c{}", route.chunk))?;
-        let raw = evidence_io::format::decompress(&compressed, raw_len)?;
-        crate::archivecmd::decode_chunk_identities(&raw, info, tables)?
-    };
+    let molecules = archive.identities(route.chunk as usize, info)?;
     archive.terminal_tail_records_projected(route, info, molecule_base, &molecules)
 }
 
@@ -2078,27 +2062,22 @@ fn scan_tail_archive(
             molecule_bases[route.chunk as usize],
         )?);
     }
-    let cell_dictionary = archive.cells()?.to_vec();
+    let group_of_cell = groups.of_cells(sample, archive.cells()?);
     let mut hits = Vec::with_capacity(records.len());
     for record in records {
-        let packed = *cell_dictionary.get(record.cell as usize).with_context(|| {
+        let group = *group_of_cell.get(record.cell as usize).with_context(|| {
             format!(
                 "terminal-tail cell {} is outside the dictionary",
                 record.cell
             )
         })?;
-        let group = if groups.explicit {
-            let Some(&group) = groups.by_sample[sample].get(&packed) else {
-                continue;
-            };
-            group
-        } else {
-            0
-        };
+        if group == u32::MAX {
+            continue;
+        }
         hits.push(TailHit {
             sample,
             donor: design.donor_of_sample[sample],
-            group,
+            group: group as usize,
             cell: record.cell,
             class: record.umi_class,
             chrom: record.chrom,
@@ -3770,14 +3749,12 @@ fn validate_group_scope(collection: &Collection, groups: &Groups) -> Result<u64>
         .into_par_iter()
         .map(|sample| -> Result<u64> {
             let mut archive = open_source(collection, sample, None)?;
-            let dictionary: FxHashSet<u32> = archive.cells()?.iter().copied().collect();
-            if let Some(&unknown) = groups.by_sample[sample]
-                .keys()
-                .find(|packed| !dictionary.contains(packed))
+            let cells = archive.cells()?.lookup()?;
+            if let Some(unknown) =
+                groups.by_sample[sample].keys().find(|barcode| !cells.contains(barcode))
             {
                 bail!(
-                    "cell-group map barcode {} is not in collection sample {}",
-                    unpack_barcode(unknown),
+                    "cell-group map barcode {unknown} is not in collection sample {}",
                     collection.archives[sample].id
                 );
             }
@@ -5616,14 +5593,6 @@ mod tests {
         let plan = route_candidates(&collection, &[row], &[candidate], 3).unwrap();
         assert_eq!(plan.target_associations, 1);
         assert_eq!(plan.chunk_postings, 2);
-    }
-
-    #[test]
-    fn group_scope_barcodes_are_exactly_sixteen_bases() {
-        assert!(crate::querycmd::pack_cell_barcode_16("A").is_err());
-        assert!(crate::querycmd::pack_cell_barcode_16("AAAAAAAAAAAAAAA").is_err());
-        assert!(crate::querycmd::pack_cell_barcode_16("AAAAAAAAAAAAAAAA").is_ok());
-        assert!(crate::querycmd::pack_cell_barcode_16("AAAAAAAAAAAAAAAN").is_err());
     }
 
     /// Deterministic xorshift, so the reducer equivalence test covers many shapes without a

@@ -113,10 +113,9 @@ def main():
                                   if replay_unique.get(g, 0) != unique.get(g, 0)}
             em_error = max((abs((expected.get(g, 0) - unique.get(g, 0)) -
                                 (observed.get(g, 0) - replay_unique.get(g, 0))) for g in keys), default=0)
-            # The Gene fixture intentionally includes a unique-gene weight tie. Existing
-            # replay keeps the lower gene id whereas STAR removes the tied UMI. Preserve
-            # and report that established unique-count difference; test EM separately.
-            assert unique_differences == ({'A': 2.0 if strand == 'Unstranded' else 1.0} if model == 'Gene' else {}), (strand, model, unique_differences)
+            # The Gene fixture intentionally includes a UMI with equally many reads in two
+            # genes, which both programs remove.
+            assert not unique_differences, (strand, model, unique_differences)
             # STAR prints six significant digits; aie prints six decimal places.
             assert em_error <= 5e-5, (strand, model, expected, observed, em_error)
             assert sum(expected.values()) > sum(unique.values()), 'fixture must exercise ambiguous EM'

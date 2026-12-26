@@ -31,11 +31,12 @@ reference-genome digest. `--allow-unstamped` permits chromosome-only compatibili
 genome digest is unavailable. Duplicate IDs, paths, inodes, and encoded archive contents are
 rejected so that the same evidence cannot be counted twice.
 
-The builder reads `meta`, `chroms`, `rans.tables`, `index.chunks`, `index.junctions`, and
-`index.jpost`. It does not read any `cN` molecule chunk. With `--shape-routes`, it also reads the
-`shapes` dictionary and derives the exact routes described below; this option requires rooted `.aie`
-v2 sources. A build without `--shape-routes` remains fully functional and uses the source shape
-dictionary during point and junction-set execution.
+The builder reads `meta`, `chroms`, `index.chunks`, `index.jpost`, and the junctions, which come from
+`chains` and `models` or, in the older layout, from `index.junctions` and `rans.tables`. It does not
+read any `cN` molecule chunk. With `--shape-routes`, it also reads the `shapes` dictionary of
+archives in the older layout and derives the exact routes described below; this option requires
+rooted `.aie` v2 sources. A build without `--shape-routes` remains fully functional and uses the
+source dictionaries during point and junction-set execution.
 
 ## Source identity
 
@@ -98,7 +99,11 @@ Junction geometry in a source archive is represented by a shape identifier and a
 coordinate. Loading the complete shape dictionary for every donor is avoidable because the exact
 intron length is known from a point-junction or junction-set request.
 
-For each archive, `--shape-routes` derives a sorted table keyed by exact intron span. A row contains
+Archives in the current layout need no such routes and get none. Their chain dictionary names the
+introns of every alignment, is much smaller than a shape dictionary, and does not depend on where
+reads start.
+
+For each archive in the older layout, `--shape-routes` derives a sorted table keyed by exact intron span. A row contains
 the unique candidate pairs
 
 ```text
@@ -125,7 +130,7 @@ span and tests both genomic boundaries against its candidate `(shape_id, donor_o
 Chain representatives and multimapper placements are handled by the same exact predicate. The
 route supplies no molecule, UMI, or cell count: source chunk records, UMI classes, and cell-of-class
 blocks remain authoritative. Collections without a route, and older layers within a mixed chain,
-fall back to the complete source shape dictionary with identical query semantics.
+fall back to the complete source dictionary with identical query semantics.
 
 Shape routes accelerate `collection junction` and `collection jset`. `collection region` is
 unchanged because it routes directly through anchor intervals and source chunk metadata.

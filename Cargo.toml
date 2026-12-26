@@ -78,6 +78,10 @@ publish-jobs = ["./publish-crates"]
 github-build-setup = "cargo-dist/release-build-setup.yml"
 github-custom-job-permissions = { build-release-extras = { attestations = "write", contents = "read", id-token = "write" }, publish-crates = { contents = "read", id-token = "write" } }
 
+# GitHub no longer provides the default, macos-14.
+[workspace.metadata.dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
 [workspace.metadata.dist.github-action-commits]
 "actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
 "actions/upload-artifact" = "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"

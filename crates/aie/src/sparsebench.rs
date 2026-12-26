@@ -1,6 +1,6 @@
 //! Experimental compact-base + sparse corrections capsule, not a production archive codec.
 use crate::{
-    archivecmd::{decode_chunk, read_chunk_index, read_dicts},
+    archivecmd::{read_chunk_index, read_dicts},
     rows::{MolChain, MolRec},
 };
 use anyhow::{bail, Context, Result};
@@ -387,9 +387,10 @@ pub fn run(args: Args) -> Result<()> {
     full.verify_all_payloads()?;
     let bd = read_dicts(&mut base)?;
     let fd = read_dicts(&mut full)?;
-    if bd.shapes != fd.shapes
+    let (shapes, patterns) = (bd.v2()?.shapes(), bd.v2()?.patterns());
+    if shapes != fd.v2()?.shapes()
         || bd.cells != fd.cells
-        || bd.patterns != fd.patterns
+        || patterns != fd.v2()?.patterns()
         || bd.cell_of_class != fd.cell_of_class
         || bd.chrom_names != fd.chrom_names
     {
@@ -458,33 +459,21 @@ pub fn run(args: Args) -> Result<()> {
             {
                 bail!("chunk identity mismatch");
             }
-            let bm = decode_chunk(
-                &base.read(&format!("c{i}"))?,
-                b,
-                Some(&bd.cell_of_class),
-                &bd.rans_tables,
-            )?;
-            let fm = decode_chunk(
-                &full.read(&format!("c{i}"))?,
-                f,
-                Some(&fd.cell_of_class),
-                &fd.rans_tables,
-            )?;
+            let bm = bd.chunks(&base).read(i, b)?;
+            let fm = fd.chunks(&full).read(i, f)?;
             if let Some(index) = &base_index {
-                base_posts +=
-                    index.verify_chunk(i as u32, b.class_base, &bm, &bd.shapes, &bd.patterns)?;
+                base_posts += index.verify_chunk(i as u32, b.class_base, &bm)?;
             }
             if let Some(index) = &full_index {
-                full_posts +=
-                    index.verify_chunk(i as u32, f.class_base, &fm, &fd.shapes, &fd.patterns)?;
+                full_posts += index.verify_chunk(i as u32, f.class_base, &fm)?;
             }
-            let (raw, n, extra) = encode(&bm, &fm, &bd.shapes, delta)?;
+            let (raw, n, extra) = encode(&bm.mols, &fm.mols, &shapes, delta)?;
             let raw = if entropy {
                 entropy_pack(&raw, args.level)?
             } else {
                 raw
             };
-            if decode(&bm, &raw, &bd.shapes, delta)? != fm {
+            if decode(&bm.mols, &raw, &shapes, delta)? != fm.mols {
                 bail!("sparse reconstruction differs from full fidelity");
             }
             if n > 0 {
@@ -511,25 +500,15 @@ pub fn run(args: Args) -> Result<()> {
             bail!("capsule manifest differs");
         }
         for (i, (b, f)) in bc.iter().zip(&fc).enumerate() {
-            let bm = decode_chunk(
-                &base.read(&format!("c{i}"))?,
-                b,
-                Some(&bd.cell_of_class),
-                &bd.rans_tables,
-            )?;
-            let fm = decode_chunk(
-                &full.read(&format!("c{i}"))?,
-                f,
-                Some(&fd.cell_of_class),
-                &fd.rans_tables,
-            )?;
+            let bm = bd.chunks(&base).read(i, b)?;
+            let fm = fd.chunks(&full).read(i, f)?;
             let name = format!("correction.c{i}");
             let raw = if check.has(&name) {
                 check.read(&name)?
             } else {
                 pack(&vec![Vec::new(); 7])
             };
-            if decode(&bm, &raw, &bd.shapes, delta)? != fm {
+            if decode(&bm.mols, &raw, &shapes, delta)? != fm.mols {
                 bail!("published correction reconstruction mismatch");
             }
         }
