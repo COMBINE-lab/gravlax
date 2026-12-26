@@ -2,7 +2,7 @@
 
 This file records user-visible changes in each Gravlax release.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 `aie ingest-archive` writes a new molecule layout that is a quarter to a half
 smaller, and builds it 10 to 18 times faster in a third to a sixth of the
