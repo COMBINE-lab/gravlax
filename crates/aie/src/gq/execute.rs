@@ -320,7 +320,7 @@ fn load_chunks(
     };
     for selected_window in pending.chunks(window) {
         let decoded: Vec<_> = {
-            let reader = la.chunks(alternatives)?;
+            let reader = la.chunks(pending.iter().copied(), alternatives)?;
             let decode = |&i: &usize| -> Result<_> { Ok((i, reader.read(i, &chunks[i])?)) };
             if input.engine == Engine::Auto && selected_window.len() > 1 {
                 selected_window

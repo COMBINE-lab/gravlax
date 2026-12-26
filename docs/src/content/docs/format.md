@@ -88,7 +88,9 @@ among them:
 - **Splice chains, interned.** A read's footprint is a start, the introns it
   crosses, and its number of aligned bases. Reads crossing the same introns
   share one dictionary entry wherever they start, so the dictionary grows with
-  the splicing that occurs in a sample and hardly with sequencing depth.
+  the splicing that occurs in a sample and hardly with sequencing depth. The
+  dictionary is ordered by position and indexed: a query about one junction or
+  region reads the few blocks around it.
 - **Paralog patterns, interned.** A multimapper's alternative placements are
   stored relative to its anchor — offsets, strand flips, and whether the shape
   is the same — in a dictionary shared across molecules and cells.
@@ -99,13 +101,14 @@ among them:
 header         magic "AIE0", container version
 provenance     canonical alignment manifest; optional exact junction catalogue
 dictionaries   barcodes (largest cells first)
-               chains (chromosome and introns; also yields the junction list)
+               chains (chromosome and introns, by position, in blocks of 2,048;
+               each block also has its junctions → chunks, with support totals)
                paralog patterns (placements relative to the anchor)
                models (statistics that the entropy coder uses, archive-wide)
 chunks         per 4 Mb genomic bin, split where data are dense: one part
                says which molecules there are, the other how they align
-indexes        genomic range → chunk · junction → chunks (with genome-wide
-               support totals)
+indexes        genomic range → chunk · junction → block of chains ·
+               chunk → blocks of chains
 cell-of-class  one cell id per UMI class, in sections of 65,536 classes that
                are divided into blocks of 8,192
 optional tail  sparse tail route index · one event list per selected core chunk
@@ -154,8 +157,8 @@ imply identical whole-file bytes or content roots.
   absent alignments, or biological absence. Older readers reject the unfamiliar
   provenance rule. The direct-BAM replay reference accepts the same switch with
   `replay-rows --from-bam`.
-  On 10x PBMC 5k it costs 28% more archive bytes (385.5 MB to 491.9 MB, 8.0 to
-  10.2 bits per read) and moves the ambiguous RNA-velocity component from 6.13%
+  On 10x PBMC 5k it costs 28% more archive bytes (385.7 MB to 492.1 MB, 8.0 to
+  10.3 bits per read) and moves the ambiguous RNA-velocity component from 6.13%
   to 4.67% deviation while leaving Gene counts near-unchanged; see
   [When to use geometry fidelity](/gravlax/cli/ingest-archive/#when-to-use-geometry-fidelity).
 - `--compression-tuning` chose between encodings of the older layout. It is still

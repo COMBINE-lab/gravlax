@@ -9,6 +9,7 @@
 use crate::archive::put_varint;
 use crate::cell_class::{Bits, RUN_CONTEXTS};
 use crate::chain::{ChainDict, Geometry, UNSPLICED};
+use crate::chain_index::Stretch;
 use crate::entropy::{Decoder, Encoder, Histograms, Model};
 use crate::format::{compress, decompress, Cursor};
 use crate::terminal_tail::TerminalTailSignal;
@@ -200,6 +201,23 @@ pub struct ChunkHead {
     pub class_base: u32,
 }
 
+/// The splice chain dictionary, or enough of it for one chunk.
+#[derive(Clone, Copy)]
+pub struct Chains<'a> {
+    pub dict: &'a ChainDict,
+    /// Number of entries behind the start of the chunk that it may refer to.
+    pub reach: u32,
+}
+
+impl<'a> Chains<'a> {
+    pub fn all(dict: &'a ChainDict) -> Self {
+        Self {
+            dict,
+            reach: u32::MAX,
+        }
+    }
+}
+
 /// Which of the classes that a chunk introduces begin a run, i.e. are the first new class at their
 /// position. Known from the class-to-cell blocks before a chunk is decoded.
 #[derive(Clone, Copy)]
@@ -295,7 +313,11 @@ struct Walk<'a> {
     donors: &'a [u32],
     /// First entry whose first donor lies beyond the current anchor.
     cursor: usize,
-    chrom_end: usize,
+    /// End of the entries that the chunk may refer to.
+    chains_end: usize,
+    /// First entry behind the start of the chunk, and the end of those that values or contexts
+    /// have depended on so far.
+    used: Range<usize>,
     starts: Starts<'a>,
     introduced: usize,
     anchor: u32,
@@ -328,18 +350,19 @@ impl<'a> Walk<'a> {
     fn new(
         typical_len: u32,
         head: &ChunkHead,
-        chains: &'a ChainDict,
+        chains: Chains<'a>,
         starts: Starts<'a>,
         pattern_base: u32,
     ) -> Self {
-        let range = chains.chrom_range(head.chrom);
-        let donors = chains.first_donors();
+        let range = chains.dict.chrom_range(head.chrom);
+        let donors = chains.dict.first_donors();
         let cursor = range.start + donors[range.clone()].partition_point(|&d| d <= head.start);
         Self {
             typical_len,
             donors,
             cursor,
-            chrom_end: range.end,
+            chains_end: range.end.min(cursor.saturating_add(chains.reach as usize)),
+            used: cursor..cursor,
             starts,
             introduced: 0,
             anchor: head.start,
@@ -459,7 +482,7 @@ impl<'a> Walk<'a> {
     /// First entry whose first donor lies beyond `pos`, which is at or after the anchor.
     #[inline]
     fn slot(&self, pos: u32) -> usize {
-        let donors = &self.donors[self.cursor..self.chrom_end];
+        let donors = &self.donors[self.cursor..self.chains_end];
         let mut reach = 1;
         while reach <= donors.len() && donors[reach - 1] <= pos {
             reach *= 2;
@@ -486,11 +509,14 @@ impl<'a> Walk<'a> {
             (Column::SignatureRecent, Column::SignatureRank)
         };
         let first = self.slot(pos);
-        let reachable = self.donors[first..self.chrom_end]
+        let reachable = self.donors[first..self.chains_end]
             .iter()
             .take(4)
             .take_while(|&&d| d - pos < self.typical_len)
             .count();
+        if !C::DECODES {
+            self.used.end = self.used.end.max(first + reachable).max(chain as usize);
+        }
         let slot = self.slots[which]
             .entry(first as u32)
             .or_insert_with(|| Slot {
@@ -520,7 +546,7 @@ impl<'a> Walk<'a> {
                     .context("alignment starts after the first donor of its splice chain")?
             };
             let rank = c.code(ranks, reachable, rank)?;
-            if rank > (self.chrom_end - first) as u64 {
+            if rank > (self.chains_end - first) as u64 {
                 bail!("splice chain is not listed for this chromosome");
             }
             if rank == 0 {
@@ -596,7 +622,7 @@ impl<'a> Walk<'a> {
     #[inline(always)]
     fn alignments<C: Coder>(&mut self, c: &mut C, m: &mut Molecule) -> Result<()> {
         let anchor = m.anchor;
-        while self.cursor < self.chrom_end && self.donors[self.cursor] <= anchor {
+        while self.cursor < self.chains_end && self.donors[self.cursor] <= anchor {
             self.cursor += 1;
         }
         if !self.here {
@@ -690,6 +716,13 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    fn stretch(&self) -> Stretch {
+        Stretch {
+            first: self.used.start as u32,
+            len: self.used.len() as u32,
+        }
+    }
+
     fn record<C: Coder>(&mut self, c: &mut C, m: &mut Molecule) -> Result<()> {
         self.identity(c, m)?;
         self.alignments(c, m)
@@ -721,13 +754,18 @@ impl<'a> Counting<'a> {
         pattern_base: u32,
     ) -> Self {
         Self {
-            walk: Walk::new(typical_len, head, chains, starts, pattern_base),
+            walk: Walk::new(typical_len, head, Chains::all(chains), starts, pattern_base),
             tally,
         }
     }
 
     pub fn record(&mut self, m: &mut Molecule) -> Result<()> {
         self.walk.record(self.tally, m)
+    }
+
+    /// The dictionary entries that decoding the records so far depends on.
+    pub fn stretch(&self) -> Stretch {
+        self.walk.stretch()
     }
 }
 
@@ -776,7 +814,13 @@ impl<'a> Encoding<'a> {
         pattern_base: u32,
     ) -> Self {
         Self {
-            walk: Walk::new(layout.typical_len, head, chains, starts, pattern_base),
+            walk: Walk::new(
+                layout.typical_len,
+                head,
+                Chains::all(chains),
+                starts,
+                pattern_base,
+            ),
             output: Output {
                 model: &layout.model,
                 parts: Default::default(),
@@ -835,13 +879,13 @@ pub fn column_bits(
     raw: &[u8],
     head: &ChunkHead,
     layout: &Layout,
-    chains: &ChainDict,
+    chains: Chains<'_>,
     starts: Starts<'_>,
 ) -> Result<ColumnBits> {
     let mut c = Cursor::new(raw);
     let [_, _, pattern_base] = [c.varint()?, c.varint()?, c.varint()?];
     let pattern_base = u32::try_from(pattern_base).context("chunk pattern base exceeds u32")?;
-    let mut encoding = Encoding::new(layout, head, chains, starts, pattern_base);
+    let mut encoding = Encoding::new(layout, head, chains.dict, starts, pattern_base);
     decode(raw, head, Detail::Full, layout, chains, starts, |m| {
         encoding.record(m)
     })?;
@@ -855,6 +899,35 @@ pub fn column_bits(
         bits[Column::Pattern as usize] = 8.0 * (raw.len() - c.position()) as f64;
     }
     Ok(bits)
+}
+
+/// Follows known records without coding them.
+struct Following;
+
+impl Coder for Following {
+    #[inline(always)]
+    fn code(&mut self, _: Column, _: usize, value: u64) -> Result<u64> {
+        Ok(value)
+    }
+}
+
+/// The dictionary entries that decoding a chunk depends on, found by decoding it.
+pub fn stretch(
+    raw: &[u8],
+    head: &ChunkHead,
+    layout: &Layout,
+    chains: Chains<'_>,
+    starts: Starts<'_>,
+) -> Result<Stretch> {
+    let mut c = Cursor::new(raw);
+    let [_, _, pattern_base] = [c.varint()?, c.varint()?, c.varint()?];
+    let pattern_base = u32::try_from(pattern_base).context("chunk pattern base exceeds u32")?;
+    let all = Chains::all(chains.dict);
+    let mut walk = Walk::new(layout.typical_len, head, all, starts, pattern_base);
+    decode(raw, head, Detail::Full, layout, chains, starts, |m| {
+        walk.record(&mut Following, m)
+    })?;
+    Ok(walk.stretch())
 }
 
 // ---- Decoding ----
@@ -899,7 +972,7 @@ pub fn decode(
     head: &ChunkHead,
     detail: Detail,
     layout: &Layout,
-    chains: &ChainDict,
+    chains: Chains<'_>,
     starts: Starts<'_>,
     mut visit: impl FnMut(&mut Molecule) -> Result<()>,
 ) -> Result<()> {
@@ -1157,7 +1230,7 @@ mod tests {
         s: &Sample,
         detail: Detail,
         layout: &Layout,
-        chains: &ChainDict,
+        chains: Chains<'_>,
         starts: Starts<'_>,
     ) -> Result<Vec<Molecule>> {
         let mut out = Vec::new();
@@ -1179,11 +1252,12 @@ mod tests {
             for (s, (raw, sizes)) in samples.iter().zip(&chunks) {
                 assert_eq!(introduced(raw).unwrap() as usize, s.classes.len());
                 let starts = Starts::new(&bits, s.classes.clone()).unwrap();
-                let measured = column_bits(raw, &s.head, &layout, &chains, starts).unwrap();
+                let dict = Chains::all(&chains);
+                let measured = column_bits(raw, &s.head, &layout, dict, starts).unwrap();
                 assert_eq!(&measured, sizes);
-                let all = decoded(raw, s, Detail::Full, &layout, &chains, starts).unwrap();
+                let all = decoded(raw, s, Detail::Full, &layout, dict, starts).unwrap();
                 assert_eq!(all, s.records);
-                let brief = decoded(raw, s, Detail::Identity, &layout, &chains, starts).unwrap();
+                let brief = decoded(raw, s, Detail::Identity, &layout, dict, starts).unwrap();
                 assert_eq!(brief.len(), s.records.len());
                 for (a, b) in brief.iter().zip(&s.records) {
                     assert_eq!(
@@ -1209,6 +1283,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_chunk_decodes_with_the_chains_it_depends_on() {
+        let chains = chains();
+        let mut r = Random(5);
+        for sizes in [[1, 40, 900], [0, 300, 7]] {
+            let (mut samples, bits) = samples(&mut r, &chains, &sizes);
+            let (layout, chunks) = encode(&mut samples, &chains, &bits);
+            for (s, (raw, _)) in samples.iter().zip(&chunks) {
+                let starts = Starts::new(&bits, s.classes.clone()).unwrap();
+                let Stretch { first, len } =
+                    stretch(raw, &s.head, &layout, Chains::all(&chains), starts).unwrap();
+                let part = chains.part(first as usize..(first + len) as usize);
+                let few = Chains {
+                    dict: &part,
+                    reach: len,
+                };
+                let mut found = decoded(raw, s, Detail::Full, &layout, few, starts).unwrap();
+                // Chains are numbered from the start of the part.
+                for m in &mut found {
+                    let chains = m.chains.iter_mut().map(|e| &mut e.chain);
+                    let signatures = m.signatures.iter_mut().map(|s| &mut s.at.chain);
+                    for chain in chains.chain(signatures).filter(|c| **c != UNSPLICED) {
+                        *chain += first;
+                    }
+                }
+                assert_eq!(found, s.records);
+            }
+        }
+    }
+
     /// Archives are authenticated, but a decoder must also survive bytes that no writer produced.
     #[test]
     fn damaged_chunks_are_errors_and_not_panics() {
@@ -1219,7 +1323,7 @@ mod tests {
         let (s, raw) = (&samples[0], &chunks[0].0);
         let starts = Starts::new(&bits, s.classes.clone()).unwrap();
         let read = |raw: &[u8], s: &Sample, starts| {
-            decoded(raw, s, Detail::Full, &layout, &chains, starts)
+            decoded(raw, s, Detail::Full, &layout, Chains::all(&chains), starts)
         };
         for end in 0..raw.len() {
             assert!(read(&raw[..end], s, starts).is_err(), "cut at {end}");

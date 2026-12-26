@@ -4,6 +4,7 @@
 //! One pass over the store counts what every statistical context sees, a second one encodes, and
 //! finished sections go to disk in order. Peak memory is therefore that of the store itself.
 
+use super::read::{ALTERNATIVE_CHAINS, CHAIN_INDEX};
 use super::{COC_BLOCK, CODEC, CODEC_STREAMS};
 use crate::extract::{Clock, MoleculeStore, UmiEvidence};
 use crate::rows::Extracted;
@@ -15,6 +16,7 @@ use evidence_io::alignment_provenance::{
 use evidence_io::archive::{put_svarint, put_varint};
 use evidence_io::cell_class::{self, CellModel};
 use evidence_io::chain::Junctions;
+use evidence_io::chain_index::{ChainIndex, Stretch};
 use evidence_io::chunk::{Column, ColumnBits, Counting, Encoding, Layout, Starts, Tally, COLUMNS};
 use evidence_io::format::{compress, SectionWriter};
 use evidence_io::genome::GenomeSig;
@@ -183,6 +185,7 @@ struct Survey {
     cells: u32,
     /// Placements per junction.
     junctions: Vec<(u32, u32)>,
+    stretch: Stretch,
 }
 
 /// Count every value in the context it will be coded in.
@@ -216,6 +219,7 @@ fn count(store: &MoleculeStore, junctions: &Junctions) -> Result<(Tally, Vec<Sur
                 }
                 counting.record(m)
             })?;
+            let stretch = counting.stretch();
             spare.lock().unwrap().push(tally);
             let mut uses: FxHashMap<u32, u32> = FxHashMap::default();
             for (chain, n) in chains {
@@ -226,6 +230,7 @@ fn count(store: &MoleculeStore, junctions: &Junctions) -> Result<(Tally, Vec<Sur
             Ok(Survey {
                 cells: cells.len() as u32,
                 junctions: uses.into_iter().collect(),
+                stretch,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -260,6 +265,9 @@ pub(crate) fn write_archive_sections(
     let (tally, surveys) = count(store, &junctions)?;
     let layout = Layout::fit(&tally, store.typical_len)?;
     drop(tally);
+    let chains = &store.chains;
+    let chain_index = ChainIndex::new(chains, surveys.iter().map(|s| s.stretch).collect());
+    let postings = postings(&surveys, &junctions, &chain_index);
     let cell_model = CellModel::fit(&store.classes_per_cell())?;
     clock.stage("count");
 
@@ -293,8 +301,9 @@ pub(crate) fn write_archive_sections(
     }));
     jobs.push(Box::new(|| {
         let mut raw = Vec::new();
-        store.chains.write(&mut raw);
-        Section::new("chains", &raw, level)
+        let alternatives = chains.part(chains.primary_len()..chains.len());
+        alternatives.write(&mut raw);
+        Section::new(ALTERNATIVE_CHAINS, &raw, level)
     }));
     jobs.push(Box::new(|| {
         let mut raw = Vec::new();
@@ -307,6 +316,20 @@ pub(crate) fn write_archive_sections(
         cell_model.write(&mut raw);
         Section::new("models", &raw, level)
     }));
+    jobs.push(Box::new(|| {
+        let mut raw = Vec::new();
+        chain_index.write(&mut raw);
+        Section::new(CHAIN_INDEX, &raw, level)
+    }));
+    for (index, postings) in postings.iter().enumerate() {
+        let entries = chain_index.entries(index);
+        jobs.push(Box::new(move || {
+            let mut raw = Vec::new();
+            chains.part(entries.clone()).write(&mut raw);
+            raw.extend_from_slice(postings);
+            Section::new(format!("chains.{index}"), &raw, level)
+        }));
+    }
     for (index, chunk) in store.chunks.iter().enumerate() {
         let (layout, columns) = (&layout, &columns);
         jobs.push(Box::new(move || {
@@ -371,9 +394,6 @@ pub(crate) fn write_archive_sections(
             jobs.push(Box::new(move || Section::new(name.as_str(), raw, level)));
         }
     }
-    jobs.push(Box::new(|| {
-        Section::new("index.jpost", &postings(&surveys, junctions.len()), level)
-    }));
     jobs.push(Box::new(|| match umis {
         UmiEvidence::Hybrid(hybrid) => Section::new(crate::umicodec::SECTION, &hybrid.bytes, level),
         UmiEvidence::Edges(edges) => {
@@ -397,9 +417,11 @@ pub(crate) fn write_archive_sections(
     Ok((w, written))
 }
 
-/// Chunks that use each junction: number of placements, number of chunks, chunk deltas.
-fn postings(surveys: &[Survey], junctions: usize) -> Vec<u8> {
-    let mut lists: Vec<(u64, Vec<u32>)> = vec![(0, Vec::new()); junctions];
+/// Chunks that use each junction: number of placements, number of chunks, and the chunks as
+/// differences, the first one from that of the previous junction. One list per block of splice
+/// chains.
+fn postings(surveys: &[Survey], junctions: &Junctions, index: &ChainIndex) -> Vec<Vec<u8>> {
+    let mut lists: Vec<(u64, Vec<u32>)> = vec![(0, Vec::new()); junctions.len()];
     for (chunk, survey) in surveys.iter().enumerate() {
         for &(junction, n) in &survey.junctions {
             let (total, chunks) = &mut lists[junction as usize];
@@ -407,17 +429,23 @@ fn postings(surveys: &[Survey], junctions: usize) -> Vec<u8> {
             chunks.push(chunk as u32);
         }
     }
-    let mut raw = Vec::new();
-    for (total, chunks) in lists {
-        put_varint(&mut raw, total);
-        put_varint(&mut raw, chunks.len() as u64);
-        let mut last = 0;
-        for chunk in chunks {
-            put_varint(&mut raw, (chunk - last) as u64);
-            last = chunk;
+    let mut blocks = vec![Vec::new(); index.blocks()];
+    let mut firsts = vec![0i64; index.blocks()];
+    for (&(chrom, donor, _), (total, chunks)) in junctions.sites().iter().zip(lists) {
+        let block = index.block_of(chrom, donor);
+        let raw = &mut blocks[block];
+        put_varint(raw, total);
+        put_varint(raw, chunks.len() as u64);
+        let Some(&first) = chunks.first() else {
+            continue;
+        };
+        put_svarint(raw, first as i64 - firsts[block]);
+        firsts[block] = first as i64;
+        for pair in chunks.windows(2) {
+            put_varint(raw, (pair[1] - pair[0]) as u64);
         }
     }
-    raw
+    blocks
 }
 
 fn metadata(

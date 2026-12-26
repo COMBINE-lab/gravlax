@@ -2652,15 +2652,22 @@ fn load_local_archive(
     }
     validate_identity(&identity, &id, true)?;
     let layout_sections = if archive.is_native() {
-        ["chains", "models"]
+        ["index.chains", "models"]
     } else {
         ["index.junctions", "rans.tables"]
     };
-    let mut sections_read: Vec<String> = ["chroms", "index.chunks", "index.jpost", "meta"]
+    let mut sections_read: Vec<String> = ["chroms", "index.chunks", "meta"]
         .into_iter()
         .chain(layout_sections)
         .map(str::to_owned)
         .collect();
+    if archive.is_native() {
+        let names = compressed_by_name.keys();
+        let blocks = names.filter(|name| crate::archivecmd::is_chain_block(name));
+        sections_read.extend(blocks.cloned());
+    } else {
+        sections_read.push("index.jpost".to_owned());
+    }
     if build_shape_routes {
         sections_read.push("shapes".to_owned());
     }
@@ -4598,7 +4605,7 @@ fn jset_class_masks_routed(
         let reader = if use_shape_routes {
             archive.chunks_by_shape_id()?
         } else {
-            archive.chunks(false)?
+            archive.chunks(selected.iter().copied(), false)?
         };
         selected
             .par_iter()

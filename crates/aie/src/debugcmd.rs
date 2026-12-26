@@ -96,6 +96,7 @@ pub fn run(args: Args) -> Result<()> {
     // ---- 1. Section accounting ----
     let (mut chunk_raw, mut chunk_comp, mut n_chunks) = (0u64, 0u64, 0u64);
     let (mut coc_raw, mut coc_comp, mut n_coc) = (0u64, 0u64, 0u64);
+    let (mut chain_raw, mut chain_comp, mut n_chain) = (0u64, 0u64, 0u64);
     println!("== sections (raw -> zstd) ==");
     let entries: Vec<_> = r.entries().to_vec();
     for (name, _, raw, comp) in &entries {
@@ -107,9 +108,17 @@ pub fn run(args: Args) -> Result<()> {
             coc_raw += raw;
             coc_comp += comp;
             n_coc += 1;
+        } else if crate::archivecmd::is_chain_block(name) {
+            chain_raw += raw;
+            chain_comp += comp;
+            n_chain += 1;
         } else {
             println!("  {name}: {:.3} MB -> {:.3} MB", *raw as f64 / 1e6, *comp as f64 / 1e6);
         }
+    }
+    if n_chain > 0 {
+        let (raw, comp) = (chain_raw as f64 / 1e6, chain_comp as f64 / 1e6);
+        println!("  chains x{n_chain}: {raw:.3} MB -> {comp:.3} MB");
     }
     println!("  coc x{n_coc}: {:.3} MB -> {:.3} MB", coc_raw as f64 / 1e6, coc_comp as f64 / 1e6);
     println!("  chunks x{n_chunks}: {:.3} MB -> {:.3} MB", chunk_raw as f64 / 1e6, chunk_comp as f64 / 1e6);

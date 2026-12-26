@@ -31,7 +31,7 @@ pub use read::{
     read_archive, read_chunk_index, read_dicts, ChunkInfo, Dicts, JunctionPosting, LazyArchive,
     MoleculeIdentity, TerminalTailRecord,
 };
-pub(crate) use read::{read_archive_with_identity, read_edges};
+pub(crate) use read::{is_chain_block, read_archive_with_identity, read_edges};
 use read::StreamingReplayArchive;
 #[cfg(test)]
 pub(crate) use write::write_archive;

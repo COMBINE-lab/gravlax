@@ -14,6 +14,7 @@ pub mod archive;
 pub mod barcode;
 pub mod cell_class;
 pub mod chain;
+pub mod chain_index;
 pub mod chunk;
 pub mod entropy;
 pub mod format;

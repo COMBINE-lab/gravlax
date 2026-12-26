@@ -105,7 +105,9 @@ Dictionaries are stored column by column, so that zstd sees similar values next 
 | `meta` | JSON cardinalities and layout guards: molecule, class, cell, chain and pattern counts; `codec`, `chunk_streams`, `coc_block`; chunk width and record target; optional reference-genome signature and capabilities. |
 | `chroms` | Newline-delimited chromosome names in archive identifier order. |
 | `barcodes` | Cell barcodes, ordered by descending number of records and then by barcode. |
-| `chains` | Splice chains. |
+| `chains.N` | Block `N` of the splice chains that records use, and the postings of its junctions. |
+| `chains.alt` | Splice chains that only occur in alternative placements. |
+| `index.chains` | Where every block begins, and which splice chains every chunk depends on. |
 | `patterns` | Alternative placements of multimapped reads. |
 | `models` | Typical aligned length, statistics of all columns, and frequencies of cells. |
 | `cN` | Molecule chunk `N`. |
@@ -113,11 +115,10 @@ Dictionaries are stored column by column, so that zstd sees similar values next 
 | `index.access` | Optional routes of `--access-index`. |
 | `coc.N` | Cell of each of 65,536 UMI classes, and which classes begin a run. |
 | `index.tail`, `tail.cN` | Optional terminal tails. |
-| `index.jpost` | Per junction: number of stored placements that cross it, number of chunks, and the chunks (deltas). |
 | `umi.hybrid` or `edges` | Neighbouring UMIs; exactly one of the two. |
 
 Junctions are not listed separately. They are the distinct introns of the chains that records use,
-sorted by chromosome, donor and acceptor; `index.jpost` follows that order. Genomic coordinates are
+sorted by chromosome, donor and acceptor; their postings follow that order. Genomic coordinates are
 zero-based. Region intervals are half-open; junction donor and acceptor values are the boundaries
 between adjacent aligned blocks.
 
@@ -143,11 +144,13 @@ number the alphabets allow. Kind 1 is for sets that would need more than 64 bits
 the raw length and a zstd frame of the newline-joined text. `meta.cell_barcode_encoding` is `names`
 if barcodes are arbitrary text; without it every barcode has 16 bases.
 
-### `chains`
+### `chains.N`, `chains.alt` and `index.chains`
 
-Chain identifier 0 stands for alignments without introns, and `k` for entry `k - 1`. The first part
-lists the chains that records use. The second part lists chains that only occur in alternative
-placements. Each part is sorted by chromosome and introns and free of duplicates.
+Chain identifier 0 stands for alignments without introns, and `k` for entry `k - 1` of a dictionary
+with two parts. The first part lists the chains that records use, the second part those that only
+occur in alternative placements. Each part is sorted by chromosome and introns and free of
+duplicates. Sections `chains.N` hold 2,048 entries of the first part each, the last one what
+remains, and `chains.alt` holds the second part.
 
 ```text
 chains in the first part, chains altogether
@@ -157,6 +160,35 @@ first donor                minus that of the previous entry of the same chromoso
 length of the first intron
 per further intron         length of the exon before it, length of the intron
 ```
+
+A block starts at the chromosome and first donor of its first entry. A junction belongs to the last
+block that starts at or before the junction's own chromosome and donor, or to the first block. After
+its chains, a block lists its junctions in coordinate order:
+
+```text
+number of stored placements that cross it
+number of chunks
+first chunk                signed, minus the first chunk of the previous junction
+further chunks             differences
+```
+
+The chains that contain a junction may begin before its block. `index.chains` tells how far back to
+look, and which entries the decoder of a chunk may refer to:
+
+```text
+chains in the first part
+per block                  chromosome minus that of the previous block
+                           first donor, signed, minus that of the previous block
+                           blocks to go back for the chains with its junctions
+per chunk                  first entry with a donor behind the start of the chunk,
+                           signed, minus that of the previous chunk
+                           number of entries that the chunk depends on
+```
+
+The entries that a chunk depends on include those that only serve as context. A reader that has
+these entries, and treats the last of them as the end of the chromosome, decodes the chunk exactly
+as with the whole dictionary. Chains are numbered relative to the position of a read, so the chunk
+does not need to know which entries were left out.
 
 ### `patterns`
 
@@ -313,10 +345,11 @@ by chunk, and those shape numbers mean nothing outside of the chunk.
 
 Ordinary replay walks `index.chunks` in genome order and releases bounded batches after global
 UMI-class aggregation. A region query selects chunks by chromosome and anchor overlap. A junction
-query finds the junction among those of `chains`, uses `index.jpost` to find candidate chunks, and
-checks the geometry of their records. Cell and group scopes are applied while reducing those
+query uses `index.chains` to find the block of the junction, reads its candidate chunks there, and
+checks the geometry of their records. In both cases only those blocks of `chains.N` are read that
+the junction or the selected chunks depend on. Cell and group scopes are applied while reducing the
 selected chunks, and only the blocks of `coc.N` that hold their classes are decoded. Multimapper
-patterns are loaded when the selected operation requires them.
+patterns are loaded when the selected operation requires them, together with all splice chains.
 
 Indexes route work but do not store query answers. Counts are recomputed from molecule records,
 UMI classes, and adjacency edges. The same principle applies to optional federated shape routes in

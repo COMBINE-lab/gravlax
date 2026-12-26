@@ -108,9 +108,9 @@ shared 128-core AMD EPYC 9575F server:
 | Library | Reads | Wall time | Peak memory | Archive |
 |---|---|---|---|---|
 | 10x 3′ PBMC 1k | 66.6M | 5.0 s | 1.6 GB | 76.7 MB |
-| 10x 3′ PBMC 5k | 383.9M | 21 s | 5.4 GB | 385.5 MB |
-| 10x 3′ glioblastoma | 250.7M | 15 s | 6.2 GB | 310.9 MB |
-| 10x 3′ brain nuclei | 263.4M | 20 s | 5.8 GB | 441.8 MB |
+| 10x 3′ PBMC 5k | 383.9M | 21 s | 5.4 GB | 385.7 MB |
+| 10x 3′ glioblastoma | 250.7M | 15 s | 6.2 GB | 311.1 MB |
+| 10x 3′ brain nuclei | 263.4M | 20 s | 5.8 GB | 442.1 MB |
 
 Wall time by number of threads:
 
@@ -159,7 +159,7 @@ ingest took 21 and 22 s at 24 threads:
 
 | Quantity | Default | `--geometry-fidelity` |
 |---|---|---|
-| Archive size | 385.5 MB (8.0 bits/read) | 491.9 MB (10.2 bits/read) |
+| Archive size | 385.7 MB (8.0 bits/read) | 492.1 MB (10.3 bits/read) |
 | Gene deviation from STARsolo, `starsolo` / `best-gene` | 0.222% / 0.307% | 0.168% / 0.253% |
 | RNA-velocity spliced deviation | 1.91% / 2.67% | 1.58% / 2.35% |
 | RNA-velocity unspliced deviation | 0.84% / 0.86% | 0.82% / 0.85% |

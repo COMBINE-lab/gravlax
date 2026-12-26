@@ -9,6 +9,7 @@
 use crate::archive::{put_svarint, put_varint};
 use crate::format::Cursor;
 use anyhow::{bail, Context, Result};
+use std::ops::Range;
 
 /// Chain id of an alignment without introns.
 pub const UNSPLICED: u32 = 0;
@@ -124,8 +125,47 @@ impl ChainDict {
         &self.first_donors
     }
 
+    /// Consecutive entries as a dictionary of their own.
+    pub fn part(&self, range: Range<usize>) -> Self {
+        let introns = |entries: usize| entries.checked_sub(1).map_or(0, |i| self.ends[i]);
+        let base = introns(range.start);
+        Self {
+            chroms: self.chroms[range.clone()].to_vec(),
+            first_donors: self.first_donors[range.clone()].to_vec(),
+            primary: Some(self.primary_len().clamp(range.start, range.end) - range.start),
+            introns: self.introns[base as usize..introns(range.end) as usize].to_vec(),
+            ends: self.ends[range].iter().map(|end| end - base).collect(),
+        }
+    }
+
+    /// Append chains that all belong to one part of the dictionary, the last one begun so far or
+    /// the one after it.
+    pub fn append(&mut self, chains: &ChainDict) -> Result<()> {
+        if chains.is_empty() {
+            return Ok(());
+        }
+        let primary = match chains.primary_len() {
+            0 => self.primary_len(),
+            n if n == chains.len() && self.primary_len() == self.len() => self.len() + n,
+            _ => bail!("splice chains are not in canonical order"),
+        };
+        let continues = primary != self.len();
+        if continues && !self.is_empty() && self.entry(self.len() - 1) >= chains.entry(0) {
+            bail!("splice chains are not in canonical order");
+        }
+        let total = self.introns.len() + chains.introns.len();
+        u32::try_from(total).context("splice chain dictionary is too large")?;
+        let base = self.introns.len() as u32;
+        self.chroms.extend_from_slice(&chains.chroms);
+        self.first_donors.extend_from_slice(&chains.first_donors);
+        self.introns.extend_from_slice(&chains.introns);
+        self.ends.extend(chains.ends.iter().map(|end| base + end));
+        self.primary = Some(primary);
+        Ok(())
+    }
+
     /// Entries of one chromosome that records use.
-    pub fn chrom_range(&self, chrom: u32) -> std::ops::Range<usize> {
+    pub fn chrom_range(&self, chrom: u32) -> Range<usize> {
         let chroms = &self.chroms[..self.primary_len()];
         chroms.partition_point(|&c| c < chrom)..chroms.partition_point(|&c| c <= chrom)
     }
@@ -164,19 +204,26 @@ impl ChainDict {
 
     pub fn read(raw: &[u8]) -> Result<Self> {
         let mut c = Cursor::new(raw);
+        let out = Self::read_from(&mut c)?;
+        if !c.is_empty() {
+            bail!("splice chain dictionary has trailing bytes");
+        }
+        Ok(out)
+    }
+
+    /// Read a dictionary that other data may follow.
+    pub fn read_from(c: &mut Cursor<'_>) -> Result<Self> {
+        let available = c.remaining();
         let (primary, n) = (usize::try_from(c.varint()?)?, usize::try_from(c.varint()?)?);
-        if primary > n || n > raw.len() {
-            bail!(
-                "splice chain dictionary declares {n} chains in {} bytes",
-                raw.len()
-            );
+        if primary > n || n > available {
+            bail!("splice chain dictionary declares {n} chains in {available} bytes");
         }
         let mut ends: Vec<u32> = Vec::with_capacity(n);
         let mut total = 0u64;
         for _ in 0..n {
             total = total.saturating_add(c.varint()?).saturating_add(1);
             // Every intron takes at least one byte.
-            if total > raw.len() as u64 {
+            if total > available as u64 {
                 bail!("splice chain dictionary ends early");
             }
             ends.push(u32::try_from(total).context("splice chain dictionary is too large")?);
@@ -212,9 +259,6 @@ impl ChainDict {
                 introns[index] = (donor, add(donor, c.varint()?)?);
             }
             start = end as usize;
-        }
-        if !c.is_empty() {
-            bail!("splice chain dictionary has trailing bytes");
         }
         let out = Self {
             chroms,
@@ -331,6 +375,10 @@ impl Junctions {
         self.sites.len()
     }
 
+    pub fn sites(&self) -> &[(u32, u32, u32)] {
+        &self.sites
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sites.is_empty()
     }
@@ -414,6 +462,27 @@ mod tests {
         assert!(d.push(1, &[(5, 6)]).is_err());
         assert!(d.push(3, &[]).is_err());
         assert!(d.push(3, &[(9, 8)]).is_err());
+    }
+
+    #[test]
+    fn parts_join_to_the_whole() {
+        let mut whole = dict();
+        whole.end_primary();
+        whole.push(0, &[(5, 9)]).unwrap();
+        whole.push(1, &[(5, 9), (20, 30)]).unwrap();
+        let n = whole.primary_len();
+        let mut joined = ChainDict::default();
+        for part in [0..1, 1..n, n..n, n..n + 1, n + 1..n + 2] {
+            joined.append(&whole.part(part)).unwrap();
+        }
+        assert_eq!(joined, whole);
+        assert_eq!(whole.part(0..whole.len()), whole);
+        // Out of order, and records' chains behind those of alternatives.
+        let mut joined = whole.part(1..n);
+        assert!(joined.append(&whole.part(0..1)).is_err());
+        joined.append(&whole.part(n..n + 1)).unwrap();
+        assert!(joined.append(&whole.part(n - 1..n)).is_err());
+        assert!(joined.append(&whole.part(n..n + 1)).is_err());
     }
 
     #[test]
