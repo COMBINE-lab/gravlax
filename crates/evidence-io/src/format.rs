@@ -4,6 +4,10 @@
 //! column). v1 adds a seekable tail directory. v2 commits that directory, including one digest per
 //! compressed section payload, so a reader can authenticate the exact encoded sections it selects
 //! without scanning unrelated molecule evidence. The commitment is not a publisher signature.
+//!
+//! Sections named `uncorrected/...` are a second, complete archive behind the first one. It holds the
+//! molecules whose cell barcode could not be corrected. Each part has the root commitment that it
+//! would have as a file of its own, so neither identity depends on the other part.
 
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -22,6 +26,10 @@ pub const ROOT_DOMAIN: &[u8] = b"gravlax-aie-directory-root-v2\0";
 /// Scheme-independent exact encoded-section identity used to reject the same evidence when one
 /// copy is legacy v1 and another is its byte-preserving v2 seal.
 pub const ENCODED_CONTENT_DOMAIN: &[u8] = b"gravlax-aie-encoded-sections-v1\0";
+/// Prefix of the sections that hold molecules with uncorrected cell barcodes.
+pub const UNCORRECTED_PREFIX: &str = "uncorrected/";
+/// Where the first section starts.
+const SECTIONS_START: u64 = 8;
 const V1_FOOTER_LEN: u64 = 12;
 const V2_FOOTER_LEN: u64 = 44;
 const MAX_V2_SECTIONS: usize = 1_000_000;
@@ -83,6 +91,51 @@ fn root_hasher(directory_offset: u64) -> blake3::Hasher {
     hasher
 }
 
+/// Name, offset, raw length and compressed length of a section.
+type Entry = (String, u64, u64, u64);
+
+/// Length of the header in front of a section's payload.
+fn header_len(name: &str) -> u64 {
+    1 + name.len() as u64 + 16
+}
+
+/// Where the directory follows the sections and their terminator.
+fn directory_offset(entries: &[Entry]) -> u64 {
+    entries.last().map_or(SECTIONS_START, |(name, offset, _, comp)| {
+        offset + header_len(name) + comp
+    }) + 1
+}
+
+/// Bytes of the directory of a v2 archive with these sections, and its root.
+fn encode_directory(entries: &[Entry], digests: &[[u8; 32]]) -> Result<(Vec<u8>, [u8; 32])> {
+    let count = u32::try_from(entries.len()).context("too many archive sections")?;
+    let mut directory = count.to_le_bytes().to_vec();
+    for ((name, offset, raw, comp), digest) in entries.iter().zip(digests) {
+        directory.push(name.len() as u8);
+        directory.extend_from_slice(name.as_bytes());
+        for value in [offset, raw, comp] {
+            directory.extend_from_slice(&value.to_le_bytes());
+        }
+        directory.extend_from_slice(digest);
+    }
+    let mut hasher = root_hasher(directory_offset(entries));
+    hasher.update(&directory);
+    Ok((directory, *hasher.finalize().as_bytes()))
+}
+
+/// Number of sections before those with [`UNCORRECTED_PREFIX`], which must all be at the end.
+fn main_sections(entries: &[Entry]) -> Result<usize> {
+    let uncorrected = |entry: &Entry| entry.0.starts_with(UNCORRECTED_PREFIX);
+    let n = entries.iter().position(uncorrected).unwrap_or(entries.len());
+    if let Some(entry) = entries[n..].iter().find(|entry| !uncorrected(entry)) {
+        bail!("section {} follows those of uncorrected barcodes", entry.0);
+    }
+    if n == 0 && !entries.is_empty() {
+        bail!("archive has no sections besides those of uncorrected barcodes");
+    }
+    Ok(n)
+}
+
 fn encoded_content_identity(
     directory: &[(String, u64, u64, u64)],
     payload_digests: &[[u8; 32]],
@@ -125,8 +178,9 @@ fn validate_section_lengths(version: u32, name: &str, raw_len: u64, comp_len: u6
 
 pub struct SectionWriter {
     out: std::io::BufWriter<std::fs::File>,
-    directory: Vec<(String, u64, u64, [u8; 32])>,
-    offsets: Vec<u64>,
+    directory: Vec<Entry>,
+    digests: Vec<[u8; 32]>,
+    prefix: &'static str,
     level: i32,
 }
 
@@ -152,7 +206,16 @@ impl SectionWriter {
         let mut out = std::io::BufWriter::new(file);
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
-        Ok(SectionWriter { out, directory: Vec::new(), offsets: Vec::new(), level })
+        Ok(SectionWriter { out, directory: Vec::new(), digests: Vec::new(), prefix: "", level })
+    }
+
+    /// Put all further sections into the region of molecules with uncorrected barcodes.
+    pub fn begin_uncorrected(&mut self) -> Result<()> {
+        if !self.prefix.is_empty() || self.directory.is_empty() {
+            bail!("uncorrected barcodes must follow the other sections, once");
+        }
+        self.prefix = UNCORRECTED_PREFIX;
+        Ok(())
     }
 
     /// Clone the open file description used by this writer. This is intended for ownership
@@ -176,29 +239,29 @@ impl SectionWriter {
         if name.is_empty() {
             bail!("section name must not be empty");
         }
+        if name.starts_with(UNCORRECTED_PREFIX) {
+            bail!("section name {name} is reserved for uncorrected barcodes");
+        }
+        let name = format!("{}{name}", self.prefix);
         if name.len() > u8::MAX as usize {
             bail!("section name is {} bytes; maximum is {}", name.len(), u8::MAX);
         }
-        if self.directory.iter().any(|(existing, _, _, _)| existing == name) {
+        if self.directory.iter().any(|(existing, _, _, _)| *existing == name) {
             bail!("duplicate section name {name}");
         }
         if self.directory.len() >= MAX_V2_SECTIONS {
             bail!("archive section count exceeds v2 safety limit {MAX_V2_SECTIONS}");
         }
         let comp_len = comp.len() as u64;
-        validate_section_lengths(VERSION, name, raw_len, comp_len)?;
-        self.offsets.push(self.out.stream_position()?);
+        validate_section_lengths(VERSION, &name, raw_len, comp_len)?;
+        let offset = self.out.stream_position()?;
         self.out.write_all(&(name.len() as u8).to_le_bytes())?;
         self.out.write_all(name.as_bytes())?;
         self.out.write_all(&raw_len.to_le_bytes())?;
         self.out.write_all(&comp_len.to_le_bytes())?;
         self.out.write_all(comp)?;
-        self.directory.push((
-            name.to_string(),
-            raw_len,
-            comp_len,
-            *blake3::hash(comp).as_bytes(),
-        ));
+        self.directory.push((name, offset, raw_len, comp_len));
+        self.digests.push(*blake3::hash(comp).as_bytes());
         Ok(())
     }
 
@@ -210,45 +273,26 @@ impl SectionWriter {
         Ok(accounting)
     }
 
-    /// Finish while retaining the exact open file description and its computed root commitment.
+    /// Finish while retaining the exact open file description and its computed root commitment,
+    /// which does not cover uncorrected barcodes.
     /// This supports publication and provenance without reopening a replaceable staging path.
     pub fn finish_with_file(mut self) -> Result<FinishedArchive> {
-        use std::io::Seek;
         self.out.write_all(&0u8.to_le_bytes())?; // terminator for linear readers
-        let dir_offset = self.out.stream_position()?;
-        let section_count = u32::try_from(self.offsets.len()).context("too many archive sections")?;
-        let mut directory = Vec::new();
-        directory.extend_from_slice(&section_count.to_le_bytes());
-        for ((name, raw, comp, digest), off) in self.directory.iter().zip(&self.offsets) {
-            directory.push(name.len() as u8);
-            directory.extend_from_slice(name.as_bytes());
-            directory.extend_from_slice(&off.to_le_bytes());
-            directory.extend_from_slice(&raw.to_le_bytes());
-            directory.extend_from_slice(&comp.to_le_bytes());
-            directory.extend_from_slice(digest);
-        }
-        let mut hasher = root_hasher(dir_offset);
-        hasher.update(&directory);
-        let root = hasher.finalize();
+        let (directory, file_root) = encode_directory(&self.directory, &self.digests)?;
         self.out.write_all(&directory)?;
-        self.out.write_all(&dir_offset.to_le_bytes())?;
-        self.out.write_all(root.as_bytes())?;
+        self.out.write_all(&directory_offset(&self.directory).to_le_bytes())?;
+        self.out.write_all(&file_root)?;
         self.out.write_all(b"AIED")?;
         self.out.flush()?;
+        let main = main_sections(&self.directory)?;
+        let (_, digest) = encode_directory(&self.directory[..main], &self.digests[..main])?;
         let accounting = self
             .directory
             .into_iter()
-            .map(|(name, raw, comp, _)| (name, raw, comp))
+            .map(|(name, _, raw, comp)| (name, raw, comp))
             .collect();
         let file = self.out.into_inner().map_err(|error| error.into_error())?;
-        Ok((
-            accounting,
-            file,
-            ArchiveCommitment {
-                version: VERSION,
-                digest: *root.as_bytes(),
-            },
-        ))
+        Ok((accounting, file, ArchiveCommitment { version: VERSION, digest }))
     }
 }
 
@@ -328,14 +372,29 @@ pub fn read_sections(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 /// Seekable section reader: loads only the directory, then serves sections on demand.
+///
+/// A file can have a region of molecules with uncorrected barcodes. Readers do not show its
+/// sections; [`Self::uncorrected`] opens it like an archive of its own.
 pub struct SectionReader {
     file: std::fs::File,
-    directory: Vec<(String, u64, u64, u64)>, // name, offset, raw_len, comp_len
+    directory: Vec<Entry>,
+    /// Where the payloads are in the file.
+    payloads: Vec<u64>,
     by_name: std::collections::HashMap<String, usize>,
     payload_digests: Vec<Option<[u8; 32]>>,
     version: u32,
     root: Option<[u8; 32]>,
+    /// Root of all sections of the file.
+    file_root: Option<[u8; 32]>,
+    uncorrected: Option<Region>,
     bytes_read: std::sync::atomic::AtomicU64,
+}
+
+/// Sections of a file that form an archive of their own, with their names and offsets in the file.
+#[derive(Clone)]
+struct Region {
+    directory: Vec<Entry>,
+    digests: Vec<[u8; 32]>,
 }
 
 impl SectionReader {
@@ -368,7 +427,7 @@ impl SectionReader {
         }
         match version {
             SEEKABLE_VERSION => Self::open_v1(file, file_len),
-            VERSION => Self::open_v2(file, file_len, head),
+            VERSION => Self::open_v2(file, file_len),
             _ => unreachable!(),
         }
     }
@@ -468,19 +527,21 @@ impl SectionReader {
                 .checked_add(1 + name.len() as u64 + 16)
                 .context("archive open byte accounting overflow")?;
         }
-        let by_name = directory.iter().enumerate().map(|(i, entry)| (entry.0.clone(), i)).collect();
-        Ok(SectionReader {
-            file,
-            by_name,
+        Ok(Self {
+            payloads: directory.iter().map(|(name, at, _, _)| at + header_len(name)).collect(),
+            by_name: directory.iter().enumerate().map(|(i, e)| (e.0.clone(), i)).collect(),
             payload_digests: vec![None; directory.len()],
+            file,
             directory,
             version: SEEKABLE_VERSION,
             root: None,
+            file_root: None,
+            uncorrected: None,
             bytes_read: std::sync::atomic::AtomicU64::new(bytes_read),
         })
     }
 
-    fn open_v2(mut file: std::fs::File, file_len: u64, head: [u8; 8]) -> Result<Self> {
+    fn open_v2(mut file: std::fs::File, file_len: u64) -> Result<Self> {
         use std::io::{Seek, SeekFrom};
         let minimum = 8 + 1 + 4 + V2_FOOTER_LEN;
         if file_len < minimum {
@@ -516,9 +577,9 @@ impl SectionReader {
             bail!("v2 directory declares {n} entries in only {directory_bytes} bytes");
         }
         let mut directory = Vec::with_capacity(n);
-        let mut payload_digests = Vec::with_capacity(n);
+        let mut digests = Vec::with_capacity(n);
         let mut names = HashSet::with_capacity(n);
-        let mut expected_offset = 8u64;
+        let mut expected_offset = SECTIONS_START;
         for _ in 0..n {
             let mut nl = [0u8; 1];
             file.read_exact(&mut nl)?;
@@ -543,12 +604,8 @@ impl SectionReader {
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&fields[24..]);
             validate_section_lengths(VERSION, &name, raw_len, comp_len)?;
-            let header_len = 1u64
-                .checked_add(name.len() as u64)
-                .and_then(|value| value.checked_add(16))
-                .context("v2 section header length overflow")?;
             let section_end = offset
-                .checked_add(header_len)
+                .checked_add(header_len(&name))
                 .and_then(|value| value.checked_add(comp_len))
                 .context("v2 section extent overflow")?;
             if offset != expected_offset {
@@ -561,7 +618,7 @@ impl SectionReader {
             }
             expected_offset = section_end;
             directory.push((name, offset, raw_len, comp_len));
-            payload_digests.push(Some(digest));
+            digests.push(digest);
         }
         if file.stream_position()? != footer_offset {
             bail!("v2 directory length does not match footer offset");
@@ -579,13 +636,30 @@ impl SectionReader {
         if terminator[0] != 0 {
             bail!("v2 archive is missing its canonical section terminator");
         }
-        // Root authentication precedes interpretation of inline section headers. Exact agreement
-        // then proves that the committed physical route points at the intended payload bytes.
-        let mut bytes_read = 8u64
+        let bytes_read = SECTIONS_START
             .checked_add(V2_FOOTER_LEN)
             .and_then(|value| value.checked_add(footer_offset - dir_offset))
             .and_then(|value| value.checked_add(1))
             .context("v2 archive open byte accounting overflow")?;
+        let main = main_sections(&directory)?;
+        let region = Region {
+            directory: directory.split_off(main),
+            digests: digests.split_off(main),
+        };
+        let mut reader = Self::open_part(file, Region { directory, digests }, bytes_read)?;
+        reader.file_root = Some(expected_root);
+        reader.uncorrected = (!region.directory.is_empty()).then_some(region);
+        Ok(reader)
+    }
+
+    /// Read a region of a file whose directory has been authenticated. Root authentication precedes
+    /// the interpretation of inline section headers. Exact agreement then proves that the committed
+    /// physical route points at the intended payload bytes.
+    fn open_part(file: std::fs::File, region: Region, bytes_read: u64) -> Result<Self> {
+        use std::io::{Seek, SeekFrom};
+        let Region { mut directory, digests } = region;
+        let (mut file, mut bytes_read) = (file, bytes_read);
+        let mut payloads = Vec::with_capacity(directory.len());
         for (name, offset, raw_len, comp_len) in &directory {
             file.seek(SeekFrom::Start(*offset))?;
             let mut header = [0u8; 272];
@@ -605,19 +679,46 @@ impl SectionReader {
                 bail!("v2 section {name} has inconsistent compressed length");
             }
             bytes_read = bytes_read
-                .checked_add(1 + name.len() as u64 + 16)
+                .checked_add(header_len(name))
                 .context("v2 archive open byte accounting overflow")?;
+            payloads.push(offset + header_len(name));
         }
-        let by_name = directory.iter().enumerate().map(|(i, entry)| (entry.0.clone(), i)).collect();
+        // From here on, the part looks as it would in a file of its own.
+        let mut at = SECTIONS_START;
+        for (name, offset, _, comp_len) in &mut directory {
+            if let Some(inner) = name.strip_prefix(UNCORRECTED_PREFIX) {
+                *name = inner.to_owned();
+            }
+            if name.is_empty() {
+                bail!("v2 directory contains an empty section name");
+            }
+            *offset = at;
+            at += header_len(name) + *comp_len;
+        }
+        let (_, root) = encode_directory(&directory, &digests)?;
         Ok(Self {
             file,
-            by_name,
+            payloads,
+            by_name: directory.iter().enumerate().map(|(i, e)| (e.0.clone(), i)).collect(),
             directory,
-            payload_digests,
-            version: u32::from_le_bytes(head[4..8].try_into().unwrap()),
-            root: Some(expected_root),
+            payload_digests: digests.into_iter().map(Some).collect(),
+            version: VERSION,
+            root: Some(root),
+            file_root: None,
+            uncorrected: None,
             bytes_read: std::sync::atomic::AtomicU64::new(bytes_read),
         })
+    }
+
+    pub fn has_uncorrected(&self) -> bool {
+        self.uncorrected.is_some()
+    }
+
+    /// The archive of molecules with uncorrected barcodes, if the file has one. It shares the open
+    /// file; its names, offsets and identities are those it would have as a file of its own.
+    pub fn uncorrected(&self) -> Result<Option<SectionReader>> {
+        let open = |region: &Region| Self::open_part(self.file.try_clone()?, region.clone(), 0);
+        self.uncorrected.as_ref().map(open).transpose()
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -648,9 +749,25 @@ impl SectionReader {
     }
 
     /// Exact encoded-content commitment for a rooted v2 archive. Legacy v1 archives return None
-    /// and require an external full-file digest when a persistent identity is needed.
+    /// and require an external full-file digest when a persistent identity is needed. It covers the
+    /// sections that this reader shows, so uncorrected barcodes in the same file do not change it.
     pub fn content_commitment(&self) -> Option<ArchiveCommitment> {
         self.root.map(|digest| ArchiveCommitment { version: self.version, digest })
+    }
+
+    /// Commitment to everything in the file, including uncorrected barcodes.
+    pub fn file_commitment(&self) -> Option<ArchiveCommitment> {
+        self.file_root.map(|digest| ArchiveCommitment { version: self.version, digest })
+    }
+
+    /// Size of a file with just the sections that this reader shows.
+    pub fn archive_bytes(&self) -> Result<u64> {
+        if self.version == SEEKABLE_VERSION {
+            return Ok(self.file.metadata()?.len());
+        }
+        let entry = |entry: &Entry| 1 + entry.0.len() as u64 + 24 + 32;
+        let directory = 4 + self.directory.iter().map(entry).sum::<u64>();
+        Ok(directory_offset(&self.directory) + directory + V2_FOOTER_LEN)
     }
 
     /// Identity of ordered exact encoded section payloads, independent of the v1/v2 container
@@ -827,23 +944,10 @@ impl SectionReader {
         Ok(())
     }
 
-    /// Decompress one section. Seeks past the section's inline header to its zstd payload.
+    /// Decompress one section.
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
-        use std::io::{Seek, SeekFrom};
-        let index = self.entry_index(name)?;
-        let (_, offset, raw_len, comp_len) = self.directory[index].clone();
-        // Inline layout at `offset`: name_len u8, name, raw u64, comp u64, payload.
-        let skip = 1 + name.len() as u64 + 16;
-        self.file.seek(SeekFrom::Start(offset + skip))?;
-        let comp_len = usize::try_from(comp_len).context("compressed section is too large")?;
-        let raw_len_usize = usize::try_from(raw_len).context("raw section is too large")?;
-        let mut comp = vec![0u8; comp_len];
-        self.file.read_exact(&mut comp)?;
-        self.record_read(comp_len as u64);
-        self.verify_compressed(index, name, &comp)?;
-        let raw = decompress(&comp, raw_len_usize)
-            .with_context(|| format!("section {name}"))?;
-        Ok(raw)
+        let (comp, raw_len) = self.read_compressed_at(name)?;
+        decompress(&comp, raw_len).with_context(|| format!("section {name}"))
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -854,12 +958,11 @@ impl SectionReader {
     /// can be read from worker threads concurrently.
     pub fn read_compressed_at(&self, name: &str) -> Result<(Vec<u8>, usize)> {
         let index = self.entry_index(name)?;
-        let (_, offset, raw_len, comp_len) = self.directory[index].clone();
-        let skip = 1 + name.len() as u64 + 16;
+        let (_, _, raw_len, comp_len) = self.directory[index];
         let comp_len = usize::try_from(comp_len).context("compressed section is too large")?;
         let raw_len = usize::try_from(raw_len).context("raw section is too large")?;
         let mut comp = vec![0u8; comp_len];
-        self.read_exact_at(&mut comp, offset + skip)?;
+        self.read_exact_at(&mut comp, self.payloads[index])?;
         self.record_read(comp_len as u64);
         self.verify_compressed(index, name, &comp)?;
         Ok((comp, raw_len))
@@ -868,38 +971,23 @@ impl SectionReader {
     /// Read one section's zstd payload without decompressing — pair with `decompress` to spread
     /// decode work across threads. Returns (compressed bytes, raw length).
     pub fn read_compressed(&mut self, name: &str) -> Result<(Vec<u8>, usize)> {
-        use std::io::{Seek, SeekFrom};
-        let index = self.entry_index(name)?;
-        let (_, offset, raw_len, comp_len) = self.directory[index].clone();
-        let skip = 1 + name.len() as u64 + 16;
-        self.file.seek(SeekFrom::Start(offset + skip))?;
-        let comp_len = usize::try_from(comp_len).context("compressed section is too large")?;
-        let raw_len = usize::try_from(raw_len).context("raw section is too large")?;
-        let mut comp = vec![0u8; comp_len];
-        self.file.read_exact(&mut comp)?;
-        self.record_read(comp_len as u64);
-        self.verify_compressed(index, name, &comp)?;
-        Ok((comp, raw_len))
+        self.read_compressed_at(name)
     }
 
     /// Verify every compressed payload against the rooted v2 directory and decode it to validate
     /// its declared raw length. This is the explicit whole-content audit; ordinary reads verify
-    /// and decode only selected sections.
+    /// and decode only selected sections. Uncorrected barcodes are verified through their own reader.
     /// Returns the number of compressed payload bytes read.
     pub fn verify_all_payloads(&self) -> Result<u64> {
         if self.root.is_none() {
             bail!("archive v1 has no internal payload commitment");
         }
         let mut total = 0u64;
-        for (index, (name, offset, raw_len, comp_len)) in self.directory.iter().enumerate() {
-            let skip = 1 + name.len() as u64 + 16;
-            let position = offset
-                .checked_add(skip)
-                .context("verified payload offset overflow")?;
+        for (index, (name, _, raw_len, comp_len)) in self.directory.iter().enumerate() {
             let compressed_len = usize::try_from(*comp_len)
                 .context("verified compressed length exceeds usize")?;
             let mut compressed = vec![0u8; compressed_len];
-            self.read_exact_at(&mut compressed, position)?;
+            self.read_exact_at(&mut compressed, self.payloads[index])?;
             self.record_read(*comp_len);
             total = total
                 .checked_add(*comp_len)
@@ -1104,6 +1192,109 @@ mod tests {
 
     fn test_hex(digest: [u8; 32]) -> String {
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    const MAIN: [(&str, &[u8]); 2] = [("meta", b"{}"), ("c0", b"molecules")];
+    const REGION: [(&str, &[u8]); 2] = [("meta", b"{\"other\":1}"), ("c0", b"more molecules")];
+
+    fn write_parts(path: &Path) {
+        let mut writer = SectionWriter::create(path, 1).unwrap();
+        for (name, raw) in MAIN {
+            writer.section(name, raw).unwrap();
+        }
+        writer.begin_uncorrected().unwrap();
+        for (name, raw) in REGION {
+            writer.section(name, raw).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    /// Each part looks in every respect like a file of its own.
+    #[test]
+    fn parts_have_the_identities_of_separate_files() {
+        let both = test_path("parts-both");
+        write_parts(&both);
+        let file = SectionReader::open(&both).unwrap();
+        assert!(file.has_uncorrected());
+        let region = file.uncorrected().unwrap().unwrap();
+        assert!(!region.has_uncorrected() && region.uncorrected().unwrap().is_none());
+        assert_eq!(region.file_commitment(), None);
+        for (part, sections) in [(&file, MAIN), (&region, REGION)] {
+            let alone = test_path("parts-alone");
+            write_v2(&alone, &sections);
+            let expected = SectionReader::open(&alone).unwrap();
+            assert!(!expected.has_uncorrected());
+            assert_eq!(expected.file_commitment(), expected.content_commitment());
+            assert_eq!(part.content_commitment(), expected.content_commitment());
+            assert_ne!(part.content_commitment(), file.file_commitment());
+            assert_eq!(
+                part.encoded_content_identity().unwrap(),
+                expected.encoded_content_identity().unwrap()
+            );
+            assert_eq!(part.entries(), expected.entries());
+            assert_eq!(part.archive_bytes().unwrap(), std::fs::metadata(&alone).unwrap().len());
+            assert_eq!(part.verify_all_payloads().unwrap(), expected.verify_all_payloads().unwrap());
+            for (name, raw) in sections {
+                let (comp, len) = part.read_compressed_at(name).unwrap();
+                assert_eq!(decompress(&comp, len).unwrap(), raw);
+            }
+            assert!(!part.has("uncorrected/c0"));
+            std::fs::remove_file(alone).ok();
+        }
+        std::fs::remove_file(both).ok();
+    }
+
+    /// Damage to one part is noticed there, and leaves the other one readable.
+    #[test]
+    fn parts_are_verified_independently() {
+        let path = test_path("parts-damage");
+        write_parts(&path);
+        let good = std::fs::read(&path).unwrap();
+        let (_, _, layout) = test_v2_layout(&good);
+        for (section, main_is_damaged) in [(1, true), (3, false)] {
+            let mut bytes = good.clone();
+            bytes[layout[section].payload_end - 1] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            let file = SectionReader::open(&path).unwrap();
+            let region = file.uncorrected().unwrap().unwrap();
+            assert_eq!(file.verify_all_payloads().is_err(), main_is_damaged);
+            assert_eq!(region.verify_all_payloads().is_err(), !main_is_damaged);
+        }
+        // So it is with the headers in front of the payloads.
+        let mut bytes = good.clone();
+        bytes[layout[2].inline_start + 1] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let file = SectionReader::open(&path).unwrap();
+        file.verify_all_payloads().unwrap();
+        assert!(file.uncorrected().is_err());
+        // The directory lists both parts.
+        let mut bytes = good.clone();
+        bytes[layout[3].digest_start] ^= 1;
+        assert_open_rejected("parts-directory", &bytes);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn uncorrected_sections_come_last_and_not_alone() {
+        let path = test_path("parts-order");
+        let mut writer = SectionWriter::create(&path, 1).unwrap();
+        assert!(writer.begin_uncorrected().is_err());
+        assert!(writer.section("uncorrected/c0", b"").is_err());
+        writer.section("meta", b"{}").unwrap();
+        writer.begin_uncorrected().unwrap();
+        assert!(writer.begin_uncorrected().is_err());
+        writer.section("meta", b"{}").unwrap();
+        writer.prefix = "";
+        writer.section("late", b"").unwrap();
+        assert!(writer.finish().is_err());
+        assert!(SectionReader::open(&path).is_err());
+
+        let mut writer = SectionWriter::create(&path, 1).unwrap();
+        writer.prefix = UNCORRECTED_PREFIX;
+        writer.section("meta", b"{}").unwrap();
+        assert!(writer.finish().is_err());
+        assert!(SectionReader::open(&path).is_err());
+        std::fs::remove_file(path).ok();
     }
 
     fn write_v1(path: &Path, sections: &[(&str, &[u8])]) {

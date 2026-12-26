@@ -70,6 +70,8 @@ pub(crate) struct WriteOptions<'a> {
     pub(crate) alignment_provenance: Option<&'a AlignmentProvenanceManifest>,
     pub(crate) junction_catalogue_bytes: Option<&'a [u8]>,
     pub(crate) genome_reference_binding: Option<&'a GenomeReferenceBinding>,
+    /// The store holds the molecules whose barcode could not be corrected.
+    pub(crate) uncorrected: bool,
 }
 
 impl WriteOptions<'_> {
@@ -486,6 +488,9 @@ fn metadata(
     }
     if store.cell_names.is_some() {
         set("cell_barcode_encoding", json!("names"));
+    }
+    if options.uncorrected {
+        set("cell_barcodes", json!("uncorrected"));
     }
     match umis {
         UmiEvidence::Edges(edges) => {

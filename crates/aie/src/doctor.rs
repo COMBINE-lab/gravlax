@@ -7,6 +7,8 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use crate::archivecmd::{has_uncorrected_barcodes, open_part, LazyArchive};
+use evidence_io::alignment_provenance::ALIGNMENT_PROVENANCE_SECTION;
 use evidence_io::format::{SectionReader, MAGIC, SEEKABLE_VERSION, VERSION};
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -817,12 +819,12 @@ fn validate_chunk(
 
 fn validate_archive_semantics(
     path: &Path,
+    uncorrected: bool,
     meta: &Value,
     chunks: &[crate::archivecmd::ChunkInfo],
 ) -> Result<(u64, usize)> {
-    let reader = SectionReader::open(path)?;
+    let mut reader = open_part(path, uncorrected)?;
     let verified_bytes = reader.verify_all_payloads()?;
-    let mut reader = SectionReader::open(path)?;
     let dictionaries = crate::archivecmd::read_dicts(&mut reader)?;
     if let Some(umis) = &dictionaries.umi_hybrid {
         umis.sequence_order().context("umi.hybrid")?;
@@ -857,7 +859,7 @@ fn validate_archive_semantics(
     } else {
         None
     };
-    let mut archive = crate::archivecmd::LazyArchive::open(path)?;
+    let mut archive = LazyArchive::from_reader(open_part(path, uncorrected)?)?;
     let junctions = archive.junction_postings()?;
     let mut promised = vec![Vec::new(); chunks.len()];
     for junction in &junctions {
@@ -928,10 +930,34 @@ fn validate_archive_semantics(
 }
 
 fn inspect_archive(path: &Path, verify_content: bool) -> Result<Value> {
+    let mut found = inspect_part(path, false, verify_content)?;
+    let file = SectionReader::open(path)?;
+    if let Some(mut region) = file.uncorrected()? {
+        // The two parts describe the same alignments.
+        let mut file = file;
+        let bam = |reader: &mut SectionReader| -> Result<Value> {
+            let raw = reader.read(ALIGNMENT_PROVENANCE_SECTION)?;
+            let provenance: Value = serde_json::from_slice(&raw)?;
+            Ok(provenance["inputs"]["bam"].clone())
+        };
+        if bam(&mut file)? != bam(&mut region)? {
+            bail!("uncorrected barcodes come from another alignment file than the others");
+        }
+        if file.read("chroms")? != region.read("chroms")? {
+            bail!("uncorrected barcodes have other reference sequences than the others");
+        }
+        let region = inspect_part(path, true, verify_content);
+        found["uncorrected_barcodes"] = region.context("molecules with uncorrected barcodes")?;
+    }
+    Ok(found)
+}
+
+fn inspect_part(path: &Path, uncorrected: bool, verify_content: bool) -> Result<Value> {
     // Use the same open path as ordinary queries. A doctor pass therefore cannot bless an archive
     // whose layout, chromosome dictionary, or rANS tables the query layer itself rejects.
-    let archive_path = path.to_path_buf();
-    let mut archive = crate::archivecmd::LazyArchive::open(&archive_path)
+    let reader = open_part(path, uncorrected);
+    let mut archive = reader
+        .and_then(LazyArchive::from_reader)
         .context("opening archive through the production query reader")?;
     let version = archive.reader().archive_version();
     let sections = archive.reader().entries().len();
@@ -942,10 +968,13 @@ fn inspect_archive(path: &Path, verify_content: bool) -> Result<Value> {
     let names: BTreeSet<String> = archive.reader().names().map(str::to_owned).collect();
     let meta: Value = serde_json::from_slice(&archive.reader().read("meta")?)
         .context("archive metadata is not valid JSON")?;
+    if uncorrected && !has_uncorrected_barcodes(&meta) {
+        bail!("the region of uncorrected barcodes does not declare them");
+    }
     let chunks = validate_fast_archive_structure(&mut archive, &meta, &names)?;
     let molecules = meta_u64(&meta, "mols")?;
     let (verified_bytes, decoded_molecules) = if verify_content {
-        let (bytes, decoded) = validate_archive_semantics(path, &meta, &chunks)?;
+        let (bytes, decoded) = validate_archive_semantics(path, uncorrected, &meta, &chunks)?;
         (bytes, Some(decoded))
     } else {
         (0, None)

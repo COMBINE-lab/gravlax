@@ -154,6 +154,9 @@ enum Cmd {
     /// Atomically copy a legacy v1 archive into the authenticated v2 container without
     /// recompressing or changing any encoded section payload.
     SealArchive(archivecmd::SealArchiveArgs),
+    /// Write the molecules with corrected barcodes, those with uncorrected ones, or both to files of
+    /// their own, without recompressing them. This also removes one of the two.
+    SplitArchive(archivecmd::SplitArchiveArgs),
     /// Report an archive's native and scheme-independent encoded identities, optionally verifying
     /// every compressed payload.
     InspectArchive(archivecmd::InspectArchiveArgs),
@@ -444,6 +447,7 @@ fn main() -> Result<()> {
         Cmd::Extend(a) => extendcmd::run(a),
         Cmd::StampGenome(a) => archivecmd::run_stamp_genome(a),
         Cmd::SealArchive(a) => archivecmd::run_seal_archive(a),
+        Cmd::SplitArchive(a) => archivecmd::run_split_archive(a),
         Cmd::InspectArchive(a) => archivecmd::run_inspect_archive(a),
     }
 }

@@ -40,7 +40,9 @@ aie doctor sample.aie --verify-content
 ```
 
 This reads and verifies every compressed payload, decodes all molecules, and
-compares them with what the indexes of the archive say about them. A compiled
+compares them with what the indexes of the archive say about them. Molecules with
+[uncorrected barcodes](/gravlax/cli/ingest-archive/#uncorrected-barcodes) are
+checked in the same way, and must come from the same BAM. A compiled
 `.aic` annotation is fully decoded and structurally validated. Archives are
 recognized by their content too, so a file with another name is checked as well.
 

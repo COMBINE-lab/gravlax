@@ -262,18 +262,26 @@ pub fn derive_transcript_equivalence_classes(
             observed_digest
         );
     }
-    derive_transcript_equivalence_classes_with_annotation(archive, bound.annotation(), options)
+    derive_transcript_equivalence_classes_with_annotation(
+        archive,
+        false,
+        bound.annotation(),
+        options,
+    )
 }
 
-/// Typed entry point for callers that already hold the compiled annotation model.
+/// Typed entry point for callers that already hold the compiled annotation model. `uncorrected`
+/// selects the molecules with uncorrected barcodes instead of the others.
 pub fn derive_transcript_equivalence_classes_with_annotation(
     archive: &Path,
+    uncorrected: bool,
     annotation: &anno::Annotation,
     options: &TranscriptEquivalenceOptions,
 ) -> Result<TranscriptEquivalenceReport> {
     validate_transcript_identifiers(annotation)?;
     validate_options(annotation, options)?;
-    let replay = StreamingReplayArchive::open(archive).with_context(|| {
+    let reader = super::open_part(archive, uncorrected);
+    let replay = reader.and_then(StreamingReplayArchive::from_reader).with_context(|| {
         format!(
             "opening transcript-equivalence archive {}",
             archive.display()

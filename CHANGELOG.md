@@ -2,6 +2,23 @@
 
 This file records user-visible changes in each Gravlax release.
 
+## Unreleased
+
+### Uncorrected barcodes
+
+- `ingest-archive --keep-uncorrected` also keeps the molecules whose cell barcode
+  cannot be corrected to the whitelist, under the barcode as it was read. They
+  form a separate part of the same file, with checksums of its own, and add 4 to
+  10% to its size on six 10x libraries. The rest of the archive and its identity
+  are the same as without the option. Gravlax 0.3.0 opens such archives and sees
+  only the corrected molecules.
+- `replay-rows --uncorrected` and `query ARCHIVE --uncorrected` use these
+  molecules instead of the others.
+- `split-archive` writes either part to a file of its own, without recompressing
+  it. This also removes the uncorrected molecules again.
+- `inspect-archive` reports both parts, `doctor` checks both, and `stamp-genome`
+  stamps both.
+
 ## [0.3.0] - 2026-12-25
 
 `aie ingest-archive` writes a new molecule layout that is a quarter to a half

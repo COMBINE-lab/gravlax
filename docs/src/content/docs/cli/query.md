@@ -19,6 +19,14 @@ larger scans.
 aie query <ARCHIVE> <COMMAND> [OPTIONS] ...
 ```
 
+All commands query the molecules with corrected cell barcodes. Put
+`--uncorrected` before the command to query the others instead, in an archive
+made with [`ingest-archive --keep-uncorrected`](/gravlax/cli/ingest-archive/#uncorrected-barcodes):
+
+```sh
+aie query sample.aie --uncorrected junction chr1:155234452-155235327
+```
+
 ## Shared cell and group scopes
 
 `region`, `junction`, `junctions`, `jset`, `events`, `splice-graph`, `batch`, `cooccur`,

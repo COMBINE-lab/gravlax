@@ -22,7 +22,7 @@ use crate::archivecmd::transcriptec::{
     derive_transcript_equivalence_classes_with_annotation, TranscriptEquivalenceOptions,
     TranscriptEquivalenceReport,
 };
-use crate::archivecmd::{read_chunk_index, JunctionPosting, LazyArchive};
+use crate::archivecmd::{open_part, read_chunk_index, JunctionPosting, LazyArchive};
 use crate::barcodes::{Barcodes, CellKey, CellLookup};
 use crate::rows::{placement_from_parts_into, MolRec, PatAlt, SAME_SHAPE};
 use crate::shapes::ChunkRecords;
@@ -44,6 +44,10 @@ use std::path::{Path, PathBuf};
 #[derive(Parser)]
 pub struct Args {
     pub archive: PathBuf,
+    /// Query the molecules with uncorrected barcodes instead of the others, in an archive that was
+    /// made with `ingest-archive --keep-uncorrected`.
+    #[arg(long)]
+    pub uncorrected: bool,
     #[command(subcommand)]
     pub what: What,
 }
@@ -5879,6 +5883,7 @@ fn render_transcript_ec_output(
 #[allow(clippy::too_many_arguments)]
 fn run_transcript_ecs(
     archive: &Path,
+    uncorrected: bool,
     annotation_file: &Path,
     assembly: String,
     annotation_label: String,
@@ -5927,6 +5932,7 @@ fn run_transcript_ecs(
     // visible as an explicit no-compatible-transcript outcome.
     let report = derive_transcript_equivalence_classes_with_annotation(
         archive,
+        uncorrected,
         bound.annotation(),
         &options,
     )?;
@@ -6172,7 +6178,11 @@ fn uniform_group_scope_provenance(
 
 pub fn run(args: Args) -> Result<()> {
     validate_query_args(&args.what)?;
-    let Args { archive, what } = args;
+    let Args {
+        archive,
+        uncorrected,
+        what,
+    } = args;
     let what = match what {
         What::TranscriptEcs {
             annotation_file,
@@ -6192,6 +6202,7 @@ pub fn run(args: Args) -> Result<()> {
         } => {
             return run_transcript_ecs(
                 &archive,
+                uncorrected,
                 &annotation_file,
                 assembly,
                 annotation_label,
@@ -6211,7 +6222,7 @@ pub fn run(args: Args) -> Result<()> {
         other => other,
     };
     let t0 = std::time::Instant::now();
-    let mut la = LazyArchive::open(&archive)?;
+    let mut la = LazyArchive::from_reader(open_part(&archive, uncorrected)?)?;
     let chunks = read_chunk_index(la.reader())?;
     let chrom_names = la.chrom_names.clone();
     let chrom_id = |name: &str| -> Result<u32> {

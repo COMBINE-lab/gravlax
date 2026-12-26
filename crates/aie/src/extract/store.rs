@@ -108,6 +108,7 @@ pub(super) struct Partition {
     class_chroms: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub(super) struct Dictionaries {
     pub(super) chrom_names: Vec<String>,
     pub(super) chains: ChainDict,

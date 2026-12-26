@@ -23,6 +23,7 @@ use crate::rows::{
 use crate::umicodec::{HybridEncoder, HybridUmiStore, UmiEdgeScope};
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
+use evidence_io::format::SectionReader;
 use evidence_io::archive::Shape;
 use gravlax_output::{
     canonical_destination_key, publish_file_no_clobber, reported_output_path, DataType,
@@ -536,7 +537,7 @@ pub fn run_export(args: ExportArgs) -> Result<()> {
         })
         .transpose()?;
     let (mut x, archive_identity) = if args.report_format.is_some() {
-        let (x, identity) = read_archive_with_identity(&args.archive)?;
+        let (x, identity) = read_archive_with_identity(SectionReader::open(&args.archive)?)?;
         (x, Some(identity))
     } else {
         (read_archive(&args.archive)?, None)
