@@ -984,6 +984,9 @@ impl<'a> Cursor<'a> {
     pub fn position(&self) -> usize {
         self.pos
     }
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
     pub fn set_position(&mut self, pos: usize) {
         self.pos = pos;
     }

@@ -744,7 +744,7 @@ fn reduce_sample(
         for first in (chromosome_first..chromosome_last).step_by(CHUNK_BATCH) {
             let last = (first + CHUNK_BATCH).min(chromosome_last);
             let decoded: Vec<ChunkRecords> = {
-                let reader = archive.chunks(false)?;
+                let reader = archive.chunks(0..chunks.len(), false)?;
                 (first..last)
                     .into_par_iter()
                     .map(|index| reader.read(index, &chunks[index]))

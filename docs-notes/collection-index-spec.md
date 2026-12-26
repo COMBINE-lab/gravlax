@@ -99,9 +99,10 @@ Junction geometry in a source archive is represented by a shape identifier and a
 coordinate. Loading the complete shape dictionary for every donor is avoidable because the exact
 intron length is known from a point-junction or junction-set request.
 
-Archives in the current layout need no such routes and get none. Their chain dictionary names the
-introns of every alignment, is much smaller than a shape dictionary, and does not depend on where
-reads start.
+Archives in the current layout need no such routes and get none. Their dictionary of splice chains
+is sorted by position and stored in blocks, and `index.chains` in the archive tells which blocks a
+chunk depends on. A query therefore reads the few blocks around the junction instead of the whole
+dictionary.
 
 For each archive in the older layout, `--shape-routes` derives a sorted table keyed by exact intron span. A row contains
 the unique candidate pairs

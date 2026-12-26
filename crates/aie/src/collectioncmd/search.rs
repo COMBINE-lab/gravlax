@@ -1486,7 +1486,7 @@ fn archive_packed_hits(
     budget: &ExactMatchBudget,
     shift: u32,
 ) -> Result<Vec<ChunkHits>> {
-    let reader = archive.chunks(false)?;
+    let reader = archive.chunks(selected.iter().copied(), false)?;
     // Chunks are decoded in groups that share one growing hit buffer. An archive's hits live
     // until it has been merged, so accumulating them in a few dozen buffers instead of one per
     // chunk keeps the allocator's growth slack to a fraction of the archive.

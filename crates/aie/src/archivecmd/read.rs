@@ -15,15 +15,18 @@ use crate::velocity::{VelocityAccumulator, VelocityCounts};
 use anyhow::{bail, Context, Result};
 use evidence_io::barcode;
 use evidence_io::cell_class::{self, Bits, CellModel};
-use evidence_io::chain::{self, ChainDict};
-use evidence_io::chunk::{self, ChunkHead, Column, ColumnBits, Detail, Layout, Molecule, Starts};
+use evidence_io::chain::ChainDict;
+use evidence_io::chain_index::{ChainIndex, Stretch};
+use evidence_io::chunk::{
+    self, Chains, ChunkHead, Column, ColumnBits, Detail, Layout, Molecule, Starts,
+};
 use evidence_io::format::{decompress, Cursor, SectionReader};
 use evidence_io::pattern::PatternDict;
 use evidence_io::terminal_tail::{
     self, TerminalTailMetadata, TerminalTailRoute, TerminalTailSignal,
 };
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -74,14 +77,39 @@ pub enum Codec {
 pub struct Native {
     layout: Layout,
     cells: CellModel,
-    chains: Option<ChainDict>,
+    /// Read when the first splice chain is needed.
+    chain_index: Option<ChainIndex>,
+    /// Blocks of the splice chain dictionary read so far, unless all are in `chains`.
+    chain_blocks: BTreeMap<usize, ChainBlock>,
+    /// The part of the dictionary that consists of the blocks `joined`.
+    chains: ChainDict,
+    joined: BTreeSet<usize>,
     patterns: Option<PatternDict>,
 }
+
+struct ChainBlock {
+    chains: ChainDict,
+    /// Rows of the junctions that belong to the block, see [`for_each_posting`].
+    postings: Vec<u8>,
+}
+
+pub(super) const CHAIN_INDEX: &str = "index.chains";
+/// Whether a section is a block of the splice chain dictionary.
+pub(crate) fn is_chain_block(section: &str) -> bool {
+    let block = section.strip_prefix("chains.").unwrap_or("");
+    !block.is_empty() && block.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Chains that only occur in alternative placements.
+pub(super) const ALTERNATIVE_CHAINS: &str = "chains.alt";
 
 impl Codec {
     fn open(reader: &mut SectionReader, n_cells: u32) -> Result<Self> {
         if !is_native(reader) {
             return Ok(Self::V2(v2::Codec::open(reader)?));
+        }
+        if !reader.has(CHAIN_INDEX) {
+            bail!("archive has no {CHAIN_INDEX}: a development version wrote it; ingest it again");
         }
         let raw = reader.read("models")?;
         let mut c = Cursor::new(&raw);
@@ -93,49 +121,200 @@ impl Codec {
         Ok(Self::V3(Box::new(Native {
             layout,
             cells,
-            chains: None,
+            chain_index: None,
+            chain_blocks: BTreeMap::new(),
+            chains: ChainDict::default(),
+            joined: BTreeSet::new(),
             patterns: None,
         })))
-    }
-
-    /// Load what decoding records requires. Alternatives of multimapped reads need a dictionary
-    /// that is often larger than the chunks a query touches, so they are optional.
-    fn load(&mut self, reader: &mut SectionReader, alternatives: bool) -> Result<()> {
-        match self {
-            Self::V2(codec) => codec.load(reader, alternatives),
-            Self::V3(native) => {
-                native.load_chains(reader)?;
-                if alternatives && native.patterns.is_none() {
-                    native.patterns = Some(PatternDict::read(&reader.read("patterns")?)?);
-                }
-                Ok(())
-            }
-        }
     }
 }
 
 impl Native {
-    fn load_chains(&mut self, reader: &mut SectionReader) -> Result<&ChainDict> {
-        if self.chains.is_none() {
-            self.chains = Some(ChainDict::read(&reader.read("chains")?)?);
+    fn chain_index(&mut self, reader: &SectionReader) -> Result<&ChainIndex> {
+        if self.chain_index.is_none() {
+            self.chain_index = Some(ChainIndex::read(&read_raw(reader, CHAIN_INDEX)?)?);
         }
-        Ok(self.chains.as_ref().expect("just loaded"))
+        Ok(self.chain_index.as_ref().expect("just loaded"))
     }
+
+    /// Read those of the given blocks that have not been read yet.
+    fn load_blocks(&mut self, reader: &SectionReader, blocks: &BTreeSet<usize>) -> Result<()> {
+        self.chain_index(reader)?;
+        let index = self.chain_index.as_ref().expect("just loaded");
+        let read = blocks
+            .iter()
+            .filter(|block| !self.chain_blocks.contains_key(block))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|&block| Ok((block, ChainBlock::read(reader, index, block)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.chain_blocks.extend(read);
+        Ok(())
+    }
+
+    /// Load the splice chains that the given chunks depend on.
+    fn load_chains(
+        &mut self,
+        reader: &SectionReader,
+        chunks: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        let index = self.chain_index(reader)?;
+        let mut needed = BTreeSet::new();
+        for chunk in chunks {
+            needed.extend(index.blocks_of_chunk(chunk)?);
+        }
+        self.join_blocks(reader, needed)
+    }
+
+    /// Load the alternatives of multimapped reads. They may name any splice chain.
+    fn load_alternatives(&mut self, reader: &SectionReader) -> Result<()> {
+        if self.patterns.is_none() {
+            let blocks = 0..self.chain_index(reader)?.blocks();
+            self.join_blocks(reader, blocks.collect())?;
+            let alternatives = ChainDict::read(&read_raw(reader, ALTERNATIVE_CHAINS)?)?;
+            self.chains.append(&alternatives)?;
+            self.patterns = Some(PatternDict::read(&read_raw(reader, "patterns")?)?);
+        }
+        Ok(())
+    }
+
+    fn join_blocks(&mut self, reader: &SectionReader, mut needed: BTreeSet<usize>) -> Result<()> {
+        let all = self.chain_index(reader)?.blocks();
+        if needed.is_subset(&self.joined) {
+            return Ok(());
+        }
+        needed.append(&mut self.joined);
+        self.load_blocks(reader, &needed)?;
+        self.chains = ChainDict::default();
+        for block in &needed {
+            self.chains.append(&self.chain_blocks[block].chains)?;
+        }
+        self.joined = needed;
+        if self.joined.len() == all {
+            self.chain_blocks.clear();
+        }
+        Ok(())
+    }
+
+    /// Splice chains for decoding one chunk.
+    fn chains(&self, chunk: usize) -> Result<Chains<'_>> {
+        let index = self
+            .chain_index
+            .as_ref()
+            .context("splice chains are not loaded")?;
+        if !index
+            .blocks_of_chunk(chunk)?
+            .all(|block| self.joined.contains(&block))
+        {
+            bail!("splice chains of chunk {chunk} are not loaded");
+        }
+        Ok(Chains {
+            dict: &self.chains,
+            reach: index.stretch(chunk)?.len,
+        })
+    }
+
+    /// Junctions of some consecutive blocks with their support and chunks, in coordinate order.
+    fn junction_postings(
+        &mut self,
+        reader: &SectionReader,
+        blocks: Range<usize>,
+    ) -> Result<Vec<JunctionPosting>> {
+        let index = self.chain_index(reader)?;
+        let sources = blocks
+            .clone()
+            .flat_map(|block| index.sources(block))
+            .collect();
+        self.load_blocks(reader, &sources)?;
+        let index = self.chain_index.as_ref().expect("just loaded");
+        let rows = blocks
+            .into_par_iter()
+            .map(|block| {
+                let sources = index.sources(block).map(|b| &self.chain_blocks[&b].chains);
+                let junctions = index.junctions(block, sources);
+                let raw = &self.chain_blocks[&block].postings;
+                let mut out = Vec::with_capacity(junctions.len());
+                for_each_posting(
+                    raw,
+                    junctions.len(),
+                    true,
+                    |row, supporting_children, posts| {
+                        if posts
+                            .last()
+                            .is_some_and(|&post| post as usize >= index.chunks())
+                        {
+                            bail!("junction postings name a missing chunk");
+                        }
+                        let (chrom, donor, acceptor) = junctions[row];
+                        out.push(JunctionPosting {
+                            chrom,
+                            donor,
+                            acceptor,
+                            supporting_children,
+                            posts: posts.to_vec(),
+                        });
+                        Ok(())
+                    },
+                )?;
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+}
+
+impl ChainBlock {
+    fn read(reader: &SectionReader, index: &ChainIndex, block: usize) -> Result<Self> {
+        let raw = read_raw(reader, &format!("chains.{block}"))?;
+        let mut c = Cursor::new(&raw);
+        let chains = ChainDict::read_from(&mut c)?;
+        index.check(block, &chains)?;
+        Ok(Self {
+            chains,
+            postings: raw[c.position()..].to_vec(),
+        })
+    }
+}
+
+fn read_raw(reader: &SectionReader, section: &str) -> Result<Vec<u8>> {
+    let (bytes, raw_len) = reader.read_compressed_at(section)?;
+    decompress(&bytes, raw_len)
 }
 
 fn is_native(reader: &SectionReader) -> bool {
     reader.has("models")
 }
 
+/// The whole splice chain dictionary with its index.
+fn read_chains(reader: &SectionReader) -> Result<(ChainDict, ChainIndex)> {
+    let index = ChainIndex::read(&read_raw(reader, CHAIN_INDEX)?)?;
+    let (blocks, alternatives) = rayon::join(
+        || {
+            let blocks = (0..index.blocks()).into_par_iter();
+            let read = |block| Ok(ChainBlock::read(reader, &index, block)?.chains);
+            blocks.map(read).collect::<Result<Vec<_>>>()
+        },
+        || ChainDict::read(&read_raw(reader, ALTERNATIVE_CHAINS)?),
+    );
+    let mut chains = ChainDict::default();
+    for block in &blocks? {
+        chains.append(block)?;
+    }
+    chains.append(&alternatives?)?;
+    if chains.primary_len() != index.chains() {
+        bail!("{ALTERNATIVE_CHAINS} lists chains that records use");
+    }
+    Ok((chains, index))
+}
+
 /// Both dictionaries of the native layout.
-fn read_native_dictionaries(reader: &SectionReader) -> Result<(ChainDict, PatternDict)> {
-    let raw = |section: &str| {
-        let (bytes, raw_len) = reader.read_compressed_at(section)?;
-        decompress(&bytes, raw_len)
-    };
+fn read_native_dictionaries(
+    reader: &SectionReader,
+) -> Result<((ChainDict, ChainIndex), PatternDict)> {
     let (chains, patterns) = rayon::join(
-        || ChainDict::read(&raw("chains")?),
-        || PatternDict::read(&raw("patterns")?),
+        || read_chains(reader),
+        || PatternDict::read(&read_raw(reader, "patterns")?),
     );
     Ok((chains?, patterns?))
 }
@@ -346,10 +525,7 @@ impl ChunkReader<'_> {
                 })
             }
             Codec::V3(native) => {
-                let chains = native
-                    .chains
-                    .as_ref()
-                    .context("splice chains are not loaded")?;
+                let chains = native.chains(index)?;
                 let patterns = if self.alternatives {
                     Some(
                         native
@@ -360,8 +536,8 @@ impl ChunkReader<'_> {
                 } else {
                     None
                 };
-                let mut out = Expander::new(info.chrom, info.n_mols, chains, patterns);
-                self.decode(native, &raw, info, Detail::Full, |m| out.push(m))?;
+                let mut out = Expander::new(info.chrom, info.n_mols, chains.dict, patterns);
+                self.decode(native, &raw, info, chains, Detail::Full, |m| out.push(m))?;
                 Ok(out.finish())
             }
         }
@@ -373,7 +549,9 @@ impl ChunkReader<'_> {
             Codec::V2(codec) => v2::decode_chunk_identities(&raw, info, &codec.tables),
             Codec::V3(native) => {
                 let mut out = Vec::with_capacity(info.n_mols as usize);
-                self.decode(native, &raw, info, Detail::Identity, |m| {
+                // Identities do not depend on splice chains.
+                let chains = Chains::all(&native.chains);
+                self.decode(native, &raw, info, chains, Detail::Identity, |m| {
                     out.push(MoleculeIdentity {
                         class: m.class,
                         anchor: m.anchor,
@@ -388,18 +566,34 @@ impl ChunkReader<'_> {
 
     /// Bits that each column takes in one chunk.
     pub fn column_bits(&self, index: usize, info: &ChunkInfo) -> Result<ColumnBits> {
+        self.examine(index, info, chunk::column_bits)
+    }
+
+    /// The splice chains that decoding a chunk really depends on.
+    fn stretch(&self, index: usize, info: &ChunkInfo) -> Result<Stretch> {
+        self.examine(index, info, chunk::stretch)
+    }
+
+    fn examine<T>(
+        &self,
+        index: usize,
+        info: &ChunkInfo,
+        with: impl Fn(&[u8], &ChunkHead, &Layout, Chains<'_>, Starts<'_>) -> Result<T>,
+    ) -> Result<T> {
         let (Codec::V3(native), Classes::Loaded { starts, .. }) = (self.codec, self.classes) else {
-            bail!("only fully loaded archives of the current layout have column sizes");
+            bail!("only fully loaded archives of the current layout can be examined");
         };
         let raw = self.raw(index)?;
         let first = info.class_base as usize;
         let introduced = first..first + chunk::introduced(&raw)? as usize;
         let starts = Starts::new(starts, introduced)?;
-        let chains = native
-            .chains
-            .as_ref()
-            .context("splice chains are not loaded")?;
-        chunk::column_bits(&raw, &info.head(), &native.layout, chains, starts)
+        with(
+            &raw,
+            &info.head(),
+            &native.layout,
+            native.chains(index)?,
+            starts,
+        )
     }
 
     fn decode(
@@ -407,14 +601,11 @@ impl ChunkReader<'_> {
         native: &Native,
         raw: &[u8],
         info: &ChunkInfo,
+        chains: Chains<'_>,
         detail: Detail,
         mut visit: impl FnMut(&mut Molecule) -> Result<()>,
     ) -> Result<()> {
         let head = info.head();
-        let chains = native
-            .chains
-            .as_ref()
-            .context("splice chains are not loaded")?;
         let first = info.class_base as usize;
         let introduced = first..first + chunk::introduced(raw)? as usize;
         match self.classes {
@@ -546,18 +737,28 @@ pub struct JunctionPosting {
     pub posts: Vec<u32>,
 }
 
-/// Visit the rows of `index.jpost`: row number, support and ascending chunk indices.
+/// Visit the rows of junction postings: row number, support and ascending chunk indices.
+/// `relative` rows store their first chunk as the signed difference from that of the row before.
 fn for_each_posting(
     raw: &[u8],
     rows: usize,
+    relative: bool,
     mut visit: impl FnMut(usize, u64, &[u32]) -> Result<()>,
 ) -> Result<()> {
     let mut c = Cursor::new(raw);
     let mut posts: Vec<u32> = Vec::new();
+    let mut first = 0i64;
     for row in 0..rows {
         let support = c.varint().context("junction postings end early")?;
         posts.clear();
         for i in 0..c.varint()? {
+            if i == 0 && relative {
+                first = first
+                    .checked_add(c.svarint()?)
+                    .context("junction posting overflow")?;
+                posts.push(u32::try_from(first).context("junction posting exceeds u32")?);
+                continue;
+            }
             let delta = u32::try_from(c.varint()?).context("junction posting exceeds u32")?;
             if i > 0 && delta == 0 {
                 bail!("junction postings are not strictly chunk-sorted");
@@ -635,7 +836,7 @@ impl Dicts {
                 counts.push(("patterns", codec.patterns().len()));
             }
             Codec::V3(native) => {
-                counts.push(("chains", native.chains.as_ref().map_or(0, ChainDict::len)));
+                counts.push(("chains", native.chains.len()));
                 counts.push((
                     "patterns",
                     native.patterns.as_ref().map_or(0, PatternDict::len),
@@ -685,10 +886,13 @@ pub fn read_dicts(r: &mut SectionReader) -> Result<Dicts> {
     let (dictionaries, classes) = rayon::join(dictionaries, classes);
     let (dictionaries, (cell_of_class, starts, umi_hybrid)) = (dictionaries?, classes?);
     match (&mut codec, dictionaries) {
-        (Codec::V3(native), Some((chains, patterns))) => {
-            (native.chains, native.patterns) = (Some(chains), Some(patterns));
+        (Codec::V3(native), Some(((chains, index), patterns))) => {
+            native.joined = (0..index.blocks()).collect();
+            (native.chains, native.chain_index) = (chains, Some(index));
+            native.patterns = Some(patterns);
         }
-        (codec, _) => codec.load(r, true)?,
+        (Codec::V2(codec), _) => codec.load(r, true)?,
+        (Codec::V3(_), None) => unreachable!("native archives have native dictionaries"),
     }
     Ok(Dicts {
         cells,
@@ -719,6 +923,8 @@ pub struct LazyArchive {
     codec: Codec,
     classes: ClassBlocks,
     cells: Option<Barcodes>,
+    /// Chromosome of every chunk, read when postings are first checked.
+    chunk_chroms: Option<Vec<u32>>,
     /// `None` means the extraction rule was not run and callers must report unavailable, never
     /// biological zero. An empty, present capability is represented by zero metadata counts.
     terminal_tail: Option<TerminalTailMetadata>,
@@ -761,6 +967,7 @@ impl LazyArchive {
             codec,
             meta,
             cells: None,
+            chunk_chroms: None,
             terminal_tail,
             terminal_tail_routes: None,
         })
@@ -920,15 +1127,29 @@ impl LazyArchive {
         Ok(self.access_index.as_ref())
     }
 
-    /// Prepare to decode chunks, with the alternatives of multimapped reads if asked for.
-    pub fn chunks(&mut self, alternatives: bool) -> Result<ChunkReader<'_>> {
-        self.codec.load(&mut self.r, alternatives)?;
-        Ok(ChunkReader {
+    /// Prepare to decode the given chunks, for which as much of the splice chain dictionary is read
+    /// as they depend on. The alternatives of multimapped reads need dictionaries that are often
+    /// larger than the chunks a query touches, so they come only if asked for.
+    pub fn chunks(
+        &mut self,
+        chunks: impl IntoIterator<Item = usize>,
+        alternatives: bool,
+    ) -> Result<ChunkReader<'_>> {
+        match &mut self.codec {
+            Codec::V2(codec) => codec.load(&mut self.r, alternatives)?,
+            Codec::V3(native) if alternatives => native.load_alternatives(&self.r)?,
+            Codec::V3(native) => native.load_chains(&self.r, chunks)?,
+        }
+        Ok(self.chunk_reader(alternatives))
+    }
+
+    fn chunk_reader(&self, alternatives: bool) -> ChunkReader<'_> {
+        ChunkReader {
             reader: &self.r,
             codec: &self.codec,
             classes: Classes::Lazy(&self.classes),
             alternatives,
-        })
+        }
     }
 
     /// Decode the selected chunks in parallel and pass them to `each` in the given order. A fixed
@@ -940,6 +1161,7 @@ impl LazyArchive {
         mut each: impl FnMut(&mut Self, usize, ChunkRecords) -> Result<()>,
     ) -> Result<()> {
         const MAX_MOLECULES: u64 = 2_000_000;
+        self.chunks(selected.iter().copied(), false)?;
         while !selected.is_empty() {
             let mut molecules = 0;
             let fitting = selected.iter().take_while(|&&index| {
@@ -948,7 +1170,7 @@ impl LazyArchive {
             });
             let (batch, rest) = selected.split_at(fitting.count().max(1));
             selected = rest;
-            let reader = self.chunks(false)?;
+            let reader = self.chunk_reader(false);
             let decoded: Vec<ChunkRecords> = batch
                 .par_iter()
                 .with_max_len(1)
@@ -963,18 +1185,7 @@ impl LazyArchive {
 
     /// Class, anchor and strand of a chunk's records, without their alignments.
     pub fn identities(&mut self, index: usize, info: &ChunkInfo) -> Result<Vec<MoleculeIdentity>> {
-        if let Codec::V3(native) = &mut self.codec {
-            native.load_chains(&mut self.r)?;
-        }
-        let classes = Classes::Lazy(&self.classes);
-        let (reader, codec) = (&self.r, &self.codec);
-        ChunkReader {
-            reader,
-            codec,
-            classes,
-            alternatives: false,
-        }
-        .identities(index, info)
+        self.chunk_reader(false).identities(index, info)
     }
 
     /// Prepare to decode an older archive without its shape dictionary, for callers that hold a
@@ -983,72 +1194,142 @@ impl LazyArchive {
         if !matches!(self.codec, Codec::V2(_)) {
             bail!("shape routes apply to the older archive layout only");
         }
-        Ok(ChunkReader {
-            reader: &self.r,
-            codec: &self.codec,
-            classes: Classes::Lazy(&self.classes),
-            alternatives: false,
-        })
+        Ok(self.chunk_reader(false))
     }
 
-    /// Every splice junction of the archive's anchors as `(chromosome, donor, acceptor)`, in
-    /// coordinate order. Its position in this list is its row in `index.jpost`.
-    pub fn junctions(&mut self) -> Result<Vec<(u32, u32, u32)>> {
-        match &mut self.codec {
-            Codec::V2(_) => v2::decode_junctions(&self.r.read("index.junctions")?),
-            Codec::V3(native) => Ok(chain::sites(native.load_chains(&mut self.r)?)),
-        }
-    }
-
-    /// Every splice junction of the archive's anchors with the chunks that contain it.
+    /// Every splice junction of the archive's anchors with the chunks that contain it, in
+    /// coordinate order.
     pub fn junction_postings(&mut self) -> Result<Vec<JunctionPosting>> {
-        let chunks = read_chunk_index(&mut self.r)?;
-        let junctions = self.junctions()?;
-        let raw = self.r.read("index.jpost")?;
-        let mut out = Vec::with_capacity(junctions.len());
-        for_each_posting(&raw, junctions.len(), |row, supporting_children, posts| {
-            let (chrom, donor, acceptor) = junctions[row];
-            for &post in posts {
-                match chunks.get(post as usize) {
+        let rows = match &mut self.codec {
+            Codec::V2(_) => {
+                let junctions = v2::decode_junctions(&self.r.read("index.junctions")?)?;
+                let raw = self.r.read("index.jpost")?;
+                let mut out = Vec::with_capacity(junctions.len());
+                for_each_posting(
+                    &raw,
+                    junctions.len(),
+                    false,
+                    |row, supporting_children, posts| {
+                        let (chrom, donor, acceptor) = junctions[row];
+                        out.push(JunctionPosting {
+                            chrom,
+                            donor,
+                            acceptor,
+                            supporting_children,
+                            posts: posts.to_vec(),
+                        });
+                        Ok(())
+                    },
+                )?;
+                out
+            }
+            Codec::V3(native) => {
+                let blocks = 0..native.chain_index(&self.r)?.blocks();
+                native.junction_postings(&self.r, blocks)?
+            }
+        };
+        self.check_postings(&rows)?;
+        Ok(rows)
+    }
+
+    /// Junctions with a donor in the given range, in coordinate order. Only the part of the splice
+    /// chain dictionary around the range is read.
+    pub fn junction_postings_at(
+        &mut self,
+        chrom: u32,
+        donors: Range<u32>,
+    ) -> Result<Vec<JunctionPosting>> {
+        let mut rows = match &mut self.codec {
+            Codec::V2(_) => self.junction_postings()?,
+            Codec::V3(native) => {
+                let blocks = native
+                    .chain_index(&self.r)?
+                    .blocks_of_donors(chrom, donors.clone());
+                native.junction_postings(&self.r, blocks)?
+            }
+        };
+        rows.retain(|row| row.chrom == chrom && donors.contains(&row.donor));
+        self.check_postings(&rows)?;
+        Ok(rows)
+    }
+
+    /// Those of the given junctions `(chromosome, donor, acceptor)` that the archive has, in
+    /// coordinate order and without duplicates.
+    pub fn junction_postings_of(
+        &mut self,
+        junctions: impl IntoIterator<Item = (u32, u32, u32)>,
+    ) -> Result<Vec<JunctionPosting>> {
+        let wanted: BTreeSet<_> = junctions.into_iter().collect();
+        let mut rows = match &mut self.codec {
+            Codec::V2(_) => self.junction_postings()?,
+            Codec::V3(native) => {
+                let index = native.chain_index(&self.r)?;
+                let blocks: BTreeSet<usize> = wanted
+                    .iter()
+                    .flat_map(|&(chrom, donor, _)| {
+                        index.blocks_of_donors(chrom, donor..donor.saturating_add(1))
+                    })
+                    .collect();
+                let mut rows = Vec::new();
+                for block in blocks {
+                    rows.extend(native.junction_postings(&self.r, block..block + 1)?);
+                }
+                rows
+            }
+        };
+        rows.retain(|row| wanted.contains(&(row.chrom, row.donor, row.acceptor)));
+        self.check_postings(&rows)?;
+        Ok(rows)
+    }
+
+    /// Fail if a posting names a chunk that is missing or of another chromosome.
+    fn check_postings(&mut self, rows: &[JunctionPosting]) -> Result<()> {
+        if self.chunk_chroms.is_none() {
+            let chunks = read_chunk_index(&mut self.r)?;
+            self.chunk_chroms = Some(chunks.iter().map(|chunk| chunk.chrom).collect());
+        }
+        let chunk_chroms = self.chunk_chroms.as_ref().expect("just loaded");
+        for row in rows {
+            for &post in &row.posts {
+                match chunk_chroms.get(post as usize) {
                     None => bail!("junction posting references missing chunk {post}"),
-                    Some(chunk) if chunk.chrom != chrom => bail!(
-                        "junction posting references chromosome {} chunk for chromosome {chrom} junction",
-                        chunk.chrom
+                    Some(&chrom) if chrom != row.chrom => bail!(
+                        "junction posting references chromosome {chrom} chunk for chromosome {} junction",
+                        row.chrom
                     ),
                     Some(_) => {}
                 }
             }
-            let posts = posts.to_vec();
-            out.push(JunctionPosting {
-                chrom,
-                donor,
-                acceptor,
-                supporting_children,
-                posts,
-            });
-            Ok(())
-        })?;
-        Ok(out)
+        }
+        Ok(())
     }
 
-    /// Support and chunks of one junction, if the archive has it.
-    pub fn junction_posting(
-        &mut self,
-        junction: (u32, u32, u32),
-    ) -> Result<Option<(u64, Vec<u32>)>> {
-        let junctions = self.junctions()?;
-        let Ok(wanted) = junctions.binary_search(&junction) else {
-            return Ok(None);
+    /// Number of blocks of the splice chain dictionary; none in the older layout.
+    pub(crate) fn chain_blocks(&mut self) -> Result<usize> {
+        Ok(match &mut self.codec {
+            Codec::V2(_) => 0,
+            Codec::V3(native) => native.chain_index(&self.r)?.blocks(),
+        })
+    }
+
+    /// Fail unless the index of splice chains is what the records of the archive call for.
+    /// `dicts` are the archive's.
+    pub(crate) fn check_chain_index(&self, dicts: &Dicts, chunks: &[ChunkInfo]) -> Result<()> {
+        let Codec::V3(native) = &dicts.codec else {
+            return Ok(());
         };
-        let raw = self.r.read("index.jpost")?;
-        let mut found = None;
-        for_each_posting(&raw, junctions.len(), |row, support, posts| {
-            if row == wanted {
-                found = Some((support, posts.to_vec()));
-            }
-            Ok(())
-        })?;
-        Ok(found)
+        let reader = dicts.chunks(&self.r);
+        let stretches = chunks
+            .par_iter()
+            .enumerate()
+            .with_max_len(1)
+            .map(|(index, info)| reader.stretch(index, info))
+            .collect::<Result<Vec<_>>>()?;
+        let expected = ChainIndex::new(&native.chains, stretches);
+        if native.chain_index.as_ref() != Some(&expected) {
+            bail!("{CHAIN_INDEX} disagrees with the splice chains that records use");
+        }
+        Ok(())
     }
 
     /// Number of cells, without loading the barcode dictionary if the archive allows it.
@@ -1337,14 +1618,16 @@ mod tests {
             values.iter().for_each(|&value| put_varint(&mut raw, value));
             raw
         };
-        let parse = |raw: &[u8], rows: usize| -> Result<Vec<(usize, u64, Vec<u32>)>> {
+        type Rows = Vec<(usize, u64, Vec<u32>)>;
+        let parse_as = |raw: &[u8], rows: usize, relative| -> Result<Rows> {
             let mut out = Vec::new();
-            for_each_posting(raw, rows, |row, support, posts| {
+            for_each_posting(raw, rows, relative, |row, support, posts| {
                 out.push((row, support, posts.to_vec()));
                 Ok(())
             })?;
             Ok(out)
         };
+        let parse = |raw: &[u8], rows| parse_as(raw, rows, false);
         // Support, number of chunks, then chunk distances.
         let raw = encode(&[4, 2, 1, 2, 8, 1, 2, 3, 0]);
         let expected = vec![(0, 4, vec![1, 3]), (1, 8, vec![2]), (2, 3, vec![])];
@@ -1352,5 +1635,11 @@ mod tests {
         assert!(parse(&raw, 2).is_err());
         assert!(parse(&raw, 4).is_err());
         assert!(parse(&encode(&[4, 2, 1, 0]), 1).is_err());
+
+        // Zigzag differences between the first chunks: +3, -1, -3.
+        let raw = encode(&[4, 2, 6, 2, 8, 1, 1]);
+        let expected = vec![(0, 4, vec![3, 5]), (1, 8, vec![2])];
+        assert_eq!(parse_as(&raw, 2, true).unwrap(), expected);
+        assert!(parse_as(&encode(&[4, 1, 6, 8, 1, 7]), 2, true).is_err());
     }
 }

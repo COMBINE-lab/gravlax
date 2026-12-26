@@ -29,8 +29,8 @@ build checks also detect duplicate resolved paths and inodes. Historical filesys
 identities are not used to reject sources or deduplicate collection layers.
 `--shape-routes` derives source-root-bound exact intron-span
 routes without reading molecule chunks. It only affects archives written by
-Gravlax 0.2.3 and earlier; the dictionary of newer archives is small enough to
-be used directly.
+Gravlax 0.2.3 and earlier. Newer archives index their splice chains by position
+themselves, so queries read only the part around a junction.
 
 An incremental build adds an immutable layer:
 

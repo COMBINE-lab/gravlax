@@ -56,9 +56,9 @@ without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
   | Library | Gravlax 0.2.3 | Now |
   |---|---|---|
   | 10x 3' PBMC 1k (66.6M reads) | 111.1 MB | 76.7 MB |
-  | 10x 3' PBMC 5k (383.9M) | 544.0 MB | 385.5 MB |
-  | 10x 3' glioblastoma (250.7M) | 439.7 MB | 310.9 MB |
-  | 10x 3' brain nuclei (263.4M) | 595.2 MB | 441.8 MB |
+  | 10x 3' PBMC 5k (383.9M) | 544.0 MB | 385.7 MB |
+  | 10x 3' glioblastoma (250.7M) | 439.7 MB | 311.1 MB |
+  | 10x 3' brain nuclei (263.4M) | 595.2 MB | 442.1 MB |
 
 - `--umi-codec cell-hybrid` is the default. It keeps, for every cell, either its
   pairs of neighbouring UMIs or the UMIs themselves, whichever is smaller.
@@ -75,9 +75,9 @@ without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
   evens out the work of threads. `--compression-tuning` is accepted and ignored.
 - Decoding takes more computation than before. Gene replay needs about half more
   CPU time than from an older archive, for example 8.5 instead of 5.8 s for PBMC
-  1k. That is about as much as Gravlax 0.2.3 needed. Region queries of PBMC 5k
-  take 0.07 to 0.18 s with four threads instead of 0.04 to 0.13 s, and `gq`
-  queries that scan a whole archive on one thread take 1.5 to 1.6 times as long.
+  1k. That is about as much as Gravlax 0.2.3 needed. Region queries take about as
+  long as before, and `gq` queries that scan a whole archive on one thread take
+  1.5 to 1.6 times as long.
   With `--parallel-decode`, such scans take about as long as they did before.
 
 ### Ingest and replay
@@ -105,8 +105,10 @@ without migration. Gravlax 0.2.3 and earlier refuse to open the new archives.
 
 ### Queries
 
-- Junction and event queries are 1.5 to 2 times as fast on new archives, because
-  they no longer load a dictionary of whole footprints.
+- Junction and event queries are 2 to 6 times as fast on new archives. These
+  store splice chains in blocks ordered by position, with an index of the blocks
+  that every junction and chunk depends on, instead of one dictionary of whole
+  footprints. A junction query of a 298 MB archive reads 0.9 MB.
 - `query discover`, `query apa-test`, and `extend` decode several chunks at once.
   With 24 threads on PBMC 5k, `discover` takes 3.3 s instead of 15.7 s, and
   `extend` 15 s instead of 18 s.

@@ -1300,7 +1300,8 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
         .count();
     let n_junctions = specs.len() - n_regions;
     let metadata = if n_junctions > 0 {
-        la.junction_postings()?
+        let junctions = specs.iter().filter(|query| query.kind == BatchKind::Junction);
+        la.junction_postings_of(junctions.map(|query| (query.chrom_id, query.start, query.end)))?
     } else {
         Vec::new()
     };
@@ -1356,7 +1357,7 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
         scoped_region_molecules: Vec<(usize, u32)>,
     }
     let chunk_hits: Vec<ChunkBatchHits> = {
-        let reader = la.chunks(false)?;
+        let reader = la.chunks(selected.iter().copied(), false)?;
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<ChunkBatchHits> {
@@ -2118,7 +2119,7 @@ fn junction_counts_many(
     }
 
     let hits: Vec<Vec<(usize, u32)>> = {
-        let reader = la.chunks(false)?;
+        let reader = la.chunks(posts.iter().map(|&post| post as usize), false)?;
         posts
             .par_iter()
             .map(|post| {
@@ -2222,16 +2223,13 @@ impl JunctionSetCounts {
     }
 }
 
+/// `postings_of` looks up junctions `(chromosome, donor, acceptor)` in the archive.
 fn prepare_junction_set(
     includes: &[String],
     excludes: &[String],
     chrom_names: &[String],
-    metadata: &[JunctionPosting],
+    postings_of: impl FnOnce(Vec<(u32, u32, u32)>) -> Result<Vec<JunctionPosting>>,
 ) -> Result<Vec<JunctionSetRequest>> {
-    let metadata_of: FxHashMap<(u32, u32, u32), &JunctionPosting> = metadata
-        .iter()
-        .map(|row| ((row.chrom, row.donor, row.acceptor), row))
-        .collect();
     let mut seen = FxHashMap::default();
     let mut requests = Vec::new();
     for (side_name, side, loci) in [("include", 1u8, includes), ("exclude", 2u8, excludes)] {
@@ -2257,9 +2255,17 @@ fn prepare_junction_set(
                 donor,
                 acceptor,
                 side,
-                metadata: metadata_of.get(&key).map(|row| (*row).clone()),
+                metadata: None,
             });
         }
+    }
+    let mut metadata_of: FxHashMap<_, _> = postings_of(seen.into_keys().collect())?
+        .into_iter()
+        .map(|row| ((row.chrom, row.donor, row.acceptor), row))
+        .collect();
+    for request in &mut requests {
+        let key = (request.chrom_id, request.donor, request.acceptor);
+        request.metadata = metadata_of.remove(&key);
     }
     Ok(requests)
 }
@@ -2299,7 +2305,7 @@ fn junction_set_class_masks(
         .collect();
 
     let hits: Vec<Vec<(u32, u8)>> = {
-        let reader = la.chunks(false)?;
+        let reader = la.chunks(selected.iter().copied(), false)?;
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<(u32, u8)>> {
@@ -2370,8 +2376,9 @@ fn run_junction_set(
     if uniform_output.format.is_some() {
         scope.ensure_resolved_mapping_digest()?;
     }
-    let metadata = la.junction_postings()?;
-    let requests = prepare_junction_set(includes, excludes, chrom_names, &metadata)?;
+    let requests = prepare_junction_set(includes, excludes, chrom_names, |junctions| {
+        la.junction_postings_of(junctions)
+    })?;
     let (class_masks, unique_chunk_decodes, independent_chunk_decodes) =
         junction_set_class_masks(la, chunks, &requests)?;
     let mut per_cell: FxHashMap<u32, JunctionSetCounts> = FxHashMap::default();
@@ -3130,7 +3137,7 @@ fn event_packed_hits(
         .collect();
 
     let chunk_hits: Vec<Vec<u64>> = {
-        let reader = la.chunks(false)?;
+        let reader = la.chunks(selected.iter().copied(), false)?;
         selected
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<u64>> {
@@ -3576,7 +3583,7 @@ fn run_events(
     if uniform_output.format.is_some() {
         scope.ensure_resolved_mapping_digest()?;
     }
-    let metadata = la.junction_postings()?;
+    let metadata = la.junction_postings_at(chrom_id, start..end)?;
     let keys = discover_event_keys(
         &chrom,
         chrom_id,
@@ -4220,7 +4227,7 @@ fn reduce_graph_paths(
     }
     let selected_chunks: Vec<usize> = selected_chunks.into_iter().collect();
     let chunk_hits: Vec<Vec<GraphPathHit>> = {
-        let reader = la.chunks(false)?;
+        let reader = la.chunks(selected_chunks.iter().copied(), false)?;
         selected_chunks
             .par_iter()
             .map(|&chunk_index| -> Result<Vec<GraphPathHit>> {
@@ -4370,7 +4377,7 @@ fn run_splice_graph(
         .position(|name| name == &chrom)
         .map(|index| index as u32)
         .with_context(|| format!("unknown chromosome {chrom}"))?;
-    let metadata = la.junction_postings()?;
+    let metadata = la.junction_postings_at(chrom_id, start..end)?;
     let selected_metadata: Vec<&JunctionPosting> = metadata
         .iter()
         .filter(|row| {
@@ -6370,7 +6377,7 @@ pub fn run(args: Args) -> Result<()> {
                 .collect();
             // Fused parallel pread + decompress + decode per selected chunk.
             let decoded: Vec<ChunkRecords> = {
-                let reader = la.chunks(false)?;
+                let reader = la.chunks(selected.iter().copied(), false)?;
                 selected
                     .par_iter()
                     .map(|&i| reader.read(i, &chunks[i]))
@@ -7227,7 +7234,7 @@ pub fn run(args: Args) -> Result<()> {
                 }
                 let batch = &chunks[first..end];
                 let unclaimed: Vec<Vec<DiscoveryUnclaimed>> = {
-                    let reader = la.chunks(alternatives)?;
+                    let reader = la.chunks(0..chunks.len(), alternatives)?;
                     batch
                         .par_iter()
                         .enumerate()
@@ -7628,7 +7635,9 @@ pub fn run(args: Args) -> Result<()> {
             }
             let (chrom, start, end) = parse_locus(&locus)?;
             let cid = chrom_id(&chrom)?;
-            let metadata = la.junction_postings()?;
+            // Donors lie before their acceptors.
+            let donors = if either { 0..end } else { start..end };
+            let metadata = la.junction_postings_at(cid, donors)?;
             let mut selected: Vec<JunctionPosting> = metadata
                 .into_iter()
                 .filter(|row| {
@@ -8130,10 +8139,12 @@ pub fn junction_counts(
     donor: u32,
     acceptor: u32,
 ) -> Result<Option<JunctionCountResult>> {
-    let Some((total_support, posts)) = la.junction_posting((cid, donor, acceptor))? else {
+    let rows = la.junction_postings_of([(cid, donor, acceptor)])?;
+    let Some(row) = rows.first() else {
         return Ok(None);
     };
-    junction_counts_routed(la, chunks, cid, donor, acceptor, total_support, &posts).map(Some)
+    let support = row.supporting_children;
+    junction_counts_routed(la, chunks, cid, donor, acceptor, support, &row.posts).map(Some)
 }
 
 /// Exact point-junction reduction when a collection planner has already resolved the archive-local
@@ -8196,7 +8207,7 @@ pub(crate) fn junction_counts_routed_with_shape_route(
     let hits: Vec<Vec<u32>> = {
         let reader = match shape_route {
             Some(_) => la.chunks_by_shape_id()?,
-            None => la.chunks(false)?,
+            None => la.chunks(posts.iter().map(|&post| post as usize), false)?,
         };
         posts
         .par_iter()
@@ -8646,7 +8657,7 @@ fn run_cohort_events(
             .position(|name| name == &chrom)
             .map(|index| index as u32)
             .with_context(|| format!("cohort sample {id} lacks chromosome {chrom}"))?;
-        let metadata = archive_data.junction_postings()?;
+        let metadata = archive_data.junction_postings_at(chrom_id, start..end)?;
         let catalogue: BTreeSet<EventKey> = discover_event_keys(
             &chrom,
             chrom_id,
@@ -9589,7 +9600,7 @@ fn run_cohort_splice_graph(
             .position(|name| name == &chrom)
             .map(|index| index as u32)
             .with_context(|| format!("graph sample {} lacks chromosome {chrom}", row.sample))?;
-        let metadata = archive_data.junction_postings()?;
+        let metadata = archive_data.junction_postings_at(chrom_id, start..end)?;
         let qualifying_edges = metadata
             .iter()
             .filter(|junction| {
@@ -11991,11 +12002,12 @@ mod junction_listing_tests {
             supporting_children: 4,
             posts: vec![1],
         }];
+        let postings_of = |_| Ok(metadata.clone());
         let requests = prepare_junction_set(
             &["chr1:100-200".to_owned()],
             &["chr1:300-400".to_owned()],
             &chroms,
-            &metadata,
+            postings_of,
         )
         .unwrap();
         assert!(requests[0].metadata.is_some());
@@ -12005,14 +12017,14 @@ mod junction_listing_tests {
             &["chr1:100-200".to_owned(), "chr1:100-200".to_owned()],
             &["chr1:300-400".to_owned()],
             &chroms,
-            &metadata,
+            postings_of,
         )
         .is_err());
         assert!(prepare_junction_set(
             &["chr1:100-200".to_owned()],
             &["chr1:100-200".to_owned()],
             &chroms,
-            &metadata,
+            postings_of,
         )
         .is_err());
     }

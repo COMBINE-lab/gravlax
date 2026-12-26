@@ -471,7 +471,8 @@ fn doctor_notices_contents_that_contradict_each_other() {
     // Single wrong bits. Other sections hold values that nothing else in an archive repeats, such
     // as barcodes, so that a change there makes another archive and not a contradictory one.
     let bound = [
-        "chains",
+        "chains.0",
+        "index.chains",
         "c0",
         "c1",
         "c2",
@@ -480,7 +481,7 @@ fn doctor_notices_contents_that_contradict_each_other() {
         "index.access",
         "index.tail",
     ];
-    for name in bound.into_iter().chain(["index.jpost"]) {
+    for name in bound {
         let (_, raw) = sections.iter().find(|(n, _)| n == name).unwrap();
         for i in 0..8 {
             let at = raw.len() * i / 8;

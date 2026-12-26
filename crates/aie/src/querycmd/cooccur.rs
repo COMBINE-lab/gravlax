@@ -804,7 +804,7 @@ fn scan_records(la: &mut LazyArchive, request: &ScanRequest<'_>) -> Result<Vec<R
     for selected_window in request.selected_chunks.chunks(decode_window) {
         let alternatives = request.placements == PlacementScopeArg::All;
         let decoded_chunks: Vec<(usize, ChunkRecords)> = {
-            let reader = la.chunks(alternatives)?;
+            let reader = la.chunks(request.selected_chunks.iter().copied(), alternatives)?;
             selected_window
                 .par_iter()
                 .map(|&index| Ok((index, reader.read(index, &request.chunks[index])?)))
@@ -1000,14 +1000,9 @@ fn route_universe(
                 .map(|(index, _)| index)
                 .collect(),
             PredicateKind::Junction => {
-                let metadata = la.junction_postings()?;
-                metadata
-                    .iter()
-                    .find(|row| {
-                        row.chrom == universe.chrom_id
-                            && row.donor == universe.start
-                            && row.acceptor == universe.end
-                    })
+                let junction = (universe.chrom_id, universe.start, universe.end);
+                la.junction_postings_of([junction])?
+                    .first()
                     .map(|row| row.posts.iter().map(|post| *post as usize).collect())
                     .unwrap_or_default()
             }

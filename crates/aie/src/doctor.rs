@@ -485,7 +485,7 @@ fn validate_fast_archive_structure(
 ) -> Result<Vec<crate::archivecmd::ChunkInfo>> {
     let native = archive.is_native();
     if native {
-        require_sections(names, &["barcodes", "chains"])?;
+        require_sections(names, &["barcodes", "index.chains", "chains.alt"])?;
         if names.contains("edges") == names.contains(crate::umicodec::SECTION) {
             bail!("archive must have exactly one kind of UMI evidence");
         }
@@ -494,10 +494,17 @@ fn validate_fast_archive_structure(
         if names.contains("shapes") == names.contains(crate::shapecodec::SECTION) {
             bail!("archive must have exactly one supported shape dictionary");
         }
-        require_sections(names, &["cells", "rans.tables", "index.junctions", "edges"])?;
+        let sections = [
+            "cells",
+            "rans.tables",
+            "index.junctions",
+            "index.jpost",
+            "edges",
+        ];
+        require_sections(names, &sections)?;
         meta_u64(meta, "shapes")?;
     }
-    require_sections(names, &["meta", "chroms", "patterns", "index.chunks", "index.jpost"])?;
+    require_sections(names, &["meta", "chroms", "patterns", "index.chunks"])?;
     let molecules = meta_u64(meta, "mols")?;
     let classes = meta_u64(meta, "classes")?;
     let cells = meta_u64(meta, "cells")?;
@@ -600,6 +607,17 @@ fn validate_fast_archive_structure(
                 bail!("archive has unindexed chunk section {name}");
             }
         }
+    }
+
+    let chain_blocks = archive.chain_blocks()?;
+    let present = names
+        .iter()
+        .filter(|name| crate::archivecmd::is_chain_block(name))
+        .count();
+    if present != chain_blocks
+        || !(0..chain_blocks).all(|block| names.contains(&format!("chains.{block}")))
+    {
+        bail!("archive does not have exactly the {chain_blocks} splice chain blocks of its index");
     }
 
     let coc_blocks = classes.div_ceil(crate::archivecmd::COC_BLOCK as u64);
@@ -890,6 +908,8 @@ fn validate_archive_semantics(
             );
         }
     }
+
+    archive.check_chain_index(&dictionaries, chunks)?;
 
     // Tail events name records by position; reading them checks every reference.
     if let Some(routes) = archive.terminal_tail_routes()?.map(<[_]>::to_vec) {
