@@ -39,6 +39,7 @@ aie ingest-archive align/Aligned.sortedByCoord.out.bam \
 |---|---|---|
 | `--whitelist <WHITELIST>` | required | 10x barcode whitelist (one 16 bp barcode per line) |
 | `--out <OUT>` | required | Output `.aie` path |
+| `--keep-uncorrected` | off | Also keep the molecules whose cell barcode cannot be corrected to the whitelist, in a separate part of the archive. Requires `--whitelist`. See [Uncorrected barcodes](#uncorrected-barcodes) |
 | `--locus-gap <GAP>` | `2000` | Single-linkage gap (bp) for grouping reads into loci |
 | `--zstd-level <LEVEL>` | `19` | zstd level for dictionaries and indexes. Molecules are entropy-coded without zstd, so the level affects neither their size nor ingest time much |
 | `--chunk-mb <MB>` | `4` | Genomic chunk size in megabases — the size-vs-random-access granularity knob; the ingest report prints total size per setting |
@@ -124,6 +125,46 @@ threads do not help. Memory grows slowly at first: PBMC 5k takes 4.7 GB with 4
 threads, 5.8 GB with 32, and 8 GB with 64. The archive is the same for any
 number of threads. The BAM should be on a fast local disk or in the page cache;
 these files were in the page cache.
+
+## Uncorrected barcodes
+
+By default the archive holds the molecules of all barcodes that are in the
+whitelist or can be corrected to it, whether or not they belong to a called
+cell. Reads with other barcodes are left out. `--keep-uncorrected` keeps their
+molecules too, under the barcode as it was read. This includes barcodes with
+unknown bases (`N`) and those that are equally close to several listed ones.
+Reads without a valid UMI are still left out.
+
+These molecules go into a separate part of the same file. Replay and queries do
+not see them unless they are given `--uncorrected`, and the rest of the archive
+is the same as without the option, down to its
+[identity](/gravlax/cli/archive-integrity/):
+
+```sh
+aie ingest-archive align.bam --whitelist 3M-february-2018.txt \
+  --keep-uncorrected --out sample.aie
+
+aie replay-rows sample.aie --uncorrected --gtf gencode.gtf --out-dir uncorrected/
+aie query sample.aie --uncorrected region chr1:155234000-155236000
+
+# Remove them again.
+aie split-archive sample.aie --corrected smaller.aie
+```
+
+What it costs on the libraries of the [table above](#time-and-memory) and two
+10x 5′ libraries:
+
+| Library | Uncorrected barcodes | Their molecules | Archive without | Archive with |
+|---|---|---|---|---|
+| 10x 3′ PBMC 1k | 336,361 | 735,257 | 76.7 MB | 81.0 MB (+5.6%) |
+| 10x 3′ PBMC 5k | 1,765,885 | 2,895,829 | 385.7 MB | 403.7 MB (+4.7%) |
+| 10x 3′ glioblastoma | 1,260,073 | 2,385,631 | 311.1 MB | 324.5 MB (+4.3%) |
+| 10x 3′ brain nuclei | 2,856,793 | 4,120,884 | 442.1 MB | 469.1 MB (+6.1%) |
+| 10x 5′ mouse | 288,618 | 506,968 | 34.6 MB | 38.0 MB (+9.9%) |
+| 10x 5′ human PBMC | 400,037 | 717,858 | 58.8 MB | 64.5 MB (+9.8%) |
+
+Ingest of the four 10x 3′ libraries takes 6–11% longer and 3–13% more memory.
+Replay and queries without `--uncorrected` do not read the additional data.
 
 ## Neighbouring UMIs
 

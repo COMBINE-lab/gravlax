@@ -21,6 +21,10 @@ never rewritten: a later stamp cannot prove which reference produced the BAM.
 Older archives update only `meta.genome_sig` and retain legacy/unattributed
 binding semantics.
 
+If the archive has a part with
+[uncorrected barcodes](/gravlax/cli/ingest-archive/#uncorrected-barcodes), both
+parts are stamped.
+
 Indexes built with `ingest-archive --genome` are stamped from the start;
 `stamp-genome` retrofits existing indexes.
 

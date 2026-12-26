@@ -95,6 +95,37 @@ and compressed-payload digests. This second identity intentionally excludes cont
 footer representation, so byte-preserving v1-to-v2 sealing retains the same encoded-evidence
 identity.
 
+### Molecules with uncorrected barcodes
+
+An archive made with `ingest-archive --keep-uncorrected` has two parts. The main part holds the
+molecules whose cell barcode is in the whitelist or was corrected to it. The other part, the
+*uncorrected region*, holds the molecules whose barcode was not corrected, under the barcode as it
+was read. Each part is a complete archive with its own `meta`, dictionaries, molecule chunks and
+indexes, and nothing in one part refers to the other.
+
+The sections of the region follow all sections of the main part, and their names start with
+`uncorrected/`: `uncorrected/meta`, `uncorrected/c0`, and so on. Readers reject files in which a
+section of the main part follows one of the region, or that have a region but no main part. The
+`meta` section of the region also has `"cell_barcodes": "uncorrected"`.
+
+The directory and its root cover the sections of both parts, so changing either part changes the
+root in the footer. In addition, each part has its own identity: the directory root of a file with
+the sections of only this part, under their names without the prefix and at the offsets they would
+have there. Readers derive it from the directory, without reading payloads. It follows that
+
+- the main part has the identity of the archive that ingest writes without `--keep-uncorrected`,
+  and adding or removing the region does not change it;
+- `aie split-archive` can write each part to a file of its own by copying compressed sections, and
+  the native identity of that file is the identity of the part; and
+- payload digests are checked per part. Damaged payloads in one part leave the other usable. The
+  inline headers of the region are only compared with the directory when the region is opened, so
+  damage there does not affect the main part either.
+
+`inspect-archive`, collections, reports and `--verify-content` queries use the identity of the part
+they read. Only `inspect-archive` and query plans refer to the root in the footer, as the identity
+of the whole file. Earlier versions of Gravlax that read the current molecule layout open such an
+archive, use its main part, and report the root in the footer as its identity.
+
 ## Molecular sections
 
 All integers are LEB128 varints unless stated otherwise; *signed* varints use zigzag coding.

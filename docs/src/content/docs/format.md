@@ -113,6 +113,7 @@ cell-of-class  one cell id per UMI class, in sections of 65,536 classes that
                are divided into blocks of 8,192
 optional tail  sparse tail route index · one event list per selected core chunk
 graph          UMI classes of a cell that are one mismatch apart
+optional part  molecules with uncorrected barcodes: all of the above, once more
 footer         section directory (name, offset, raw length, compressed length)
 ```
 
@@ -129,6 +130,25 @@ command still reads those archives and gives the same answers. The current
 layout holds the same evidence in 26–56% fewer bytes, measured on eight
 libraries: 26–31% on 10x 3′, 43–45% on 10x 5′, and more than half on Drop-seq and
 Parse. Older versions of Gravlax refuse to open it.
+
+### Molecules with uncorrected barcodes
+
+`ingest-archive --keep-uncorrected` also keeps the molecules whose cell barcode
+cannot be corrected to the whitelist. They form a second part of the same file,
+behind the other molecules. Each part is a complete archive with its own
+dictionaries, indexes, and checksums:
+
+- Commands use the corrected molecules and never read the others, unless they
+  are asked to: `replay-rows --uncorrected`, `query --uncorrected`.
+- The corrected part has the same identity with and without the second part, so
+  collections and earlier results stay valid when it is added or removed.
+- Damage to the molecules of one part is detected there and leaves the other
+  part usable.
+- [`split-archive`](/gravlax/cli/archive-integrity/#separate-the-two-parts-of-an-archive)
+  writes either part to a file of its own without recompressing it.
+
+See [Uncorrected barcodes](/gravlax/cli/ingest-archive/#uncorrected-barcodes) for
+what this costs.
 
 ### Experimental archive improvements
 

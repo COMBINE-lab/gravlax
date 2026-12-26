@@ -31,7 +31,8 @@ aie replay-rows sample.aie \
 | Option | Default | Description |
 |---|---|---|
 | `--gtf <GTF/AIC>` | required | The GTF or compiled `.aic` annotation to replay; coordinates and contig names must match the archive's reference genome |
-| `--barcodes <BARCODES>` | required | Barcode list defining output column order (e.g. a raw `barcodes.tsv`) |
+| `--barcodes <BARCODES>` | required | Barcode list defining output column order (e.g. a raw `barcodes.tsv`). Optional with `--uncorrected`, which then gives every barcode a column, in alphabetical order |
+| `--uncorrected` | off | Count the molecules with uncorrected barcodes instead of the others, from an archive made with [`ingest-archive --keep-uncorrected`](/gravlax/cli/ingest-archive/#uncorrected-barcodes) |
 | `--out-dir <OUT_DIR>` | required | Receives `matrix.mtx`, `features.tsv`, `barcodes.tsv` |
 | `--gene-full` | off | Count aligned-block overlaps with full gene spans, including introns; incompatible with `--velocity` and `--audit-multigene` |
 | `--velocity` | off | Emit STARsolo Velocyto semantics (spliced/unspliced/ambiguous matrices) instead of Gene |

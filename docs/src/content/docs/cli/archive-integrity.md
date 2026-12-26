@@ -1,12 +1,13 @@
 ---
 title: Archive identity and sealing
-description: Inspect authenticated archive identities and migrate legacy v1 containers to rooted v2.
+description: Inspect authenticated archive identities, separate the parts of an archive, and migrate legacy v1 containers to rooted v2.
 ---
 
 `inspect-archive` reports the identity of an `.aie` archive. `seal-archive`
 copies a legacy seekable v1 container into the authenticated v2 container
 without decompressing, recompressing, or changing its encoded section
-payloads.
+payloads. `split-archive` separates the molecules with corrected and with
+uncorrected barcodes.
 
 ## Inspect an archive
 
@@ -34,6 +35,13 @@ inspection never guesses “one pass” or reports a missing tail section as zer
 An unknown logical schema, a declared section that is absent, an undeclared
 capability section, or a side-section identity mismatch is an error.
 
+If the archive was made with
+[`--keep-uncorrected`](/gravlax/cli/ingest-archive/#uncorrected-barcodes), the
+identities and sizes describe the part with corrected barcodes, as if it were a
+file of its own. The other part is reported under `uncorrected_barcodes`, with its
+own identities and sizes, its numbers of molecules and barcodes, and the size and
+identity of the file as a whole. `--verify-content` checks both.
+
 The human output and `--json` object remain available; both include these
 capability fields.
 For the shared result contract, use:
@@ -53,6 +61,24 @@ bytes read, together with the same logical-schema, alignment-provenance,
 terminal-tail, and genome-reference-binding fields. The streamed `sections`
 table carries exact raw and compressed byte counts. Machine-readable stdout
 contains no progress text.
+
+## Separate the two parts of an archive
+
+```sh
+# Drop the molecules with uncorrected barcodes.
+aie split-archive sample.aie --corrected smaller.aie
+
+# Write each part to a file of its own.
+aie split-archive sample.aie --corrected smaller.aie --uncorrected other.aie
+```
+
+The parts are copied without recompression, and every payload is checked on the
+way. The new files have the identities that `inspect-archive` reports for the
+parts of the original: `smaller.aie` is the archive that `ingest-archive` writes
+without `--keep-uncorrected`. Both files are ordinary archives that every command
+accepts. The original stays unchanged, and existing files are not replaced.
+`--json` prints a `gravlax.archive.split.v1` record with the identity and size of
+each part.
 
 ## Seal a legacy archive
 
