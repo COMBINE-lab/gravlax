@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+const PROVENANCE: &str = evidence_io::alignment_provenance::ALIGNMENT_PROVENANCE_SECTION;
+
 /// Fixture, the options it was ingested with, and the file with its expected matrices.
 const ARCHIVES: [(&str, &[&str], &str); 4] = [
     (
@@ -66,6 +68,10 @@ const ARCHIVES: [(&str, &[&str], &str); 4] = [
         "fidelity",
     ),
 ];
+
+/// Fixtures of version 0.3.0, which already wrote the current molecule layout, but all barcodes to
+/// one section. They were ingested with the options of an entry of [`ARCHIVES`].
+const WITH_ONE_BARCODE_SECTION: [(&str, usize); 2] = [("hybrid-0.3.0", 1), ("text-0.3.0", 2)];
 
 struct Scratch(PathBuf);
 
@@ -189,6 +195,37 @@ fn counts_do_not_depend_on_the_version_that_wrote_the_archive() {
                 "{archive:?}"
             );
             assert!(doctor(archive), "{archive:?}");
+        }
+    }
+    for (name, like) in WITH_ONE_BARCODE_SECTION {
+        let archive = data(&format!("{name}.aie"));
+        let results = expected(ARCHIVES[like].2);
+        assert!(matrices(&EARLIER_RULE, &archive, &scratch) == results, "{name}");
+        assert!(doctor(&archive), "{name}");
+    }
+}
+
+/// Barcodes are all that differs from the archives of version 0.3.0.
+#[test]
+fn barcodes_moved_to_sections_of_their_own() {
+    let scratch = Scratch::new("barcodes");
+    for (name, like) in WITH_ONE_BARCODE_SECTION {
+        let new = scratch.0.join(format!("{name}.aie"));
+        ingest(ARCHIVES[like].1, 4, &new);
+        let [old, new] = [data(&format!("{name}.aie")), new].map(|path| {
+            let sections = read_sections(&path).unwrap();
+            sections.into_iter().collect::<BTreeMap<_, _>>()
+        });
+        let meta: serde_json::Value = serde_json::from_slice(&old["meta"]).unwrap();
+        let barcodes = [&old["barcodes"], &new["barcodes.0"]].map(|raw| {
+            let cells = meta["cells"].as_u64().unwrap() as usize;
+            evidence_io::barcode::decode(raw, cells).unwrap()
+        });
+        assert_eq!(barcodes[0], barcodes[1], "{name}");
+        assert_eq!(old.len(), new.len());
+        let same = |name: &str| !name.starts_with("barcodes") && name != "meta" && name != PROVENANCE;
+        for (section, raw) in old.iter().filter(|(section, _)| same(section)) {
+            assert!(new[section] == *raw, "{name} {section}");
         }
     }
 }
@@ -368,6 +405,17 @@ fn queries_do_not_depend_on_the_version_that_wrote_the_archive() {
             });
             assert!(a.len() > 1, "{name} {query:?} found nothing");
             assert_eq!(a, b, "{name} {query:?}");
+        }
+        for (earlier, _) in WITH_ONE_BARCODE_SECTION.iter().filter(|(_, i)| ARCHIVES[*i].0 == name) {
+            for query in queries {
+                let [a, b] = [&data(&format!("{earlier}.aie")), &new].map(|archive| {
+                    let output = run(aie(4).arg("query").arg(archive).args(query)).stdout;
+                    let text = String::from_utf8(output).unwrap();
+                    let untimed = |line: &str| line.split("; open ").next().unwrap().to_owned();
+                    text.lines().map(untimed).collect::<Vec<_>>()
+                });
+                assert_eq!(a, b, "{earlier} {query:?}");
+            }
         }
         let cells = run(aie(4).arg("query").arg(&new).args(queries[0])).stdout;
         let listed = std::fs::read_to_string(data("barcodes.tsv")).unwrap();

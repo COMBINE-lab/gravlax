@@ -390,6 +390,9 @@ impl From<SoloStrandArg> for anno::assign::SoloStrand {
 /// Classes per cell-of-class section ("coc.<i>").
 pub const COC_BLOCK: u32 = 1 << 16;
 
+/// Cells per section of barcodes ("barcodes.<i>").
+const BARCODE_BLOCK: usize = 1 << 13;
+
 /// Molecule layout this version writes: native geometry coded with archive-wide context models.
 const CODEC: &str = "context-rans-v3";
 /// Independently decodable parts of a chunk: which molecules, and their reads.
@@ -4794,6 +4797,70 @@ pub fn run_stamp_genome(args: StampGenomeArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod barcode_block_tests {
+    use super::{write_archive, LazyArchive, SectionReader, BARCODE_BLOCK};
+    use crate::rows::{Extracted, MolChain, MolRec};
+    use smallvec::smallvec;
+
+    #[test]
+    fn queries_load_the_barcodes_of_their_cells_only() {
+        let n = 2 * BARCODE_BLOCK as u32 + 100;
+        // An odd multiplier visits all values, in no particular order.
+        let packed: Vec<u32> = (0..n).map(|cell| cell.wrapping_mul(2_654_435_761)).collect();
+        let text = |cell: u32| format!("{:08x}-{}", packed[cell as usize], cell % 3);
+        let path = std::env::temp_dir().join(format!("gravlax-blocks-{}.aie", std::process::id()));
+        for names in [None, Some((0..n).map(text).collect::<Vec<_>>())] {
+            let molecule = |cell| MolRec {
+                cell,
+                umi_class: cell,
+                chrom: 0,
+                strand_rev: false,
+                chains: smallvec![MolChain { weight: 1, reps: smallvec![(100 + cell, 0)] }],
+                mms: smallvec![],
+            };
+            let extracted = Extracted {
+                mols: (0..n).map(molecule).collect(),
+                edges: Vec::new(),
+                umi_hybrid: None,
+                cells: if names.is_some() { (0..n).collect() } else { packed.clone() },
+                cell_names: names,
+                shapes: vec![evidence_io::archive::Shape { blocks: vec![(0, 50)] }],
+                patterns: Vec::new(),
+                n_classes: n,
+                chrom_names: vec!["chr1".into()],
+            };
+            write_archive(&extracted, &path, 3, 4_000_000, None).unwrap();
+            let mut all = LazyArchive::open(&path).unwrap();
+            assert_eq!(all.barcode_sections().unwrap().len(), 3);
+            let mut expected: Vec<String> = extracted.barcodes().names().collect();
+            expected.sort_unstable();
+            let mut listed: Vec<String> = all.cells().unwrap().names().collect();
+            let last = listed[n as usize - 1].clone();
+            listed.sort_unstable();
+            assert_eq!(listed, expected);
+
+            let mut some = LazyArchive::open(&path).unwrap();
+            let opened = some.reader().bytes_read();
+            assert_eq!(some.cells_of([n - 1]).unwrap().name(n - 1), last);
+            let one = some.reader().bytes_read() - opened;
+            let sections = SectionReader::open(&path).unwrap();
+            let size = |name: &str| {
+                let entries = sections.entries();
+                entries.iter().find(|entry| entry.0 == name).unwrap().3
+            };
+            assert_eq!(one, size("barcodes.2"));
+            assert!(some.cells_of([n]).is_err());
+            assert_eq!(some.cells_of([n - 1, n - 2]).unwrap().len(), n as usize);
+            assert_eq!(some.reader().bytes_read() - opened, one);
+            some.cells().unwrap();
+            let sizes: u64 = (0..3).map(|i| size(&format!("barcodes.{i}"))).sum();
+            assert_eq!(some.reader().bytes_read() - opened, sizes);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]

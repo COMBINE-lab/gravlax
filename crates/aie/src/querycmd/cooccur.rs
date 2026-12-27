@@ -1400,7 +1400,7 @@ pub(super) fn run(context: RunContext<'_>, args: Args) -> Result<()> {
         }
     };
     units.retain(|unit| scope.includes(unit.cell));
-    let cell_dictionary = la.cells()?.clone();
+    let cell_dictionary = la.cells_of(units.iter().map(|unit| unit.cell))?.clone();
     units.sort_unstable_by_key(|unit| {
         (
             cell_dictionary.get(unit.cell),

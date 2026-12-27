@@ -4,6 +4,20 @@ This file records user-visible changes in each Gravlax release.
 
 ## Unreleased
 
+### Smaller reads for queries
+
+- Collection queries recognize the archives that the index rules out by their
+  last 44 bytes instead of reading their directories. A missing or replaced
+  archive is still an error. `collection inspect` and `--verify-content` check
+  as much as before.
+- `ingest-archive` stores barcodes in blocks of 8,192 cells, and queries read
+  only the blocks of the cells they report. On a collection of 20 public 10x
+  libraries, junction queries read 37 to 49% of the bytes they did, and archives
+  grow by less than 0.01%.
+- **Gravlax 0.3.0 cannot name the cells of new archives**: commands that need
+  barcodes stop with `archive missing section barcodes`. Archives and collections
+  of all earlier versions remain usable as they are.
+
 ### Uncorrected barcodes
 
 - `ingest-archive --keep-uncorrected` also keeps the molecules whose cell barcode

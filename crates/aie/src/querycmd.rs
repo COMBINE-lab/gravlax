@@ -1462,7 +1462,8 @@ fn run_batch(args: BatchRun<'_>) -> Result<()> {
             }
         }
     }
-    let cell_dictionary = la.cells()?.clone();
+    let matched = per_query.iter().flat_map(|cells| cells.keys().copied());
+    let cell_dictionary = la.cells_of(matched)?.clone();
     let uniform = uniform_output.format.is_some();
     let mut results = Vec::with_capacity(specs.len());
     let mut uniform_counts = Vec::with_capacity(specs.len());
@@ -2393,7 +2394,7 @@ fn run_junction_set(
         }
     }
     let mut cells: Vec<(u32, JunctionSetCounts)> = per_cell.into_iter().collect();
-    let dictionary = la.cells()?.clone();
+    let dictionary = la.cells_of(cells.iter().map(|&(cell, _)| cell))?.clone();
     if uniform_output.format.is_some() {
         cells.sort_unstable_by_key(|(cell, counts)| {
             (std::cmp::Reverse(counts.total()), dictionary.get(*cell))
@@ -3601,7 +3602,13 @@ fn run_events(
     let events = prepare_event_definitions(&keys, chrom_names, &metadata)?;
     let (packed_hits, unique_chunk_decodes, independent_chunk_decodes) =
         event_packed_hits(la, chunks, &metadata, &events)?;
-    let dictionary = la.cells()?.clone();
+    let mut matched = FxHashSet::default();
+    if matches!(scope.aggregation, QueryAggregation::Cell) {
+        for &hit in &packed_hits {
+            matched.insert(la.cell_of(unpack_event_hit(hit).1)?);
+        }
+    }
+    let dictionary = la.cells_of(matched)?.clone();
     let results = match scope.aggregation {
         QueryAggregation::Cell => reduce_event_results(
             la,
@@ -6520,7 +6527,7 @@ pub fn run(args: Args) -> Result<()> {
                         .map(|commitment| commitment.to_hex()),
                 )
             });
-            let dict = la.cells()?;
+            let dict = la.cells_of(per_cell.keys().copied())?;
             let counts = scoped_counts_with_cell_order(
                 &per_cell,
                 &scope,
@@ -6892,7 +6899,7 @@ pub fn run(args: Args) -> Result<()> {
                             )?,
                             &group_names,
                             &cell_group,
-                            la.cells()?.len(),
+                            la.n_cells()?,
                         )?,
                     );
                 }
@@ -7459,7 +7466,7 @@ pub fn run(args: Args) -> Result<()> {
                         .map(|commitment| commitment.to_hex()),
                 )
             });
-            let dict = la.cells()?;
+            let dict = la.cells_of(per_cell.keys().copied())?;
             let counts = scoped_counts_with_cell_order(
                 &per_cell,
                 &scope,
@@ -7698,7 +7705,8 @@ pub fn run(args: Args) -> Result<()> {
             };
             let cell_dictionary =
                 if decode_cells && (json_output || uniform_output.format.is_some()) {
-                    Some(la.cells()?.clone())
+                    let matched = selected_counts.iter().flat_map(|cells| cells.keys().copied());
+                    Some(la.cells_of(matched)?.clone())
                 } else {
                     None
                 };
@@ -10756,7 +10764,7 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
                         dictionary: Barcodes::new(Vec::new(), None),
                     });
                 };
-                let dictionary = archive.cells()?.clone();
+                let dictionary = archive.cells_of(per_cell.keys().copied())?.clone();
                 let mut cells: Vec<(u32, usize)> = per_cell
                     .iter()
                     .map(|(&cell, classes)| (cell, classes.len()))
@@ -10978,7 +10986,7 @@ pub fn run_federate(args: FederateArgs) -> Result<()> {
                     let mut cells: Vec<(u32, usize)> =
                         per_cell.iter().map(|(c2, s)| (*c2, s.len())).collect();
                     cells.sort_unstable_by_key(|(c2, n)| (std::cmp::Reverse(*n), *c2));
-                    let dict = la.cells()?;
+                    let dict = la.cells_of(cells.iter().take(args.top).map(|&(cell, _)| cell))?;
                     let tops: Vec<String> = cells
                         .iter()
                         .take(args.top)
@@ -11562,7 +11570,7 @@ fn apa_test(
                     .context("uniform APA-test group scope is missing its bound content digest")?,
                 &group_names,
                 &cell_group,
-                la.cells()?.len(),
+                la.n_cells()?,
             )?,
         );
         parameters.insert("site_gap".into(), json!(p.site_gap));

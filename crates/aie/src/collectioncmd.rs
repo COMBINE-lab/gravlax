@@ -15,7 +15,7 @@ use locations::Locations;
 use crate::archivecmd::{
     read_chunk_index, remove_staging_if_owned, ChunkInfo, JunctionPosting, LazyArchive,
 };
-use crate::barcodes::{Barcodes, CellKey};
+use crate::barcodes::CellKey;
 use crate::querycmd::{junction_counts_routed_with_shape_route, parse_locus, region_selects_chunk};
 use crate::shapes::ChunkRecords;
 use crate::shaperoute::{
@@ -2336,6 +2336,31 @@ fn validate_archive_identity(archive: &ArchiveEntry, verify_content: bool) -> Re
     validate_archive_identity_file(archive, file, verify_content)
 }
 
+/// Check that an archive is the one that the collection lists, before a query. Its footer is enough
+/// to recognize it. A query that reads the archive authenticates it when it opens it, and one that
+/// does not read it has no use for its directory.
+fn recognize_archive(archive: &ArchiveEntry, verify_content: bool) -> Result<SourceIo> {
+    let file = std::fs::File::open(&archive.path)
+        .with_context(|| format!("opening archive identity {}", archive.path.display()))?;
+    if !verify_content && archive.identity.native_scheme == ROOTED_DIRECTORY_SCHEME {
+        // The footer of a file with uncorrected barcodes also covers those, unlike the identity.
+        let root = evidence_io::format::stated_root(&file)?.map(digest_hex);
+        if root.as_ref() == Some(&archive.identity.native_digest) {
+            return Ok(SourceIo {
+                id: archive.id.clone(),
+                format_version: archive.identity.archive_format_version,
+                identity_scheme: archive.identity.native_scheme.clone(),
+                identity_content_bytes_read: 0,
+                total_bytes_read: evidence_io::format::V2_FOOTER_LEN,
+                shape_route_payload_bytes_read: 0,
+                shape_route_source_bytes_read: 0,
+                sections_read: Vec::new(),
+            });
+        }
+    }
+    validate_archive_identity_file(archive, file, verify_content)
+}
+
 // One content guard shared by preflight, actual query opens, and route inspection.
 // Directory authentication is performed by SectionReader; no historical inode is authoritative.
 fn validate_source_reader(
@@ -3479,6 +3504,18 @@ fn validate_collection_sources(
         .collect()
 }
 
+/// Check all archives of a collection before a query, see [`recognize_archive`].
+fn recognize_collection_sources(
+    collection: &Collection,
+    verify_content: bool,
+) -> Result<Vec<SourceIo>> {
+    collection
+        .archives
+        .par_iter()
+        .map(|archive| recognize_archive(archive, verify_content))
+        .collect()
+}
+
 fn identity_content_bytes(rows: &[SourceIo]) -> Result<u64> {
     rows.iter().try_fold(0u64, |sum, row| {
         sum.checked_add(row.identity_content_bytes_read)
@@ -3549,14 +3586,6 @@ fn chrom_id(collection: &Collection, chrom: &str) -> Result<u32> {
         .with_context(|| format!("unknown chromosome {chrom}"))
 }
 
-/// The barcode of a cell that a source archive named.
-fn cell_name(cells: &Barcodes, cell: u32) -> Result<String> {
-    if cell as usize >= cells.len() {
-        bail!("cell id {cell} is outside the barcode dictionary");
-    }
-    Ok(cells.name(cell))
-}
-
 type CountSummary = (usize, usize, Vec<(String, usize)>);
 
 fn summarize_counts(
@@ -3570,17 +3599,14 @@ fn summarize_counts(
         .collect();
     cells.sort_unstable_by_key(|(cell, count)| (std::cmp::Reverse(*count), *cell));
     let umis = cells.iter().map(|(_, count)| count).sum();
-    let dictionary = archive.cells()?;
-    let limit = if top == 0 {
-        cells.len()
-    } else {
-        top.min(cells.len())
-    };
+    if top != 0 {
+        cells.truncate(top);
+    }
+    let dictionary = archive.cells_of(cells.iter().map(|&(cell, _)| cell))?;
     let rows = cells
         .into_iter()
-        .take(limit)
-        .map(|(cell, count)| Ok((cell_name(dictionary, cell)?, count)))
-        .collect::<Result<_>>()?;
+        .map(|(cell, count)| (dictionary.name(cell), count))
+        .collect();
     Ok((umis, per_cell.len(), rows))
 }
 
@@ -4025,7 +4051,7 @@ fn run_junction_query(args: JunctionQueryRun) -> Result<()> {
         None
     };
     let identity_started = std::time::Instant::now();
-    let identity_io = validate_collection_sources(collection, verify_content)?;
+    let identity_io = recognize_collection_sources(collection, verify_content)?;
     let identity_seconds = identity_started.elapsed().as_secs_f64();
     let identity_bytes_read = identity_content_bytes(&identity_io)?;
     let identity_source_bytes = source_archive_bytes_read(&identity_io)?;
@@ -4312,7 +4338,7 @@ fn run_region_query(
         None
     };
     let identity_started = std::time::Instant::now();
-    let identity_io = validate_collection_sources(collection, verify_content)?;
+    let identity_io = recognize_collection_sources(collection, verify_content)?;
     let identity_seconds = identity_started.elapsed().as_secs_f64();
     let identity_bytes_read = identity_content_bytes(&identity_io)?;
     let identity_source_bytes = source_archive_bytes_read(&identity_io)?;
@@ -4986,7 +5012,7 @@ fn run_jset_query(args: JsetQueryRun) -> Result<()> {
         None
     };
     let identity_started = std::time::Instant::now();
-    let identity_io = validate_collection_sources(collection, verify_content)?;
+    let identity_io = recognize_collection_sources(collection, verify_content)?;
     let identity_seconds = identity_started.elapsed().as_secs_f64();
     let identity_bytes_read = identity_content_bytes(&identity_io)?;
     let identity_source_bytes = source_archive_bytes_read(&identity_io)?;
@@ -5114,17 +5140,17 @@ fn run_jset_query(args: JsetQueryRun) -> Result<()> {
             for (_, counts) in &cells {
                 totals.add(*counts);
             }
-            let dictionary = archive.cells()?;
             let limit = if top == 0 {
                 cells.len()
             } else {
                 top.min(cells.len())
             };
-            let top_cells = cells
+            let shown = &cells[..limit];
+            let dictionary = archive.cells_of(shown.iter().map(|&(cell, _)| cell))?;
+            let top_cells = shown
                 .iter()
-                .take(limit)
-                .map(|(cell, counts)| Ok((cell_name(dictionary, *cell)?, *counts)))
-                .collect::<Result<_>>()?;
+                .map(|&(cell, counts)| (dictionary.name(cell), counts))
+                .collect();
             let actual_bytes = archive.reader().bytes_read();
             Ok(SampleJset {
                 archive: archive_index,

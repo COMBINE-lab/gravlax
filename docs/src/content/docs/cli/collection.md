@@ -44,6 +44,12 @@ The child records its parent's authenticated root and a canonical path hint. Que
 verify every layer, reject different parent content and cycles, and remap layer-local
 archive ordinals into one sample order.
 
+A query authenticates the directory of every archive it reads and the payloads it
+uses. Of the other archives it only reads the last 44 bytes, which state the
+archive's root, so a missing or replaced archive is an error even if the index
+rules it out. Archives with [uncorrected barcodes](/gravlax/cli/ingest-archive/#uncorrected-barcodes)
+need their whole directory for this check, and legacy v1 archives a complete scan.
+
 `inspect` authenticates all collection payloads and checks every source's
 committed content identity, regardless of inode or historical timestamps. `--verify-routes` reconstructs stored local-shape
 routes from their root-bound source dictionaries. `--verify-content` also
