@@ -168,6 +168,137 @@ fn double_spliced_record_with_flags(
         .build()
 }
 
+/// The reads of a 3' library align along the transcript and those of a 5' library against it. One
+/// molecule per read, over the junctions 125-225 and 250-350.
+#[test]
+fn event_search_joins_libraries_of_both_strands() {
+    let scratch = Scratch::new();
+    let file = |name: &str| scratch.0.join(name);
+    std::fs::write(file("whitelist.txt"), format!("{BARCODE}\n")).unwrap();
+    std::fs::write(
+        file("genes.gtf"),
+        [(101, 125), (226, 250), (351, 375)]
+            .map(|(start, end)| {
+                format!("chr1\tt\texon\t{start}\t{end}\t.\t+\t.\tgene_id \"G\"; transcript_id \"T\";\n")
+            })
+            .concat(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_aie");
+    let mut build = Command::new(bin);
+    build.args(["collection", "build", "--allow-unstamped", "--out"]);
+    build.arg(file("mixed.aicollection"));
+    for (library, flags, umis) in [
+        ("three", Flags::empty(), &["AAAAAAAAAAAA", "CCCCCCCCCCCC", "GGGGGGGGGGGG"][..]),
+        ("five", Flags::REVERSE_COMPLEMENTED, &["AAAAAAAAAAAA", "TTTTTTTTTTTT"][..]),
+    ] {
+        let bam = file(&format!("{library}.bam"));
+        let archive = file(&format!("{library}.aie"));
+        let header = sam::Header::builder()
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZero::new(2_000_000).unwrap()),
+            )
+            .build();
+        let mut writer = bam::io::Writer::new(std::fs::File::create(&bam).unwrap());
+        writer.write_header(&header).unwrap();
+        for umi in umis {
+            let record = double_spliced_record_with_flags(umi, 101, umi, flags);
+            writer.write_alignment_record(&header, &record).unwrap();
+        }
+        writer.try_finish().unwrap();
+        let mut ingest = Command::new(bin);
+        ingest.arg("ingest-archive").arg(&bam).arg("--whitelist").arg(file("whitelist.txt"));
+        run({ ingest.arg("--out").arg(&archive); ingest });
+        build.arg("--sample").arg(format!("{library}={}", archive.display()));
+    }
+    run(build);
+
+    let search = |options: &[&str]| {
+        let mut command = Command::new(bin);
+        command.args(["collection", "find-events"]).arg(file("mixed.aicollection"));
+        command.args(["--kind", "junction", "--min-support", "1", "--format", "json"]);
+        command.args(options).current_dir(&scratch.0);
+        command
+    };
+    // Entity, samples, donors, molecules, and those with alignments of either strand.
+    let entities = |options: &[&str]| -> Vec<(String, [u64; 5])> {
+        let result: serde_json::Value =
+            serde_json::from_slice(&run(search(options)).stdout).unwrap();
+        let tables = result["data"]["tables"].as_array().unwrap();
+        let table = tables.iter().find(|table| table["name"] == "entities").unwrap();
+        let fields = table["schema"]["fields"].as_array().unwrap();
+        let column = |name: &str| fields.iter().position(|field| field["name"] == name).unwrap();
+        let columns = [
+            "exact_samples",
+            "exact_donors",
+            "exact_umi_classes",
+            "forward_alignment_umi_classes",
+            "reverse_alignment_umi_classes",
+        ]
+        .map(column);
+        let rows = table["rows"].as_array().unwrap().iter();
+        rows.map(|row| {
+            let id = row[column("entity_id")].as_str().unwrap().to_owned();
+            (id, columns.map(|column| row[column].as_u64().unwrap()))
+        })
+        .collect()
+    };
+    let annotation =
+        ["--annotation", "genes.gtf", "--assembly", "test", "--annotation-label", "test"];
+    let novel = [&annotation[..], &["--novel-only"]].concat();
+
+    // One rule for both splits every junction, and calls the half of the 5' library novel.
+    let row = |id: &str, counts| (id.to_owned(), counts);
+    assert_eq!(
+        entities(&[]),
+        [
+            row("junction:chr1:+:125-225", [1, 1, 3, 3, 0]),
+            row("junction:chr1:+:250-350", [1, 1, 3, 3, 0]),
+            row("junction:chr1:-:125-225", [1, 1, 2, 0, 2]),
+            row("junction:chr1:-:250-350", [1, 1, 2, 0, 2]),
+        ]
+    );
+    assert_eq!(entities(&novel).len(), 2);
+    assert_eq!(entities(&["--min-donors", "2"]), []);
+
+    std::fs::write(file("strands.tsv"), "sample\tsolo_strand\nfive\treverse\nthree\tforward\n")
+        .unwrap();
+    let mixed = ["--library-strands", "strands.tsv"];
+    let joined = [
+        row("junction:chr1:+:125-225", [2, 2, 5, 3, 2]),
+        row("junction:chr1:+:250-350", [2, 2, 5, 3, 2]),
+    ];
+    assert_eq!(entities(&mixed), joined);
+    assert_eq!(entities(&[&mixed[..], &["--min-donors", "2"]].concat()), joined);
+    assert_eq!(entities(&[&mixed[..], &annotation].concat()), joined);
+    assert_eq!(entities(&[&mixed[..], &novel].concat()), []);
+
+    // The same strand for all is what --solo-strand does.
+    std::fs::write(file("same.tsv"), "sample\tsolo_strand\nfive\treverse\nthree\treverse\n")
+        .unwrap();
+    assert_eq!(
+        entities(&["--library-strands", "same.tsv"]),
+        entities(&["--solo-strand", "reverse"])
+    );
+
+    for (text, message) in [
+        ("sample\tstrand\n", "header must be exactly"),
+        ("sample\tsolo_strand\nfive\treverse\n", "omit collection sample(s): three"),
+        ("sample\tsolo_strand\nfive\tunstranded\n", "line 2 must be"),
+        ("sample\tsolo_strand\nsix\treverse\n", "unknown sample six"),
+        ("sample\tsolo_strand\nfive\treverse\nfive\treverse\n", "repeat sample five"),
+    ] {
+        std::fs::write(file("bad.tsv"), text).unwrap();
+        let output = search(&["--library-strands", "bad.tsv"]).output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(message), "{error}");
+    }
+    let both = search(&["--library-strands", "strands.tsv", "--solo-strand", "reverse"]);
+    assert!(!{ both }.output().unwrap().status.success());
+}
+
 const GRAPH_TEST_UMIS: [&str; 18] = [
     "AAAAAAAAAAAA",
     "CCCCCCCCCCCC",

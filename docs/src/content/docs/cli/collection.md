@@ -216,6 +216,35 @@ The summary and provenance record
 `multimapper_placements_included=false`, and
 `multimapper_alternatives_available_to_search=false`.
 
+### Collections that mix 3′ and 5′ libraries
+
+Reads of 10x 3′ libraries align along their transcript, those of 5′ libraries
+against it. `--solo-strand` describes every library of the collection, so with a
+mixture it splits each splice event over both strands, counts its donors
+separately, and compares part of the evidence with the wrong strand of the
+annotation: annotated junctions then appear to be novel. List the strands of the
+libraries instead:
+
+```tsv
+sample	solo_strand
+blood_3p	forward
+blood_5p	reverse
+```
+
+```sh
+aie collection find-events atlas.aicollection --kind junction \
+  --library-strands strands.tsv --design donors.tsv --min-donors 10
+```
+
+Every library of the collection must appear once, as `forward` or `reverse`.
+Events are then found and filtered by transcript strand across all libraries;
+the two `*_alignment_umi_classes` columns still count alignment orientations.
+Terminal tails exist for forward cDNA reads only: a `terminal-tail` search
+accepts reverse libraries whose archives hold no tails, and refuses others. The
+provenance records the content hash of the file.
+
+### Entities and evidence
+
 The supported entities are `junction`, `alt-acceptor`, `alt-donor`, `cassette`,
 and `terminal-tail`; omitting `--kind` selects all five. In `forward` and
 `reverse` modes, splice entities are split by exact evidence strand before
@@ -389,6 +418,7 @@ rows on stderr. These are timing diagnostics, not scientific results.
 | `find-events` | `--annotation-digest <DIGEST>` | — | Require an exact `blake3:<64 lowercase hex>` annotation digest |
 | `find-events` | `--novel-only` | off | Keep only annotation-incompatible entities |
 | `find-events` | `--solo-strand <MODE>` | `forward` | Alignment/transcript strand relationship; `unstranded` coalesces junction/cassette orientations into strand `.` before filtering |
+| `find-events` | `--library-strands <TSV>` | — | Strand of each library, as `sample<TAB>solo_strand` with `forward` or `reverse`, instead of `--solo-strand` |
 | `find-events` | `--max-candidates <N>` | `100000` | Fail rather than truncate above this derived-candidate limit |
 | `find-events` | `--max-candidates-considered <N>` | `1000000` | Fail when attempted splice definitions exceed this bound, even when recurrence filters reject them |
 | `find-events` | `--max-routed-entries <N>` | `10000000` | Fail before exact-plan materialization when candidate/archive associations plus chunk postings exceed this bound |

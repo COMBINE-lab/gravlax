@@ -123,9 +123,13 @@ pub(super) struct Args {
     /// Keep only entities incompatible with every eligible transcript; requires --annotation.
     #[arg(long, requires = "annotation")]
     novel_only: bool,
-    /// STARsolo alignment/transcript strand relationship used for annotation compatibility.
+    /// STARsolo alignment/transcript strand relationship of every library in the collection.
     #[arg(long, value_enum, default_value_t = crate::archivecmd::SoloStrandArg::Forward)]
     solo_strand: crate::archivecmd::SoloStrandArg,
+    /// Strict TSV with header `sample<TAB>solo_strand` and `forward` or `reverse` for every
+    /// library, for collections that mix protocols such as 10x 3' and 5'.
+    #[arg(long, conflicts_with = "solo_strand")]
+    library_strands: Option<PathBuf>,
     /// Hard limit on retained routed splice candidates plus terminal clusters. Never truncates.
     #[arg(long, default_value_t = 100_000)]
     max_candidates: usize,
@@ -155,6 +159,18 @@ pub(super) struct Args {
 struct Design {
     donor_of_sample: Vec<usize>,
     donor_names: Vec<String>,
+    strands: LibraryStrands,
+    source: Option<PathBuf>,
+    content_blake3: Option<String>,
+}
+
+/// How the alignments of each library relate to the transcripts that they come from.
+#[derive(Clone, Debug)]
+struct LibraryStrands {
+    /// Reads of these libraries align opposite to their transcript.
+    reverse: Vec<bool>,
+    /// Alignments say nothing about the transcript strand.
+    unstranded: bool,
     source: Option<PathBuf>,
     content_blake3: Option<String>,
 }
@@ -234,11 +250,10 @@ struct Component {
 struct EntityKey {
     kind: SearchKind,
     chrom: u32,
-    /// Strand stored on source alignments and used while exact-routing molecules. `None` is the
-    /// explicit unstranded wildcard and coalesces both alignment orientations into one entity.
+    /// Transcript strand, which is that of the alignments of a forward library and opposite to
+    /// that of a reverse one. `None` is the explicit unstranded wildcard, reported as `.`, and
+    /// coalesces both alignment orientations into one entity.
     strand_rev: Option<bool>,
-    /// Transcript/evidence strand after applying STARsolo semantics; `None` is reported as `.`.
-    reported_strand_rev: Option<bool>,
     /// At most three: a junction has one, an alternative site two, a cassette three. Keeping them
     /// inline avoids one heap allocation per attempted definition, of which a cohort-wide search
     /// makes millions.
@@ -262,7 +277,7 @@ impl EntityKey {
             "{}:{}:{}:{coordinates}",
             self.kind.name(),
             chroms[self.chrom as usize],
-            match self.reported_strand_rev {
+            match self.strand_rev {
                 Some(true) => '-',
                 Some(false) => '+',
                 None => '.',
@@ -286,7 +301,7 @@ struct Target {
     entity: u32,
     component_bit: u8,
     side: u8,
-    /// Requested alignment strand: 0 accepts either orientation, 1 requires forward, 2 requires
+    /// Requested transcript strand: 0 accepts either orientation, 1 requires forward, 2 requires
     /// reverse. The encoding keeps the sort order of the `Option<bool>` it replaces.
     strand: u8,
 }
@@ -459,7 +474,11 @@ fn read_bound_text(path: &Path, label: &str) -> Result<(String, String)> {
     Ok((text, digest))
 }
 
-fn load_design(collection: &Collection, path: Option<&Path>) -> Result<Design> {
+fn load_design(
+    collection: &Collection,
+    path: Option<&Path>,
+    strands: LibraryStrands,
+) -> Result<Design> {
     let Some(path) = path else {
         return Ok(Design {
             donor_of_sample: (0..collection.archives.len()).collect(),
@@ -468,6 +487,7 @@ fn load_design(collection: &Collection, path: Option<&Path>) -> Result<Design> {
                 .iter()
                 .map(|row| row.id.clone())
                 .collect(),
+            strands,
             source: None,
             content_blake3: None,
         });
@@ -532,6 +552,61 @@ fn load_design(collection: &Collection, path: Option<&Path>) -> Result<Design> {
     Ok(Design {
         donor_of_sample: donor_of_sample.into_iter().map(Option::unwrap).collect(),
         donor_names,
+        strands,
+        source: Some(path.to_path_buf()),
+        content_blake3: Some(digest),
+    })
+}
+
+fn load_library_strands(
+    collection: &Collection,
+    solo_strand: crate::archivecmd::SoloStrandArg,
+    path: Option<&Path>,
+) -> Result<LibraryStrands> {
+    use crate::archivecmd::SoloStrandArg;
+    let Some(path) = path else {
+        let reverse = matches!(solo_strand, SoloStrandArg::Reverse);
+        return Ok(LibraryStrands {
+            reverse: vec![reverse; collection.archives.len()],
+            unstranded: matches!(solo_strand, SoloStrandArg::Unstranded),
+            source: None,
+            content_blake3: None,
+        });
+    };
+    let (text, digest) = read_bound_text(path, "library strands")?;
+    let mut lines = text.lines().map(|line| line.trim_end_matches('\r'));
+    if lines.next() != Some("sample\tsolo_strand") {
+        bail!("library strands header must be exactly: sample<TAB>solo_strand");
+    }
+    let mut reverse = vec![None; collection.archives.len()];
+    for (index, line) in lines.enumerate() {
+        let line_no = index + 2;
+        let (sample, value) = match line.split_once('\t') {
+            Some((sample, "forward")) => (sample, false),
+            Some((sample, "reverse")) => (sample, true),
+            _ => bail!("library strands line {line_no} must be sample<TAB>forward or reverse"),
+        };
+        let slot = collection
+            .archives
+            .iter()
+            .position(|archive| archive.id == sample)
+            .with_context(|| {
+                format!("library strands line {line_no} names unknown sample {sample}")
+            })?;
+        if reverse[slot].replace(value).is_some() {
+            bail!("library strands repeat sample {sample}");
+        }
+    }
+    let missing: Vec<&str> = std::iter::zip(&collection.archives, &reverse)
+        .filter(|(_, value)| value.is_none())
+        .map(|(archive, _)| archive.id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        bail!("library strands omit collection sample(s): {}", missing.join(", "));
+    }
+    Ok(LibraryStrands {
+        reverse: reverse.into_iter().flatten().collect(),
+        unstranded: false,
         source: Some(path.to_path_buf()),
         content_blake3: Some(digest),
     })
@@ -803,36 +878,16 @@ fn component(coordinate: Coordinate, side: ComponentSide) -> Component {
     Component { coordinate, side }
 }
 
-fn reported_strand(
-    solo_strand: crate::archivecmd::SoloStrandArg,
-    alignment_strand_rev: bool,
-) -> bool {
-    match solo_strand {
-        crate::archivecmd::SoloStrandArg::Forward
-        | crate::archivecmd::SoloStrandArg::Unstranded => alignment_strand_rev,
-        crate::archivecmd::SoloStrandArg::Reverse => !alignment_strand_rev,
-    }
-}
-
-fn candidate_strands(
-    solo_strand: crate::archivecmd::SoloStrandArg,
-) -> Vec<(Option<bool>, Option<bool>)> {
-    match solo_strand {
-        crate::archivecmd::SoloStrandArg::Unstranded => vec![(None, None)],
-        crate::archivecmd::SoloStrandArg::Forward => {
-            vec![(Some(false), Some(false)), (Some(true), Some(true))]
-        }
-        crate::archivecmd::SoloStrandArg::Reverse => {
-            vec![(Some(false), Some(true)), (Some(true), Some(false))]
-        }
-    }
+/// Transcript strands that an event is looked for on.
+fn candidate_strands(unstranded: bool) -> &'static [Option<bool>] {
+    if unstranded { &[None] } else { &[Some(false), Some(true)] }
 }
 
 fn discover_candidates(
     rows: &[GlobalJunction],
     kinds: &BTreeSet<SearchKind>,
     design: &Design,
-    solo_strand: crate::archivecmd::SoloStrandArg,
+    unstranded: bool,
     thresholds: CandidateThresholds,
 ) -> Result<CandidateDiscovery> {
     if thresholds.max_candidates == 0 {
@@ -855,12 +910,11 @@ fn discover_candidates(
 
     if kinds.contains(&SearchKind::Junction) {
         for coordinate in &eligible {
-            for (strand_rev, reported_strand_rev) in candidate_strands(solo_strand) {
+            for &strand_rev in candidate_strands(unstranded) {
                 builder.push(EntityKey {
                     kind: SearchKind::Junction,
                     chrom: coordinate.chrom,
                     strand_rev,
-                    reported_strand_rev,
                     components: smallvec::smallvec![component(*coordinate, ComponentSide::Support)],
                 })?;
             }
@@ -910,8 +964,7 @@ fn discover_candidates(
                             ComponentSide::Exclude,
                         ),
                     ];
-                    for alignment_strand_rev in [false, true] {
-                        let transcript_rev = reported_strand(solo_strand, alignment_strand_rev);
+                    for transcript_rev in [false, true] {
                         let kind = if transcript_rev {
                             SearchKind::AltDonor
                         } else {
@@ -921,8 +974,7 @@ fn discover_candidates(
                             builder.push(EntityKey {
                                 kind,
                                 chrom,
-                                strand_rev: Some(alignment_strand_rev),
-                                reported_strand_rev: Some(transcript_rev),
+                                strand_rev: Some(transcript_rev),
                                 components: components.clone(),
                             })?;
                         }
@@ -954,8 +1006,7 @@ fn discover_candidates(
                             ComponentSide::Exclude,
                         ),
                     ];
-                    for alignment_strand_rev in [false, true] {
-                        let transcript_rev = reported_strand(solo_strand, alignment_strand_rev);
+                    for transcript_rev in [false, true] {
                         let kind = if transcript_rev {
                             SearchKind::AltAcceptor
                         } else {
@@ -965,8 +1016,7 @@ fn discover_candidates(
                             builder.push(EntityKey {
                                 kind,
                                 chrom,
-                                strand_rev: Some(alignment_strand_rev),
-                                reported_strand_rev: Some(transcript_rev),
+                                strand_rev: Some(transcript_rev),
                                 components: components.clone(),
                             })?;
                         }
@@ -1003,12 +1053,11 @@ fn discover_candidates(
                     // Both flanks come directly from the two sorted catalogue maps, so every
                     // tuple reaching this loop is an actual candidate definition and consumes
                     // the same hard attempted-candidate budget as the quadratic event kinds.
-                    for (strand_rev, reported_strand_rev) in candidate_strands(solo_strand) {
+                    for &strand_rev in candidate_strands(unstranded) {
                         builder.push(EntityKey {
                             kind: SearchKind::Cassette,
                             chrom: skip.chrom,
                             strand_rev,
-                            reported_strand_rev,
                             components: smallvec::smallvec![
                                 component(left, ComponentSide::Include),
                                 component(right, ComponentSide::Include),
@@ -1358,7 +1407,15 @@ fn entity_hit_slices(hits: &[u64], parts: usize) -> Vec<&[u64]> {
 struct ChunkMatch<'a> {
     shapes: &'a [evidence_io::archive::Shape],
     wanted: &'a ChunkTargets,
+    library: LibraryMatch<'a>,
+}
+
+/// What the chunks of one library are matched with.
+#[derive(Clone, Copy)]
+struct LibraryMatch<'a> {
     arena: &'a [Target],
+    /// Alignments of the library are opposite to their transcript.
+    reverse: bool,
     budget: &'a ExactMatchBudget,
 }
 
@@ -1384,12 +1441,13 @@ fn collect_placement_targets(
             .context("junction acceptor coordinate overflow")?;
         if let Some(&(start, end)) = chunk.wanted.get(&(donor, acceptor)) {
             let targets = chunk
+                .library
                 .arena
                 .get(start as usize..end as usize)
                 .context("routed target range is outside the shared target arena")?;
-            chunk.budget.claim(targets.len())?;
+            chunk.library.budget.claim(targets.len())?;
             for target in targets {
-                if target.accepts(strand_rev) {
+                if target.accepts(strand_rev != chunk.library.reverse) {
                     scratch.push((
                         target.entity,
                         target.side | (target.component_bit << EXACT_HIT_COMPONENT_SHIFT),
@@ -1483,8 +1541,7 @@ fn archive_packed_hits(
     chunks: &[ChunkInfo],
     selected: &[usize],
     chunk_wanted: &[ChunkTargets],
-    arena: &[Target],
-    budget: &ExactMatchBudget,
+    library: LibraryMatch<'_>,
     shift: u32,
 ) -> Result<Vec<ChunkHits>> {
     let reader = archive.chunks(selected.iter().copied(), false)?;
@@ -1506,8 +1563,7 @@ fn archive_packed_hits(
                 let matcher = ChunkMatch {
                     shapes: &shapes,
                     wanted: &chunk_wanted[chunk_index],
-                    arena,
-                    budget,
+                    library,
                 };
                 for molecule in &molecules {
                     molecule_packed_hits(molecule, matcher, &mut scratch, &mut hits)?;
@@ -1649,10 +1705,9 @@ fn exact_archive(
     collection: &Collection,
     sample: usize,
     routes: &[RoutedTarget],
-    arena: &[Target],
+    library: LibraryMatch<'_>,
     groups: &Groups,
     candidates: &[Candidate],
-    budget: &ExactMatchBudget,
 ) -> Result<(ArchiveExact, Vec<ArchiveEntityExact>)> {
     let entry = &collection.archives[sample];
     let chunks = chunk_infos(entry);
@@ -1696,8 +1751,7 @@ fn exact_archive(
         &chunks,
         &selected,
         &chunk_wanted,
-        arena,
-        budget,
+        library,
         shift,
     )?;
     drop(chunk_wanted);
@@ -1839,10 +1893,13 @@ fn reduce_exact(
             collection,
             sample,
             &plan.per_archive[sample],
-            &plan.targets,
+            LibraryMatch {
+                arena: &plan.targets,
+                reverse: design.strands.reverse[sample],
+                budget,
+            },
             groups,
             candidates,
-            budget,
         )?;
         let donor = u32::try_from(design.donor_of_sample[sample])
             .context("biological donor index exceeds u32")?;
@@ -2307,6 +2364,12 @@ fn scan_terminal_tails(
         .map(|sample| plan_tail_archive(collection, sample))
         .collect::<Result<_>>()?;
     plans.sort_unstable_by_key(|plan| plan.sample);
+    if let Some(plan) = plans.iter().find(|plan| plan.available && design.strands.reverse[plan.sample]) {
+        bail!(
+            "library {} is declared reverse, but the terminal tails in its archive were extracted from forward-cDNA reads; search without --kind terminal-tail or correct the library strands",
+            collection.archives[plan.sample].id,
+        );
+    }
     let declared_selected_molecules = plans.iter().try_fold(0u64, |sum, plan| {
         sum.checked_add(plan.declared_selected_molecules)
             .context("terminal-tail declared selected-molecule count overflow")
@@ -2659,15 +2722,6 @@ fn load_annotation(
     })
 }
 
-fn transcript_accepted(
-    solo_strand: anno::assign::SoloStrand,
-    observed_strands: [u32; 2],
-    transcript_rev: bool,
-) -> bool {
-    (observed_strands[0] > 0 && solo_strand.accepts(false, transcript_rev))
-        || (observed_strands[1] > 0 && solo_strand.accepts(true, transcript_rev))
-}
-
 fn side_components(key: &EntityKey) -> Vec<Vec<Coordinate>> {
     if key.kind.is_junction() {
         return vec![key
@@ -2708,8 +2762,6 @@ fn assign_gap_primary(gap: &mut GapClassification) {
 fn classify_gap(
     annotation: &AnnotationIndex,
     candidate: &Candidate,
-    exact: &EntityExact,
-    solo_strand: anno::assign::SoloStrand,
     budget: &AnnotationComparisonBudget,
 ) -> Result<GapClassification> {
     let start = candidate
@@ -2741,7 +2793,7 @@ fn classify_gap(
             .context("annotation comparison count overflow")?,
     )?;
     let accepted = |transcript: &AnnotationTranscript| {
-        transcript_accepted(solo_strand, exact.strand_umis, transcript.strand_rev)
+        candidate.key.strand_rev.is_none_or(|strand_rev| strand_rev == transcript.strand_rev)
     };
     let mut incompatible_path_overlap = false;
     let mut side_match_sets = Vec::new();
@@ -3458,7 +3510,7 @@ fn stream_result<W: Write>(
                     row.string(&candidate.key.id(&data.collection.chroms))?;
                     row.string(candidate.key.kind.name())?;
                     row.string(&data.collection.chroms[candidate.key.chrom as usize])?;
-                    row.string(match candidate.key.reported_strand_rev {
+                    row.string(match candidate.key.strand_rev {
                         Some(true) => "-",
                         Some(false) => "+",
                         None => ".",
@@ -3847,7 +3899,7 @@ fn human_output(data: &OutputData<'_>) {
             candidate.key.id(&data.collection.chroms),
             candidate.key.kind.name(),
             data.collection.chroms[candidate.key.chrom as usize],
-            match candidate.key.reported_strand_rev {
+            match candidate.key.strand_rev {
                 Some(true) => "-",
                 Some(false) => "+",
                 None => ".",
@@ -3905,7 +3957,9 @@ pub(super) fn run(args: Args) -> Result<()> {
     if args.min_group_umis == 0 {
         bail!("--min-group-umi-classes must be at least 1");
     }
-    let design = load_design(collection, args.design.as_deref())?;
+    let strands =
+        load_library_strands(collection, args.solo_strand, args.library_strands.as_deref())?;
+    let design = load_design(collection, args.design.as_deref(), strands)?;
     if args.min_donors == 0 || args.min_donors > design.donor_names.len() {
         bail!(
             "--min-donors must be between 1 and the {} biological donors",
@@ -3970,7 +4024,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         &catalogue,
         &kinds,
         &design,
-        args.solo_strand,
+        design.strands.unstranded,
         CandidateThresholds {
             min_support: args.min_support,
             min_samples: args.min_samples,
@@ -4038,7 +4092,6 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     clock.lap(|s| &mut s.terminal_tails, |r| &mut r.terminal_tails);
 
-    let solo_strand: anno::assign::SoloStrand = args.solo_strand.into();
     let gap: Vec<Option<GapClassification>> = candidates
         .iter()
         .enumerate()
@@ -4055,7 +4108,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             ) {
                 return Ok(None);
             }
-            classify_gap(annotation, candidate, entity_exact, solo_strand, budget).map(Some)
+            classify_gap(annotation, candidate, budget).map(Some)
         })
         .collect::<Result<_>>()?;
     let retained: Vec<usize> = candidates
@@ -4270,8 +4323,22 @@ pub(super) fn run(args: Args) -> Result<()> {
         parameters.insert("novel_only".into(), json!(args.novel_only));
         parameters.insert(
             "solo_strand".into(),
-            json!(format!("{:?}", args.solo_strand).to_ascii_lowercase()),
+            if design.strands.source.is_some() {
+                json!("per_library")
+            } else {
+                json!(format!("{:?}", args.solo_strand).to_ascii_lowercase())
+            },
         );
+        if let Some(path) = design.strands.source.as_deref() {
+            parameters.insert(
+                "library_strands_path".into(),
+                json!(uniform_path(path, "library strands")?),
+            );
+            parameters.insert(
+                "library_strands_content_blake3".into(),
+                json!(design.strands.content_blake3),
+            );
+        }
         if let Some(path) = design.source.as_deref() {
             parameters.insert(
                 "design_path".into(),
@@ -4389,8 +4456,11 @@ mod tests {
         let matcher = ChunkMatch {
             shapes,
             wanted,
-            arena,
-            budget,
+            library: LibraryMatch {
+                arena,
+                reverse: false,
+                budget,
+            },
         };
         molecule_packed_hits(molecule, matcher, &mut scratch, &mut hits)?;
         Ok(hits)
@@ -4449,10 +4519,20 @@ mod tests {
         }
     }
 
+    fn forward_strands() -> LibraryStrands {
+        LibraryStrands {
+            reverse: vec![false; 2],
+            unstranded: false,
+            source: None,
+            content_blake3: None,
+        }
+    }
+
     fn design() -> Design {
         Design {
             donor_of_sample: vec![0],
             donor_names: vec!["D1".to_owned()],
+            strands: forward_strands(),
             source: None,
             content_blake3: None,
         }
@@ -4519,7 +4599,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             &design(),
-            crate::archivecmd::SoloStrandArg::Forward,
+            false,
             CandidateThresholds {
                 min_support: 1,
                 min_samples: 1,
@@ -4585,6 +4665,7 @@ mod tests {
         let design = Design {
             donor_of_sample: vec![0, 1],
             donor_names: vec!["D1".to_owned(), "D2".to_owned()],
+            strands: forward_strands(),
             source: None,
             content_blake3: None,
         };
@@ -4592,7 +4673,7 @@ mod tests {
             &rows,
             &[SearchKind::AltAcceptor].into_iter().collect(),
             &design,
-            crate::archivecmd::SoloStrandArg::Forward,
+            false,
             CandidateThresholds {
                 min_support: 1,
                 min_samples: 2,
@@ -4614,7 +4695,7 @@ mod tests {
             &[junction(100, 200)],
             &[SearchKind::Junction].into_iter().collect(),
             &design(),
-            crate::archivecmd::SoloStrandArg::Unstranded,
+            true,
             CandidateThresholds {
                 min_support: 1,
                 min_samples: 1,
@@ -4627,7 +4708,6 @@ mod tests {
         .candidates;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].key.strand_rev, None);
-        assert_eq!(candidates[0].key.reported_strand_rev, None);
         assert_eq!(
             candidates[0].key.id(&["chr1".to_owned()]),
             "junction:chr1:.:100-200"
@@ -4689,6 +4769,7 @@ mod tests {
             annotation_digest: None,
             novel_only: false,
             solo_strand: crate::archivecmd::SoloStrandArg::Unstranded,
+            library_strands: None,
             max_candidates: 100,
             max_candidates_considered: 1_000,
             max_routed_entries: 10_000_000,
@@ -4723,7 +4804,6 @@ mod tests {
                 kind: SearchKind::Junction,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![component(
                     Coordinate {
                         chrom: 0,
@@ -4737,15 +4817,9 @@ mod tests {
             catalogue_samples: 1,
             catalogue_donors: 1,
         };
-        let exact = EntityExact {
-            strand_umis: [2, 0],
-            ..EntityExact::default()
-        };
         let gap = classify_gap(
             &annotation,
             &candidate,
-            &exact,
-            anno::assign::SoloStrand::Forward,
             &annotation_budget(),
         )
         .unwrap();
@@ -4775,7 +4849,6 @@ mod tests {
                 kind: SearchKind::Junction,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![component(
                     Coordinate {
                         chrom: 0,
@@ -4789,16 +4862,9 @@ mod tests {
             catalogue_samples: 1,
             catalogue_donors: 1,
         };
-        let exact = EntityExact {
-            strand_umis: [1, 0],
-            ..EntityExact::default()
-        };
-
         let missing = classify_gap(
             &annotation,
             &junction_candidate(100, 250),
-            &exact,
-            anno::assign::SoloStrand::Forward,
             &annotation_budget(),
         )
         .unwrap();
@@ -4841,7 +4907,6 @@ mod tests {
                 kind: SearchKind::Cassette,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![
                     component(
                         Coordinate {
@@ -4876,8 +4941,6 @@ mod tests {
         let overlap = classify_gap(
             &split_path_annotation,
             &path_candidate,
-            &exact,
-            anno::assign::SoloStrand::Forward,
             &annotation_budget(),
         )
         .unwrap();
@@ -4904,7 +4967,6 @@ mod tests {
                 kind: SearchKind::Junction,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![component(
                     Coordinate {
                         chrom: 0,
@@ -4918,15 +4980,9 @@ mod tests {
             catalogue_samples: 1,
             catalogue_donors: 1,
         };
-        let exact = EntityExact {
-            strand_umis: [1, 0],
-            ..EntityExact::default()
-        };
         let gap = classify_gap(
             &annotation,
             &candidate,
-            &exact,
-            anno::assign::SoloStrand::Forward,
             &annotation_budget(),
         )
         .unwrap();
@@ -4950,7 +5006,6 @@ mod tests {
                 kind: SearchKind::AltAcceptor,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![
                     component(
                         Coordinate {
@@ -4974,18 +5029,11 @@ mod tests {
             catalogue_samples: 1,
             catalogue_donors: 1,
         };
-        let exact = EntityExact {
-            strand_umis: [2, 0],
-            ..EntityExact::default()
-        };
-
         let same_gene =
             annotation_index(vec![transcript("G1", 100, 200), transcript("G1", 100, 300)]);
         let compatible = classify_gap(
             &same_gene,
             &candidate,
-            &exact,
-            anno::assign::SoloStrand::Forward,
             &annotation_budget(),
         )
         .unwrap();
@@ -4998,8 +5046,6 @@ mod tests {
         let incompatible = classify_gap(
             &disjoint_genes,
             &candidate,
-            &exact,
-            anno::assign::SoloStrand::Forward,
             &annotation_budget(),
         )
         .unwrap();
@@ -5016,7 +5062,6 @@ mod tests {
                 kind: SearchKind::AltAcceptor,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![
                     component(
                         Coordinate {
@@ -5071,6 +5116,7 @@ mod tests {
             annotation_digest: None,
             novel_only: false,
             solo_strand: crate::archivecmd::SoloStrandArg::Forward,
+            library_strands: None,
             max_candidates: 100,
             max_candidates_considered: 1_000,
             max_routed_entries: 10_000_000,
@@ -5100,7 +5146,6 @@ mod tests {
                 kind: SearchKind::Cassette,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![
                     component(
                         Coordinate {
@@ -5238,7 +5283,7 @@ mod tests {
             &rows,
             &[SearchKind::AltAcceptor].into_iter().collect(),
             &design(),
-            crate::archivecmd::SoloStrandArg::Forward,
+            false,
             CandidateThresholds {
                 min_support: 1,
                 min_samples: 2,
@@ -5264,7 +5309,7 @@ mod tests {
             &cassette_rows,
             &[SearchKind::Cassette].into_iter().collect(),
             &design(),
-            crate::archivecmd::SoloStrandArg::Forward,
+            false,
             CandidateThresholds {
                 min_support: 1,
                 min_samples: 2,
@@ -5440,7 +5485,7 @@ mod tests {
             shape_route_blocks: Vec::new(),
             encoded_shape_route_blocks: Vec::new(),
         };
-        let design = load_design(&collection, None).unwrap();
+        let design = load_design(&collection, None, forward_strands()).unwrap();
         assert_eq!(design.donor_of_sample, vec![0, 1]);
         assert_eq!(design.donor_names, vec!["A", "B"]);
     }
@@ -5483,7 +5528,6 @@ mod tests {
                 kind: SearchKind::Junction,
                 chrom,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![component(
                     Coordinate {
                         chrom,
@@ -5567,7 +5611,6 @@ mod tests {
                 kind: SearchKind::Junction,
                 chrom: 0,
                 strand_rev: Some(false),
-                reported_strand_rev: Some(false),
                 components: smallvec::smallvec![component(
                     Coordinate {
                         chrom: 0,

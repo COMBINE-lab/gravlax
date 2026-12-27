@@ -1059,4 +1059,28 @@ fn collection_tail_search_routes_exact_anchors_and_reports_mixed_capability() {
     assert!(
         String::from_utf8_lossy(&wrong_strand.stderr).contains("requires --solo-strand forward")
     );
+
+    // The same holds for each library with tails, but not for those without.
+    let strands = scratch.0.join("strands.tsv");
+    let tails = |core: &str, tail: &str| {
+        std::fs::write(
+            &strands,
+            format!("sample\tsolo_strand\ncore\t{core}\ntail\t{tail}\n"),
+        )
+        .unwrap();
+        let mut command = Command::new(bin);
+        command.args(["collection", "find-events"]).arg(&collection);
+        command.args(["--kind", "terminal-tail", "--format", "json", "--library-strands"]);
+        command.arg(&strands).output().unwrap()
+    };
+    let tables = |output: &std::process::Output| -> serde_json::Value {
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        result["data"]["tables"].clone()
+    };
+    assert_eq!(tables(&tails("reverse", "forward")), tables(&search));
+    let reverse = tails("forward", "reverse");
+    assert!(!reverse.status.success());
+    assert!(
+        String::from_utf8_lossy(&reverse.stderr).contains("library tail is declared reverse")
+    );
 }
