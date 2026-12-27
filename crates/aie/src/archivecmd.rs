@@ -5,6 +5,7 @@
 pub(crate) mod annotationcompare;
 pub(crate) mod transcriptec;
 mod read;
+mod rewrite;
 pub(crate) mod v2;
 mod write;
 
@@ -198,7 +199,7 @@ pub struct IngestArgs {
     pub out: PathBuf,
     #[arg(long, default_value_t = 2_000)]
     pub locus_gap: u32,
-    #[arg(long, default_value_t = 19)]
+    #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
     pub zstd_level: i32,
     /// Genomic chunk size in megabases. Smaller chunks trade archive overhead for more selective
     /// regional reads; the ingest report prints the resulting archive size.
@@ -2758,6 +2759,20 @@ pub struct InspectArchiveArgs {
     pub output: Option<PathBuf>,
 }
 
+#[derive(Parser)]
+pub struct RewriteArchiveArgs {
+    /// Archive of Gravlax 0.3 or later.
+    pub archive: PathBuf,
+    /// New archive. Existing files are never overwritten.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Emit one versioned JSON record instead of a human-readable summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+const DEFAULT_ZSTD_LEVEL: i32 = 19;
+
 const INGEST_REPORT_SCHEMA: &str = "gravlax.archive.ingest-report.v1";
 const REPLAY_REPORT_SCHEMA: &str = "gravlax.archive.replay-report.v1";
 const SEAL_REPORT_SCHEMA: &str = "gravlax.archive.seal-report.v1";
@@ -4571,6 +4586,33 @@ pub fn run_split_archive(args: SplitArchiveArgs) -> Result<()> {
     Ok(())
 }
 
+/// Decode an archive completely and write it in the layout of this version.
+pub fn run_rewrite_archive(args: RewriteArchiveArgs) -> Result<()> {
+    let rewrite::Rewritten { source, output } = rewrite::rewrite(&args)?;
+    let identical = source.native_identity.blake3 == output.native_identity.blake3;
+    if args.json {
+        let value = serde_json::json!({
+            "schema": "gravlax.archive.rewrite.v1",
+            "input": args.archive,
+            "source": source,
+            "output": args.out,
+            "archive": output,
+            "same_identity": identical,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    println!(
+        "wrote {} ({} bytes, {}) from {} bytes; it reads back the same as the source{}",
+        args.out.display(),
+        output.file_bytes,
+        output.provenance_identity(),
+        source.file_bytes,
+        if identical { " and keeps its identity" } else { "" }
+    );
+    Ok(())
+}
+
 /// Retrofit a genome signature into an existing archive. Evidence sections are copied compressed
 /// byte-for-byte. Logical-v2 archives record a separate current-reference binding in `meta`;
 /// original alignment provenance is never rewritten by a later stamp.
@@ -4847,9 +4889,10 @@ mod barcode_block_tests {
             assert_eq!(some.cells_of([n - 1]).unwrap().name(n - 1), last);
             let one = some.reader().bytes_read() - opened;
             let sections = SectionReader::open(&path).unwrap();
+            // Each comes with its header.
             let size = |name: &str| {
                 let entries = sections.entries();
-                entries.iter().find(|entry| entry.0 == name).unwrap().3
+                entries.iter().find(|entry| entry.0 == name).unwrap().3 + name.len() as u64 + 17
             };
             assert_eq!(one, size("barcodes.2"));
             assert!(some.cells_of([n]).is_err());

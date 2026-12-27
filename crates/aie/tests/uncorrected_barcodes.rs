@@ -466,3 +466,26 @@ fn damage_to_the_region_stays_there() {
     fails(&mut split("uncorrected"), "digest mismatch");
     assert!(!scratch.path("uncorrected.aie").exists());
 }
+
+#[test]
+fn rewriting_keeps_both_parts() {
+    let scratch = Scratch::new("rewrite");
+    let [both, again] = ["both", "again"].map(|n| scratch.path(&format!("{n}.aie")));
+    ingest_both(&both);
+    run(aie().arg("rewrite-archive").arg(&both).arg("--out").arg(&again));
+    assert_eq!(std::fs::read(&both).unwrap(), std::fs::read(&again).unwrap());
+    fails(
+        aie().arg("rewrite-archive").arg(&both).arg("--out").arg(&again),
+        "refusing to overwrite",
+    );
+
+    // A damaged part is an error, and leaves nothing behind.
+    let mut bytes = std::fs::read(&both).unwrap();
+    let region = SectionReader::open(&both).unwrap().uncorrected().unwrap().unwrap();
+    let at = region.entries().iter().find(|entry| entry.0 == "c0").unwrap().1 as usize;
+    bytes[at + 40] ^= 1;
+    std::fs::write(&both, bytes).unwrap();
+    let out = scratch.path("none.aie");
+    fails(aie().arg("rewrite-archive").arg(&both).arg("--out").arg(&out), "digest mismatch");
+    assert!(!out.exists());
+}

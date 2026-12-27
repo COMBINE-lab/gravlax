@@ -327,7 +327,8 @@ queries that only need the identity of molecules decode half a chunk.
 
 ### Lazy open
 
-Opening an index reads only the header, chromosome table, and chunk directory;
+Opening an index takes a few reads, for the header, section directory, and
+chromosome table;
 dictionaries load on first use and cell-of-class blocks are decoded
 individually as classes are touched. Open cost is **~10 ms, independent of
 archive size**. Full replays decode chunks and cell-of-class blocks in

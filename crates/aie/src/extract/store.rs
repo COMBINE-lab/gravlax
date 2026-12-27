@@ -109,13 +109,13 @@ pub(super) struct Partition {
 }
 
 #[derive(Clone)]
-pub(super) struct Dictionaries {
-    pub(super) chrom_names: Vec<String>,
-    pub(super) chains: ChainDict,
-    pub(super) patterns: PatternDict,
-    pub(super) packed_cells: Vec<u32>,
-    pub(super) cell_names: Option<Vec<String>>,
-    pub(super) umi_len: u8,
+pub(crate) struct Dictionaries {
+    pub(crate) chrom_names: Vec<String>,
+    pub(crate) chains: ChainDict,
+    pub(crate) patterns: PatternDict,
+    pub(crate) packed_cells: Vec<u32>,
+    pub(crate) cell_names: Option<Vec<String>>,
+    pub(crate) umi_len: u8,
 }
 
 impl MoleculeStore {
@@ -518,6 +518,65 @@ impl MoleculeStore {
         }
         let class_ids = (0..n_classes).map(AtomicU32::new).collect();
         Self::settled(dictionaries, chunks, Vec::new(), class_ids, n_classes)
+    }
+
+    /// Store the records of an archive's chunks, which `decode` hands over one by one.
+    pub(crate) fn from_chunks(
+        dictionaries: Dictionaries,
+        heads: &[ChunkHead],
+        n_classes: u32,
+        decode: impl Fn(usize, &mut dyn FnMut(&Molecule) -> Result<()>) -> Result<()> + Sync,
+    ) -> Result<Self> {
+        let chunks = heads.par_iter().with_max_len(1).enumerate().map(|(index, &head)| {
+            let (mut bytes, mut at, mut fresh) = (Vec::new(), head.start, 0);
+            decode(index, &mut |m| {
+                put_molecule(&mut bytes, at, m)?;
+                at = m.anchor;
+                fresh += m.fresh as u32;
+                Ok(())
+            })?;
+            bytes.shrink_to_fit();
+            Ok(Chunk {
+                head,
+                fresh,
+                pattern_base: 0,
+                bytes,
+            })
+        });
+        let chunks = chunks.collect::<Result<_>>()?;
+        let class_ids = (0..n_classes).map(AtomicU32::new).collect();
+        Self::settled(dictionaries, chunks, Vec::new(), class_ids, n_classes)
+    }
+
+    /// Whether another store has the same records, cells and dictionaries.
+    pub(crate) fn holds_the_same_as(&self, other: &Self) -> Result<bool> {
+        if self.chrom_names != other.chrom_names
+            || self.packed_cells != other.packed_cells
+            || self.cell_names != other.cell_names
+            || self.chains != other.chains
+            || self.patterns != other.patterns
+            || self.class_cells != other.class_cells
+            || self.class_starts != other.class_starts
+            || self.chunks.len() != other.chunks.len()
+        {
+            return Ok(false);
+        }
+        // Stored ids may differ from those of the dictionaries, so compare visited records.
+        let records = |store: &Self, chunk: &Chunk| -> Result<Vec<u8>> {
+            let (mut bytes, mut at) = (Vec::with_capacity(chunk.bytes.len()), chunk.head.start);
+            store.visit(chunk, |m| {
+                put_molecule(&mut bytes, at, m)?;
+                at = m.anchor;
+                Ok(())
+            })?;
+            Ok(bytes)
+        };
+        let same = self.chunks.par_iter().zip(&other.chunks).map(|(a, b)| {
+            Ok(a.head == b.head
+                && a.pattern_base == b.pattern_base
+                && records(self, a)? == records(other, b)?)
+        });
+        same.try_reduce(|| true, |a, b| Ok(a && b))
     }
 
     /// Forget the UMI values once [`MoleculeStore::umi_evidence`] has been derived from them.

@@ -4237,8 +4237,8 @@ fn collection_routes_exact_queries_and_guards_archive_identity() {
         .arg("--json");
     assert!(!noncanonical_query.output().unwrap().status.success());
 
-    // A same-length inline-header change is rejected by directory/header authentication,
-    // independently of filesystem identity or restored timestamps.
+    // Checking the contents of the sources finds a changed byte in a section header, whatever the
+    // timestamps say. The directory, which other uses rely on, is unharmed.
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt as _;
@@ -4258,7 +4258,8 @@ fn collection_routes_exact_queries_and_guards_archive_identity() {
     }
     let mut stale = Command::new(bin);
     stale.arg("collection").arg("inspect").arg(&collection);
-    let stale = stale.output().unwrap();
+    assert!(stale.output().unwrap().status.success());
+    let stale = stale.arg("--verify-content").output().unwrap();
     assert!(!stale.status.success());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("inconsistent inline name length"));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("inline header"));
 }

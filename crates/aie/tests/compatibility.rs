@@ -230,6 +230,53 @@ fn barcodes_moved_to_sections_of_their_own() {
     }
 }
 
+/// Nothing but the archive is needed to bring it to the layout of this version.
+#[test]
+fn rewriting_an_earlier_archive_gives_what_its_reads_give() {
+    let scratch = Scratch::new("rewrite");
+    let rewrite = |from: &Path, to: &Path| {
+        let mut command = aie(4);
+        command.arg("rewrite-archive").arg(from).arg("--out").arg(to);
+        command.arg("--json").output().unwrap()
+    };
+    let contents = |path: &Path| -> BTreeMap<String, Vec<u8>> {
+        let mut sections: BTreeMap<_, _> = read_sections(path).unwrap().into_iter().collect();
+        // It still says which version read the alignments.
+        sections.remove(PROVENANCE).unwrap();
+        sections
+    };
+    for (name, like) in WITH_ONE_BARCODE_SECTION {
+        let [new, rewritten, again] =
+            ["new", "rewritten", "again"].map(|n| scratch.0.join(format!("{name}-{n}.aie")));
+        ingest(ARCHIVES[like].1, 4, &new);
+        let old = data(&format!("{name}.aie"));
+        let out = rewrite(&old, &rewritten);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(contents(&rewritten) == contents(&new), "{name}");
+        assert_eq!(
+            read_sections(&old).unwrap().into_iter().find(|s| s.0 == PROVENANCE),
+            read_sections(&rewritten).unwrap().into_iter().find(|s| s.0 == PROVENANCE)
+        );
+        assert!(doctor(&rewritten));
+
+        // There is nothing left to change.
+        let out = rewrite(&rewritten, &again);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["same_identity"], true);
+        let bytes = |path| std::fs::read(path).unwrap();
+        assert!(bytes(&rewritten) == bytes(&again));
+        assert!(!rewrite(&old, &again).status.success());
+        assert!(bytes(&rewritten) == bytes(&again));
+    }
+    // The layout before that has no splice chains to carry over.
+    let out = rewrite(&data("hybrid.aie"), &scratch.0.join("none.aie"));
+    assert!(!out.status.success());
+    let message = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(message.contains("build it again from its alignments"), "{message}");
+    let left = std::fs::read_dir(&scratch.0).unwrap().count();
+    assert_eq!(left, 3 * WITH_ONE_BARCODE_SECTION.len());
+}
+
 #[test]
 fn counting_from_the_reads_themselves_gives_the_same_matrices() {
     let scratch = Scratch::new("reads");

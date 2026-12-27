@@ -543,6 +543,21 @@ impl ChunkReader<'_> {
         }
     }
 
+    /// Visit the records of one chunk as the archive numbers their cells, classes, splice chains and
+    /// patterns. Terminal tails are not among them.
+    pub(super) fn molecules(
+        &self,
+        index: usize,
+        info: &ChunkInfo,
+        visit: impl FnMut(&mut Molecule) -> Result<()>,
+    ) -> Result<()> {
+        let Codec::V3(native) = self.codec else {
+            bail!("records of the older archive layout have no splice chains");
+        };
+        let (raw, chains) = (self.raw(index)?, native.chains(index)?);
+        self.decode(native, &raw, info, chains, Detail::Full, visit)
+    }
+
     fn identities(&self, index: usize, info: &ChunkInfo) -> Result<Vec<MoleculeIdentity>> {
         let raw = self.raw(index)?;
         match self.codec {
@@ -630,7 +645,7 @@ impl ChunkReader<'_> {
 }
 
 impl ChunkInfo {
-    fn head(&self) -> ChunkHead {
+    pub(super) fn head(&self) -> ChunkHead {
         ChunkHead {
             chrom: self.chrom,
             start: self.bin_start,
@@ -896,6 +911,20 @@ impl Dicts {
             .into_iter()
             .map(|(field, n)| (field, n as u64))
             .collect()
+    }
+
+    /// Splice chains and multimapper patterns of the current layout.
+    pub(super) fn native(&self) -> Result<(&ChainDict, &PatternDict)> {
+        match &self.codec {
+            Codec::V3(native) => Ok((
+                &native.chains,
+                native.patterns.as_ref().context("multimapper patterns are not loaded")?,
+            )),
+            Codec::V2(_) => bail!(
+                "this archive has the layout of Gravlax 0.2 or earlier, which cannot be rewritten; \
+                 build it again from its alignments"
+            ),
+        }
     }
 
     /// Dictionaries of the older layout, for experiments with its encoding.

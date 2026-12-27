@@ -1,13 +1,14 @@
 ---
 title: Archive identity and sealing
-description: Inspect authenticated archive identities, separate the parts of an archive, and migrate legacy v1 containers to rooted v2.
+description: Inspect authenticated archive identities, separate the parts of an archive, bring an archive to the current layout, and migrate legacy v1 containers to rooted v2.
 ---
 
 `inspect-archive` reports the identity of an `.aie` archive. `seal-archive`
 copies a legacy seekable v1 container into the authenticated v2 container
 without decompressing, recompressing, or changing its encoded section
 payloads. `split-archive` separates the molecules with corrected and with
-uncorrected barcodes.
+uncorrected barcodes. `rewrite-archive` writes an archive again in the layout of
+the current version.
 
 ## Inspect an archive
 
@@ -79,6 +80,28 @@ without `--keep-uncorrected`. Both files are ordinary archives that every comman
 accepts. The original stays unchanged, and existing files are not replaced.
 `--json` prints a `gravlax.archive.split.v1` record with the identity and size of
 each part.
+
+## Bring an archive to the current layout
+
+```sh
+aie rewrite-archive old.aie --out new.aie
+```
+
+The archive is decoded completely and encoded again, with both of its parts if it
+has two. This needs neither the alignments nor the reads, so they do not have to
+be kept for later versions of Gravlax. The new archive has the records, cells, UMI
+evidence, terminal tails, optional indexes and provenance of the old one, and it is
+the file that `ingest-archive` would write now, except that its provenance still
+names the version that read the alignments. Before the new file gets its name, it is
+read back and compared with the source. The source stays unchanged, and existing
+files are not replaced. `--json` prints a `gravlax.archive.rewrite.v1` record.
+
+An archive that already has the current layout gives an identical file, which also
+makes this a complete check of an archive: every record was decoded, and nothing in
+the file remained unexplained. Collections have to be built again from the new
+archives if their identities changed.
+
+Archives of Gravlax 0.2 and earlier cannot be rewritten. They stay readable.
 
 ## Seal a legacy archive
 

@@ -22,7 +22,7 @@ mod store;
 mod tail;
 
 pub(crate) use legacy::UmiEvidence;
-pub(crate) use store::MoleculeStore;
+pub(crate) use store::{Dictionaries, MoleculeStore};
 
 use crate::rows::{BarcodeMode, ConsumedFileIdentity};
 use anyhow::{bail, Context, Result};
