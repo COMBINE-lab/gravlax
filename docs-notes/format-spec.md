@@ -83,9 +83,10 @@ directory offset, and the exact directory bytes. It therefore commits section na
 physical offsets, raw and compressed lengths, and every compressed-payload digest. This is a
 content commitment, not a publisher signature.
 
-Opening a v2 archive verifies the footer and root, requires a contiguous canonical section layout,
-and checks every directory entry against its inline section header. It does not read unrelated
-payloads. When a section is selected, the reader hashes its exact compressed bytes, compares that
+Opening a v2 archive verifies the footer and root and requires a contiguous canonical section
+layout. This takes a read each for the container header, the footer and the directory, however many
+sections there are. When a section is selected, its inline header is read together with its payload
+and must agree with the directory entry. The reader hashes the exact compressed bytes, compares that
 digest with the authenticated directory entry, and then performs bounded decompression to exactly
 the declared raw length. `aie inspect-archive --verify-content` selects and verifies every payload.
 
@@ -117,9 +118,8 @@ have there. Readers derive it from the directory, without reading payloads. It f
   and adding or removing the region does not change it;
 - `aie split-archive` can write each part to a file of its own by copying compressed sections, and
   the native identity of that file is the identity of the part; and
-- payload digests are checked per part. Damaged payloads in one part leave the other usable. The
-  inline headers of the region are only compared with the directory when the region is opened, so
-  damage there does not affect the main part either.
+- payload digests are checked per part, like the inline headers. Damage in one part leaves the
+  other usable.
 
 `inspect-archive`, collections, reports and `--verify-content` queries use the identity of the part
 they read. Only `inspect-archive` and query plans refer to the root in the footer, as the identity

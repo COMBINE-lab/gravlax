@@ -17,6 +17,10 @@ This file records user-visible changes in each Gravlax release.
 - **Gravlax 0.3.0 cannot name the cells of new archives**: commands that need
   barcodes stop with `archive missing section barcodes`. Archives and collections
   of all earlier versions remain usable as they are.
+- Opening an archive takes a few reads instead of one per section. The header in
+  front of a section is compared with the directory when the section is read or
+  verified; damage to headers of other sections no longer keeps an archive from
+  opening. A junction query of 20 archives makes 365 reads instead of 57,000.
 - `rewrite-archive` brings archives of Gravlax 0.3.0 to the current layout without
   their alignments. It compares the new file with the source before it keeps it.
 

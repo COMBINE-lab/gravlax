@@ -4889,9 +4889,10 @@ mod barcode_block_tests {
             assert_eq!(some.cells_of([n - 1]).unwrap().name(n - 1), last);
             let one = some.reader().bytes_read() - opened;
             let sections = SectionReader::open(&path).unwrap();
+            // Each comes with its header.
             let size = |name: &str| {
                 let entries = sections.entries();
-                entries.iter().find(|entry| entry.0 == name).unwrap().3
+                entries.iter().find(|entry| entry.0 == name).unwrap().3 + name.len() as u64 + 17
             };
             assert_eq!(one, size("barcodes.2"));
             assert!(some.cells_of([n]).is_err());
