@@ -31,7 +31,7 @@ pub const UNCORRECTED_PREFIX: &str = "uncorrected/";
 /// Where the first section starts.
 const SECTIONS_START: u64 = 8;
 const V1_FOOTER_LEN: u64 = 12;
-const V2_FOOTER_LEN: u64 = 44;
+pub const V2_FOOTER_LEN: u64 = 44;
 const MAX_V2_SECTIONS: usize = 1_000_000;
 /// The largest raw section in the benchmark archive corpus was 100,768,566 bytes. This limit
 /// leaves more than fivefold headroom while preventing a tiny hostile frame from expanding toward
@@ -395,6 +395,20 @@ pub struct SectionReader {
 struct Region {
     directory: Vec<Entry>,
     digests: Vec<[u8; 32]>,
+}
+
+/// The directory root that the footer of a file states, if the file ends like a rooted archive.
+/// This tells for a few bytes which archive a file claims to be. Only a [`SectionReader`] checks
+/// the claim, and the root is that of the whole file, including a region of uncorrected barcodes.
+pub fn stated_root(mut file: &std::fs::File) -> Result<Option<[u8; 32]>> {
+    use std::io::{Seek, SeekFrom};
+    if file.metadata()?.len() < SECTIONS_START + V2_FOOTER_LEN {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-(V2_FOOTER_LEN as i64)))?;
+    let mut footer = [0u8; V2_FOOTER_LEN as usize];
+    file.read_exact(&mut footer)?;
+    Ok((&footer[40..] == b"AIED").then(|| footer[8..40].try_into().expect("32 bytes")))
 }
 
 impl SectionReader {
@@ -1355,6 +1369,25 @@ mod tests {
         assert_eq!(seekable.read("alpha").unwrap(), b"hello world hello world");
         assert!(seekable.verify_all_payloads().unwrap() > 0);
         std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn footers_state_the_root_of_rooted_files_only() {
+        let path = test_path("stated-root");
+        let stated = || stated_root(&std::fs::File::open(&path).unwrap()).unwrap();
+        write_v2(&path, &[("alpha", b"some evidence")]);
+        let root = SectionReader::open(&path).unwrap().file_commitment().unwrap();
+        assert_eq!(stated(), Some(root.digest));
+        // A region of uncorrected barcodes belongs to the file, but not to the main part.
+        write_parts(&path);
+        let reader = SectionReader::open(&path).unwrap();
+        assert_eq!(stated(), Some(reader.file_commitment().unwrap().digest));
+        assert_ne!(stated(), Some(reader.content_commitment().unwrap().digest));
+        for other in [&b""[..], &[0; 44], &[0; 200]] {
+            std::fs::write(&path, other).unwrap();
+            assert_eq!(stated(), None);
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

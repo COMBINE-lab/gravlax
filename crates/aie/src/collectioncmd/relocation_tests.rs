@@ -3,6 +3,39 @@ mod relocation {
     use super::*;
 
     #[test]
+    fn queries_recognize_archives_by_their_footer() {
+        let source = native_archive_fixture();
+        let local = load_local_archive("one".into(), source.clone(), None, false, 0).unwrap();
+        let collection = assemble_collection(vec![local], true, 1).unwrap();
+        let archive = &collection.archives[0];
+        let recognized = recognize_archive(archive, false).unwrap();
+        assert_eq!(recognized.total_bytes_read, evidence_io::format::V2_FOOTER_LEN);
+        assert_eq!(recognized.identity_content_bytes_read, 0);
+        assert!(recognize_archive(archive, true).unwrap().identity_content_bytes_read > 0);
+
+        // Damage to the directory matters to those queries only that open the archive.
+        let good = std::fs::read(&source).unwrap();
+        let mut damaged = good.clone();
+        let at = damaged.len() - evidence_io::format::V2_FOOTER_LEN as usize - 1;
+        damaged[at] ^= 1;
+        std::fs::write(&source, &damaged).unwrap();
+        assert!(recognize_archive(archive, false).is_ok());
+        assert!(recognize_archive(archive, true).is_err());
+        assert!(open_source(&collection, 0, None).is_err());
+
+        // Another archive in its place is noticed, whether or not a query needs it.
+        let other = scientific_archive_fixture();
+        std::fs::copy(&other, &source).unwrap();
+        let error = recognize_archive(archive, false).unwrap_err().to_string();
+        assert!(error.contains("root changed"), "{error}");
+        std::fs::write(&source, &good[..good.len() - 1]).unwrap();
+        assert!(recognize_archive(archive, false).is_err());
+        std::fs::remove_file(&source).unwrap();
+        assert!(recognize_archive(archive, false).is_err());
+        std::fs::remove_file(other).unwrap();
+    }
+
+    #[test]
     fn legacy_copies_are_verified_by_content_on_preflight_and_actual_open() {
         use std::io::Seek;
         let rooted = scientific_archive_fixture();

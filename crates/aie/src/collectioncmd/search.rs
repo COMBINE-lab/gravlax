@@ -3932,7 +3932,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let kinds = selected_kinds(&args.kinds);
     validate_kind_strand(&kinds, args.solo_strand)?;
 
-    let source_identity = validate_collection_sources(collection, args.verify_content)?;
+    let source_identity = recognize_collection_sources(collection, args.verify_content)?;
     let identity_bytes = source_archive_bytes_read(&source_identity)?;
     let scope_bytes = validate_group_scope(collection, &groups)?;
     let catalogue = scan_chain_junctions(&chain)?;

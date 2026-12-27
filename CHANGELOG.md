@@ -4,6 +4,13 @@ This file records user-visible changes in each Gravlax release.
 
 ## Unreleased
 
+### Smaller reads for queries
+
+- Collection queries recognize the archives that the index rules out by their
+  last 44 bytes instead of reading their directories. A missing or replaced
+  archive is still an error. `collection inspect` and `--verify-content` check
+  as much as before.
+
 ### Uncorrected barcodes
 
 - `ingest-archive --keep-uncorrected` also keeps the molecules whose cell barcode
