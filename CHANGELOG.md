@@ -17,6 +17,8 @@ This file records user-visible changes in each Gravlax release.
 - **Gravlax 0.3.0 cannot name the cells of new archives**: commands that need
   barcodes stop with `archive missing section barcodes`. Archives and collections
   of all earlier versions remain usable as they are.
+- `rewrite-archive` brings archives of Gravlax 0.3.0 to the current layout without
+  their alignments. It compares the new file with the source before it keeps it.
 
 ### Uncorrected barcodes
 

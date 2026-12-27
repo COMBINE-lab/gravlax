@@ -33,6 +33,7 @@ version.
 | [`seal-archive`](/gravlax/cli/archive-integrity/) | Copy a legacy v1 archive into an authenticated v2 container without recompressing its sections |
 | [`inspect-archive`](/gravlax/cli/archive-integrity/) | Report archive identities and optionally verify every compressed payload |
 | [`split-archive`](/gravlax/cli/archive-integrity/#separate-the-two-parts-of-an-archive) | Separate or remove the molecules with uncorrected barcodes |
+| [`rewrite-archive`](/gravlax/cli/archive-integrity/#bring-an-archive-to-the-current-layout) | Write an archive again in the current layout, without its alignments |
 | [`completions`](/gravlax/cli/completions/) | Generate Bash, Zsh, or Fish completions from the installed command graph |
 
 ## Conventions

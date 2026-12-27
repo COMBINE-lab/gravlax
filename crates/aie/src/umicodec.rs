@@ -849,7 +849,10 @@ impl HybridUmiStore {
                 }
             }
         }
-        Ok(encoder.join(out.iter(), self.sequences.as_ref()))
+        let mut section = encoder.join(out.iter(), self.sequences.as_ref());
+        // Cells without neighbours do not know how many classes they have.
+        section.stats.classes_empty = self.stats.classes_empty;
+        Ok(section)
     }
 
     /// For every class a number that orders neighbours, and whatever else is linked to them, like

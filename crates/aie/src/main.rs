@@ -157,6 +157,9 @@ enum Cmd {
     /// Write the molecules with corrected barcodes, those with uncorrected ones, or both to files of
     /// their own, without recompressing them. This also removes one of the two.
     SplitArchive(archivecmd::SplitArchiveArgs),
+    /// Write an archive again in the layout of this version, without its alignments. The new file is
+    /// read back and compared with the source before it gets its name.
+    RewriteArchive(archivecmd::RewriteArchiveArgs),
     /// Report an archive's native and scheme-independent encoded identities, optionally verifying
     /// every compressed payload.
     InspectArchive(archivecmd::InspectArchiveArgs),
@@ -448,6 +451,7 @@ fn main() -> Result<()> {
         Cmd::StampGenome(a) => archivecmd::run_stamp_genome(a),
         Cmd::SealArchive(a) => archivecmd::run_seal_archive(a),
         Cmd::SplitArchive(a) => archivecmd::run_split_archive(a),
+        Cmd::RewriteArchive(a) => archivecmd::run_rewrite_archive(a),
         Cmd::InspectArchive(a) => archivecmd::run_inspect_archive(a),
     }
 }

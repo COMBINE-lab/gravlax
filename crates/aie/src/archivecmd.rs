@@ -5,6 +5,7 @@
 pub(crate) mod annotationcompare;
 pub(crate) mod transcriptec;
 mod read;
+mod rewrite;
 pub(crate) mod v2;
 mod write;
 
@@ -198,7 +199,7 @@ pub struct IngestArgs {
     pub out: PathBuf,
     #[arg(long, default_value_t = 2_000)]
     pub locus_gap: u32,
-    #[arg(long, default_value_t = 19)]
+    #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
     pub zstd_level: i32,
     /// Genomic chunk size in megabases. Smaller chunks trade archive overhead for more selective
     /// regional reads; the ingest report prints the resulting archive size.
@@ -2758,6 +2759,20 @@ pub struct InspectArchiveArgs {
     pub output: Option<PathBuf>,
 }
 
+#[derive(Parser)]
+pub struct RewriteArchiveArgs {
+    /// Archive of Gravlax 0.3 or later.
+    pub archive: PathBuf,
+    /// New archive. Existing files are never overwritten.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Emit one versioned JSON record instead of a human-readable summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+const DEFAULT_ZSTD_LEVEL: i32 = 19;
+
 const INGEST_REPORT_SCHEMA: &str = "gravlax.archive.ingest-report.v1";
 const REPLAY_REPORT_SCHEMA: &str = "gravlax.archive.replay-report.v1";
 const SEAL_REPORT_SCHEMA: &str = "gravlax.archive.seal-report.v1";
@@ -4568,6 +4583,33 @@ pub fn run_split_archive(args: SplitArchiveArgs) -> Result<()> {
             identity.provenance_identity()
         );
     }
+    Ok(())
+}
+
+/// Decode an archive completely and write it in the layout of this version.
+pub fn run_rewrite_archive(args: RewriteArchiveArgs) -> Result<()> {
+    let rewrite::Rewritten { source, output } = rewrite::rewrite(&args)?;
+    let identical = source.native_identity.blake3 == output.native_identity.blake3;
+    if args.json {
+        let value = serde_json::json!({
+            "schema": "gravlax.archive.rewrite.v1",
+            "input": args.archive,
+            "source": source,
+            "output": args.out,
+            "archive": output,
+            "same_identity": identical,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    println!(
+        "wrote {} ({} bytes, {}) from {} bytes; it reads back the same as the source{}",
+        args.out.display(),
+        output.file_bytes,
+        output.provenance_identity(),
+        source.file_bytes,
+        if identical { " and keeps its identity" } else { "" }
+    );
     Ok(())
 }
 
