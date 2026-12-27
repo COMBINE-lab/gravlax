@@ -7,7 +7,7 @@ use super::{
     archive_capabilities, archive_identity, check_layout, required_meta_u32, required_meta_usize,
     v2, ArchiveContentIdentity, COC_BLOCK,
 };
-use crate::barcodes::Barcodes;
+use crate::barcodes::{BarcodeBlock, Barcodes};
 use crate::rows::{concat, Extracted, MolRec, ReplayCounts, ReplayRowsAccumulator, UmiFilter};
 use crate::shapes::{merge, ChunkRecords, Expander};
 use crate::umicodec::HybridUmiStore;
@@ -676,24 +676,73 @@ pub fn read_chunk_index(r: &mut SectionReader) -> Result<Vec<ChunkInfo>> {
     Ok(out)
 }
 
+/// Whether barcodes are arbitrary text; otherwise they all have 16 bases.
+fn barcodes_are_text(meta: &serde_json::Value) -> Result<bool> {
+    match meta.get("cell_barcode_encoding").map(|v| v.as_str()) {
+        None => Ok(false),
+        Some(Some("names")) => Ok(true),
+        Some(other) => bail!("unsupported cell_barcode_encoding {other:?}"),
+    }
+}
+
+/// Barcodes of the current layout before any is loaded. Gravlax 0.3.0 wrote them all to one section.
+fn unloaded_barcodes(r: &SectionReader, meta: &serde_json::Value) -> Result<Barcodes> {
+    let cells = required_meta_u32(meta, "cells")? as usize;
+    let block = match meta.get("barcode_block") {
+        None => cells.max(1),
+        Some(_) => required_meta_u32(meta, "barcode_block")? as usize,
+    };
+    if block == 0 || cells.div_ceil(block) > r.entries().len() {
+        bail!("archive cannot have {cells} barcodes in blocks of {block}");
+    }
+    Ok(Barcodes::unloaded(cells, block))
+}
+
+fn barcode_section(meta: &serde_json::Value, block: usize) -> String {
+    match meta.get("barcode_block") {
+        None => "barcodes".into(),
+        Some(_) => format!("barcodes.{block}"),
+    }
+}
+
+/// Load blocks of the barcodes of the current layout, in parallel.
+fn load_barcodes(
+    r: &SectionReader,
+    meta: &serde_json::Value,
+    barcodes: &mut Barcodes,
+    blocks: Vec<usize>,
+) -> Result<()> {
+    let text = barcodes_are_text(meta)?;
+    let read = |&block: &usize| -> Result<_> {
+        let name = barcode_section(meta, block);
+        let (bytes, raw_len) = r.read_compressed_at(&name)?;
+        let n = barcodes.cells_in(block).len();
+        let raw = decompress(&bytes, raw_len)?;
+        let cells = if text {
+            barcode::decode(&raw, n).map(BarcodeBlock::Text)
+        } else {
+            barcode::decode_packed(&raw, n).map(BarcodeBlock::Packed)
+        };
+        Ok((block, cells.with_context(|| format!("section {name}"))?))
+    };
+    let loaded: Vec<_> = blocks.par_iter().map(read).collect::<Result<_>>()?;
+    for (block, cells) in loaded {
+        barcodes.insert(block, cells);
+    }
+    Ok(())
+}
+
 /// Cell barcodes: packed 16-mers, or text with sequential numbers in place of packed values.
 fn read_barcodes(
     r: &mut SectionReader,
     meta: &serde_json::Value,
 ) -> Result<(Vec<u32>, Option<Vec<String>>)> {
-    let text = match meta.get("cell_barcode_encoding").map(|v| v.as_str()) {
-        None => false,
-        Some(Some("names")) => true,
-        Some(other) => bail!("unsupported cell_barcode_encoding {other:?}"),
-    };
+    let text = barcodes_are_text(meta)?;
     if is_native(r) {
-        let n = required_meta_u32(meta, "cells")?;
-        let raw = r.read("barcodes")?;
-        return Ok(if text {
-            ((0..n).collect(), Some(barcode::decode(&raw, n as usize)?))
-        } else {
-            (barcode::decode_packed(&raw, n as usize)?, None)
-        });
+        let mut barcodes = unloaded_barcodes(r, meta)?;
+        let all = barcodes.missing();
+        load_barcodes(r, meta, &mut barcodes, all)?;
+        return Ok(barcodes.into_parts(text));
     }
     let raw = r.read("cells")?;
     if raw.len() % 4 != 0 {
@@ -1337,7 +1386,7 @@ impl LazyArchive {
 
     /// Number of cells, without loading the barcode dictionary if the archive allows it.
     pub fn n_cells(&mut self) -> Result<usize> {
-        if self.cells.is_none() && is_native(&self.r) {
+        if is_native(&self.r) {
             return Ok(required_meta_u32(&self.meta, "cells")? as usize);
         }
         Ok(self.cells()?.len())
@@ -1345,11 +1394,38 @@ impl LazyArchive {
 
     /// Barcodes by cell id (loads the barcode dictionary on first call).
     pub fn cells(&mut self) -> Result<&Barcodes> {
+        self.load_cells(|barcodes| Ok(barcodes.missing()))
+    }
+
+    /// Barcodes by cell id, of which only those of the given cells can be used. This loads just the
+    /// parts of the barcode dictionary that hold them.
+    pub fn cells_of(&mut self, cells: impl IntoIterator<Item = u32>) -> Result<&Barcodes> {
+        self.load_cells(|barcodes| barcodes.missing_of(cells))
+    }
+
+    fn load_cells(
+        &mut self,
+        blocks: impl FnOnce(&Barcodes) -> Result<Vec<usize>>,
+    ) -> Result<&Barcodes> {
         if self.cells.is_none() {
-            let (cells, names) = read_barcodes(&mut self.r, &self.meta)?;
-            self.cells = Some(Barcodes::new(cells, names));
+            self.cells = Some(if is_native(&self.r) {
+                unloaded_barcodes(&self.r, &self.meta)?
+            } else {
+                let (cells, names) = read_barcodes(&mut self.r, &self.meta)?;
+                Barcodes::new(cells, names)
+            });
         }
-        Ok(self.cells.as_ref().unwrap())
+        let barcodes = self.cells.as_mut().expect("just set");
+        let blocks = blocks(barcodes)?;
+        load_barcodes(&self.r, &self.meta, barcodes, blocks)?;
+        Ok(barcodes)
+    }
+
+    /// Names of the sections that hold the barcodes of an archive of the current layout.
+    pub(crate) fn barcode_sections(&self) -> Result<Vec<String>> {
+        let blocks = unloaded_barcodes(&self.r, &self.meta)?.missing();
+        let section = |block| barcode_section(&self.meta, block);
+        Ok(blocks.into_iter().map(section).collect())
     }
 
     /// Decode (in parallel) every cell-of-class block the given classes touch, into the cache.

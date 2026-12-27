@@ -133,9 +133,9 @@ Dictionaries are stored column by column, so that zstd sees similar values next 
 
 | Section | Contents |
 |---|---|
-| `meta` | JSON cardinalities and layout guards: molecule, class, cell, chain and pattern counts; `codec`, `chunk_streams`, `coc_block`; chunk width and record target; optional reference-genome signature and capabilities. |
+| `meta` | JSON cardinalities and layout guards: molecule, class, cell, chain and pattern counts; `codec`, `chunk_streams`, `coc_block`, `barcode_block`; chunk width and record target; optional reference-genome signature and capabilities. |
 | `chroms` | Newline-delimited chromosome names in archive identifier order. |
-| `barcodes` | Cell barcodes, ordered by descending number of records and then by barcode. |
+| `barcodes.N` | Barcodes of 8,192 cells each. Cells are ordered by descending number of records and then by barcode. |
 | `chains.N` | Block `N` of the splice chains that records use, and the postings of its junctions. |
 | `chains.alt` | Splice chains that only occur in alternative placements. |
 | `index.chains` | Where every block begins, and which splice chains every chunk depends on. |
@@ -153,11 +153,18 @@ sorted by chromosome, donor and acceptor; their postings follow that order. Geno
 zero-based. Region intervals are half-open; junction donor and acceptor values are the boundaries
 between adjacent aligned blocks.
 
-### `barcodes`
+### `barcodes.N`
+
+Every section holds the barcodes of `meta.barcode_block` consecutive cells, the last one what
+remains, and can be decoded alone. Large cells come first, so a query that reports a few cells
+usually needs `barcodes.0` and little else. Archives written by Gravlax 0.3.0 have no
+`meta.barcode_block`, and hold all barcodes in one section, `barcodes`, of the same encoding.
 
 A barcode is read as a number whose digits are its characters. Each position has its own alphabet,
 the characters that occur there, so this covers nucleotide barcodes as well as combinatorial ones
-with separators and suffixes. Shorter barcodes are padded with NUL.
+with separators and suffixes. Shorter barcodes are padded with NUL. If all barcodes have 16 bases,
+every alphabet is `ACGT` whether or not each base occurs, and the numbers are the barcodes with two
+bits per base.
 
 ```text
 kind                  byte: 0 numbers, 1 text
@@ -379,7 +386,9 @@ UMI-class aggregation. A region query selects chunks by chromosome and anchor ov
 query uses `index.chains` to find the block of the junction, reads its candidate chunks there, and
 checks the geometry of their records. In both cases only those blocks of `chains.N` are read that
 the junction or the selected chunks depend on. Cell and group scopes are applied while reducing the
-selected chunks, and only the blocks of `coc.N` that hold their classes are decoded. Multimapper
+selected chunks, and only the blocks of `coc.N` that hold their classes are decoded. Of the
+barcodes, a query reads the sections of the cells it reports; a scope that lists cells by barcode
+needs all of them. Multimapper
 patterns are loaded when the selected operation requires them, together with all splice chains.
 
 Indexes route work but do not store query answers. Counts are recomputed from molecule records,

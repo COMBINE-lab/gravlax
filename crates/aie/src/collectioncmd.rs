@@ -15,7 +15,7 @@ use locations::Locations;
 use crate::archivecmd::{
     read_chunk_index, remove_staging_if_owned, ChunkInfo, JunctionPosting, LazyArchive,
 };
-use crate::barcodes::{Barcodes, CellKey};
+use crate::barcodes::CellKey;
 use crate::querycmd::{junction_counts_routed_with_shape_route, parse_locus, region_selects_chunk};
 use crate::shapes::ChunkRecords;
 use crate::shaperoute::{
@@ -3586,14 +3586,6 @@ fn chrom_id(collection: &Collection, chrom: &str) -> Result<u32> {
         .with_context(|| format!("unknown chromosome {chrom}"))
 }
 
-/// The barcode of a cell that a source archive named.
-fn cell_name(cells: &Barcodes, cell: u32) -> Result<String> {
-    if cell as usize >= cells.len() {
-        bail!("cell id {cell} is outside the barcode dictionary");
-    }
-    Ok(cells.name(cell))
-}
-
 type CountSummary = (usize, usize, Vec<(String, usize)>);
 
 fn summarize_counts(
@@ -3607,17 +3599,14 @@ fn summarize_counts(
         .collect();
     cells.sort_unstable_by_key(|(cell, count)| (std::cmp::Reverse(*count), *cell));
     let umis = cells.iter().map(|(_, count)| count).sum();
-    let dictionary = archive.cells()?;
-    let limit = if top == 0 {
-        cells.len()
-    } else {
-        top.min(cells.len())
-    };
+    if top != 0 {
+        cells.truncate(top);
+    }
+    let dictionary = archive.cells_of(cells.iter().map(|&(cell, _)| cell))?;
     let rows = cells
         .into_iter()
-        .take(limit)
-        .map(|(cell, count)| Ok((cell_name(dictionary, cell)?, count)))
-        .collect::<Result<_>>()?;
+        .map(|(cell, count)| (dictionary.name(cell), count))
+        .collect();
     Ok((umis, per_cell.len(), rows))
 }
 
@@ -5151,17 +5140,17 @@ fn run_jset_query(args: JsetQueryRun) -> Result<()> {
             for (_, counts) in &cells {
                 totals.add(*counts);
             }
-            let dictionary = archive.cells()?;
             let limit = if top == 0 {
                 cells.len()
             } else {
                 top.min(cells.len())
             };
-            let top_cells = cells
+            let shown = &cells[..limit];
+            let dictionary = archive.cells_of(shown.iter().map(|&(cell, _)| cell))?;
+            let top_cells = shown
                 .iter()
-                .take(limit)
-                .map(|(cell, counts)| Ok((cell_name(dictionary, *cell)?, *counts)))
-                .collect::<Result<_>>()?;
+                .map(|&(cell, counts)| (dictionary.name(cell), counts))
+                .collect();
             let actual_bytes = archive.reader().bytes_read();
             Ok(SampleJset {
                 archive: archive_index,

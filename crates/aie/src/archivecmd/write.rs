@@ -5,7 +5,7 @@
 //! finished sections go to disk in order. Peak memory is therefore that of the store itself.
 
 use super::read::{ALTERNATIVE_CHAINS, CHAIN_INDEX};
-use super::{COC_BLOCK, CODEC, CODEC_STREAMS};
+use super::{BARCODE_BLOCK, COC_BLOCK, CODEC, CODEC_STREAMS};
 use crate::extract::{Clock, MoleculeStore, UmiEvidence};
 use crate::rows::Extracted;
 use anyhow::{bail, Context, Result};
@@ -285,22 +285,28 @@ pub(crate) fn write_archive_sections(
 
     let columns = Mutex::new([0f64; COLUMNS.len()]);
     let mut jobs: Vec<Job<'_>> = Vec::new();
-    jobs.push(Box::new(|| {
-        let raw = match &store.cell_names {
-            Some(names) => evidence_io::barcode::encode(names.iter().map(String::as_str), level)?,
-            None => {
-                let text: Vec<u8> = store
-                    .packed_cells
-                    .iter()
-                    .flat_map(|&cell| evidence_io::umi::unpack(cell, 16))
-                    .collect();
-                let text = std::str::from_utf8(&text)?;
-                let names = (0..store.packed_cells.len()).map(|i| &text[16 * i..16 * (i + 1)]);
-                evidence_io::barcode::encode(names, level)?
-            }
-        };
-        Section::new("barcodes", &raw, level)
-    }));
+    for (index, first) in (0..store.n_cells()).step_by(BARCODE_BLOCK).enumerate() {
+        let cells = first..(first + BARCODE_BLOCK).min(store.n_cells());
+        jobs.push(Box::new(move || {
+            let raw = match &store.cell_names {
+                Some(names) => {
+                    let names = names[cells.clone()].iter().map(String::as_str);
+                    evidence_io::barcode::encode(names, level)?
+                }
+                None => {
+                    let text: Vec<u8> = store.packed_cells[cells.clone()]
+                        .iter()
+                        .flat_map(|&cell| evidence_io::umi::unpack(cell, 16))
+                        .collect();
+                    let text = std::str::from_utf8(&text)?;
+                    let names = (0..cells.len()).map(|i| &text[16 * i..16 * (i + 1)]);
+                    evidence_io::barcode::encode(names, level)?
+                }
+            };
+            Section::new(format!("barcodes.{index}"), &raw, level)
+        }));
+    }
+    let dictionaries = jobs.len();
     jobs.push(Box::new(|| {
         let mut raw = Vec::new();
         let alternatives = chains.part(chains.primary_len()..chains.len());
@@ -409,7 +415,7 @@ pub(crate) fn write_archive_sections(
         }
     }));
     let umi_job = jobs.len() - 1;
-    write_sections(&mut w, &jobs, &[umi_job, 2, 1, 0])?;
+    write_sections(&mut w, &jobs, &[umi_job, dictionaries + 1, dictionaries])?;
     drop(jobs);
     clock.stage("encode");
     let written = Written {
@@ -466,6 +472,7 @@ fn metadata(
     set("chunk_bp", json!(options.chunk_bp));
     set("chunk_streams", json!(CODEC_STREAMS));
     set("coc_block", json!(COC_BLOCK));
+    set("barcode_block", json!(BARCODE_BLOCK));
     set("codec", json!(CODEC));
     if options.chunk_records != 0 {
         set("chunk_record_target", json!(options.chunk_records));

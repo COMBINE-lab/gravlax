@@ -487,7 +487,12 @@ fn validate_fast_archive_structure(
 ) -> Result<Vec<crate::archivecmd::ChunkInfo>> {
     let native = archive.is_native();
     if native {
-        require_sections(names, &["barcodes", "index.chains", "chains.alt"])?;
+        require_sections(names, &["index.chains", "chains.alt"])?;
+        let barcodes = archive.barcode_sections()?;
+        let present = names.iter().filter(|name| name.starts_with("barcodes")).count();
+        if present != barcodes.len() || !barcodes.iter().all(|name| names.contains(name)) {
+            bail!("archive does not have exactly the {} barcode sections of its cells", barcodes.len());
+        }
         if names.contains("edges") == names.contains(crate::umicodec::SECTION) {
             bail!("archive must have exactly one kind of UMI evidence");
         }

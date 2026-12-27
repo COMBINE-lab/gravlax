@@ -100,7 +100,7 @@ among them:
 ```text
 header         magic "AIE0", container version
 provenance     canonical alignment manifest; optional exact junction catalogue
-dictionaries   barcodes (largest cells first)
+dictionaries   barcodes (largest cells first, in blocks of 8,192)
                chains (chromosome and introns, by position, in blocks of 2,048;
                each block also has its junctions → chunks, with support totals)
                paralog patterns (placements relative to the anchor)

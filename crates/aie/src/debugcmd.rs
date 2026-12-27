@@ -97,6 +97,7 @@ pub fn run(args: Args) -> Result<()> {
     let (mut chunk_raw, mut chunk_comp, mut n_chunks) = (0u64, 0u64, 0u64);
     let (mut coc_raw, mut coc_comp, mut n_coc) = (0u64, 0u64, 0u64);
     let (mut chain_raw, mut chain_comp, mut n_chain) = (0u64, 0u64, 0u64);
+    let (mut barcode_raw, mut barcode_comp, mut n_barcode) = (0u64, 0u64, 0u64);
     println!("== sections (raw -> zstd) ==");
     let entries: Vec<_> = r.entries().to_vec();
     for (name, _, raw, comp) in &entries {
@@ -112,6 +113,10 @@ pub fn run(args: Args) -> Result<()> {
             chain_raw += raw;
             chain_comp += comp;
             n_chain += 1;
+        } else if name.starts_with("barcodes.") {
+            barcode_raw += raw;
+            barcode_comp += comp;
+            n_barcode += 1;
         } else {
             println!("  {name}: {:.3} MB -> {:.3} MB", *raw as f64 / 1e6, *comp as f64 / 1e6);
         }
@@ -119,6 +124,10 @@ pub fn run(args: Args) -> Result<()> {
     if n_chain > 0 {
         let (raw, comp) = (chain_raw as f64 / 1e6, chain_comp as f64 / 1e6);
         println!("  chains x{n_chain}: {raw:.3} MB -> {comp:.3} MB");
+    }
+    if n_barcode > 0 {
+        let (raw, comp) = (barcode_raw as f64 / 1e6, barcode_comp as f64 / 1e6);
+        println!("  barcodes x{n_barcode}: {raw:.3} MB -> {comp:.3} MB");
     }
     println!("  coc x{n_coc}: {:.3} MB -> {:.3} MB", coc_raw as f64 / 1e6, coc_comp as f64 / 1e6);
     println!("  chunks x{n_chunks}: {:.3} MB -> {:.3} MB", chunk_raw as f64 / 1e6, chunk_comp as f64 / 1e6);

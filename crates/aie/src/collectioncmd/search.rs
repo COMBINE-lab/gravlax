@@ -171,12 +171,13 @@ struct Groups {
 
 impl Groups {
     /// Group of every cell of a sample, `u32::MAX` for those that no group contains.
-    fn of_cells(&self, sample: usize, cells: &Barcodes) -> Vec<u32> {
+    fn of_cells(&self, sample: usize, archive: &mut LazyArchive) -> Result<Vec<u32>> {
         if !self.explicit {
-            return vec![0; cells.len()];
+            return Ok(vec![0; archive.n_cells()?]);
         }
         let groups = &self.by_sample[sample];
-        cells.keys().map(|cell| groups.get(&cell).map_or(u32::MAX, |&g| g as u32)).collect()
+        let group = |cell| groups.get(&cell).map_or(u32::MAX, |&g| g as u32);
+        Ok(archive.cells()?.keys().map(group).collect())
     }
 }
 
@@ -1707,7 +1708,7 @@ fn exact_archive(
     )?;
     // Resolving each cell's group through a dense per-cell table keeps the aggregation free of
     // barcode hashing and lets out-of-scope cells be skipped with one comparison.
-    let group_of_cell = groups.of_cells(sample, archive.cells()?);
+    let group_of_cell = groups.of_cells(sample, &mut archive)?;
     let group_count = groups.names.len();
     let mut entities = Vec::new();
     let mut rows = Vec::new();
@@ -2062,7 +2063,7 @@ fn scan_tail_archive(
             molecule_bases[route.chunk as usize],
         )?);
     }
-    let group_of_cell = groups.of_cells(sample, archive.cells()?);
+    let group_of_cell = groups.of_cells(sample, &mut archive)?;
     let mut hits = Vec::with_capacity(records.len());
     for record in records {
         let group = *group_of_cell.get(record.cell as usize).with_context(|| {

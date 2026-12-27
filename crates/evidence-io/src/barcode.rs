@@ -15,6 +15,7 @@ const NUMBERS: u8 = 0;
 /// Barcodes stored as compressed text, for the rare set that needs more than 64 bits each.
 const TEXT: u8 = 1;
 const MAX_LEN: usize = 256;
+const BASES: &[u8] = b"ACGT";
 /// Quotients of this size and more are written as plain numbers.
 const ESCAPE: u32 = 24;
 
@@ -116,12 +117,23 @@ impl Digits {
                 position[0] = true;
             }
         }
-        let digits = Self(
+        let mut digits = Self(
             seen.iter()
                 .map(|p| (0..=255u8).filter(|&b| p[b as usize]).collect())
                 .collect(),
         );
+        // Sorted barcodes often agree in their first bases. Allowing all bases there costs next to
+        // nothing and keeps the numbers of 16-base barcodes equal to the packed barcodes.
+        let bases = |position: &Vec<u8>| position.iter().all(|base| BASES.contains(base));
+        if digits.0.len() == 16 && digits.0.iter().all(bases) {
+            digits.0.fill(BASES.to_vec());
+        }
         digits.universe().map(|_| digits)
+    }
+
+    /// Whether numbers are the barcodes as [`crate::umi::pack`] packs them.
+    fn is_packed(&self) -> bool {
+        self.0.len() == 16 && self.0.iter().all(|position| position == BASES)
     }
 
     /// Largest number, if all numbers fit 64 bits.
@@ -270,10 +282,7 @@ pub fn decode_packed(raw: &[u8], n: usize) -> Result<Vec<u32>> {
     };
     match read(raw, n)? {
         Entries::Text(names) => names.into_iter().map(pack).collect(),
-        // With every base in use everywhere, the number is the packed barcode.
-        Entries::Numbers(digits, numbers)
-            if digits.0.len() == 16 && digits.0.iter().all(|p| p == b"ACGT") =>
-        {
+        Entries::Numbers(digits, numbers) if digits.is_packed() => {
             Ok(numbers.into_iter().map(|number| number as u32).collect())
         }
         Entries::Numbers(digits, numbers) => numbers
@@ -444,6 +453,11 @@ mod tests {
         }
         let raw = encode(["ACGT", "ACGA"].into_iter(), 3).unwrap();
         assert!(decode_packed(&raw, 2).is_err());
+        // Barcodes with a common beginning still have their packed values as numbers.
+        let names = ["AACAAAAAAAAAAAAA", "AACAAAAAAAAAACGT"];
+        let raw = encode(names.into_iter(), 3).unwrap();
+        assert!(matches!(read(&raw, 2).unwrap(), Entries::Numbers(digits, _) if digits.is_packed()));
+        assert_eq!(decode(&raw, 2).unwrap(), names);
     }
 
     #[test]
