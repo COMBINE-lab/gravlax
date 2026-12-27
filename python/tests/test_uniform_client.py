@@ -254,6 +254,26 @@ class UniformClientTests(unittest.TestCase):
                 kinds=("terminal-tail",),
                 solo_strand="reverse",
             )
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            client.collection_find_events(
+                "atlas.aicollection",
+                kinds=("junction",),
+                solo_strand="reverse",
+                library_strands="strands.tsv",
+            )
+
+    @patch("gravlax.client.subprocess.run")
+    def test_collection_find_events_passes_one_kind_of_strand(self, run):
+        run.return_value = completed([], json.dumps(region_bundle()))
+        client = Client()
+        client.collection_find_events("atlas.aicollection")
+        self.assertIn("--solo-strand=forward", run.call_args.args[0])
+        client.collection_find_events(
+            "atlas.aicollection", library_strands="strands.tsv"
+        )
+        argv = run.call_args.args[0]
+        self.assertIn("--library-strands=strands.tsv", argv)
+        self.assertFalse([value for value in argv if "solo-strand" in value])
 
     @patch("gravlax.client.subprocess.run")
     def test_collection_find_events_does_not_send_group_threshold_without_groups(

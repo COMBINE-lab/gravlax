@@ -273,6 +273,7 @@ def _collection_find_events_args(
     annotation_digest: Optional[str],
     novel_only: bool,
     solo_strand: str,
+    library_strands: Optional[PathToken],
     max_candidates: int,
     max_candidates_considered: int,
     max_routed_entries: int,
@@ -321,6 +322,8 @@ def _collection_find_events_args(
     terminal_requested = not selected_kinds or "terminal-tail" in selected_kinds
     if terminal_requested and solo_strand != "forward":
         raise ValueError("terminal-tail discovery requires solo_strand='forward'")
+    if library_strands is not None and solo_strand != "forward":
+        raise ValueError("library_strands and solo_strand are mutually exclusive")
     min_group_umi_classes = _positive(
         min_group_umi_classes, "min_group_umi_classes"
     )
@@ -376,7 +379,9 @@ def _collection_find_events_args(
             _option("min-support", str(min_support)),
             _option("terminal-cluster-bp", str(terminal_cluster_bp)),
             _option("max-terminal-events", str(max_terminal_events)),
-            _option("solo-strand", solo_strand),
+            _option("solo-strand", solo_strand)
+            if library_strands is None
+            else _option("library-strands", library_strands),
             _option("max-candidates", str(max_candidates)),
             _option("max-candidates-considered", str(max_candidates_considered)),
             _option("max-routed-entries", str(max_routed_entries)),
@@ -1074,6 +1079,7 @@ class Client:
         annotation_digest: Optional[str] = None,
         novel_only: bool = False,
         solo_strand: str = "forward",
+        library_strands: Optional[PathToken] = None,
         max_candidates: int = 100_000,
         max_candidates_considered: int = 1_000_000,
         max_routed_entries: int = 10_000_000,
@@ -1111,6 +1117,7 @@ class Client:
                 annotation_digest=annotation_digest,
                 novel_only=novel_only,
                 solo_strand=solo_strand,
+                library_strands=library_strands,
                 max_candidates=max_candidates,
                 max_candidates_considered=max_candidates_considered,
                 max_routed_entries=max_routed_entries,
@@ -1144,6 +1151,7 @@ class Client:
         annotation_digest: Optional[str] = None,
         novel_only: bool = False,
         solo_strand: str = "forward",
+        library_strands: Optional[PathToken] = None,
         max_candidates: int = 100_000,
         max_candidates_considered: int = 1_000_000,
         max_routed_entries: int = 10_000_000,
@@ -1176,6 +1184,7 @@ class Client:
             annotation_digest=annotation_digest,
             novel_only=novel_only,
             solo_strand=solo_strand,
+            library_strands=library_strands,
             max_candidates=max_candidates,
             max_candidates_considered=max_candidates_considered,
             max_routed_entries=max_routed_entries,

@@ -205,6 +205,9 @@ events = aie.collection_find_events(
 print(events.table("entities").records())
 ```
 
+For a collection that mixes 3′ and 5′ libraries, pass
+`library_strands="strands.tsv"` instead of `solo_strand`.
+
 Use `collection_find_events_to_file(..., replace=False)` for a large atlas
 result so the subprocess stream is installed atomically without being retained
 in Python memory.

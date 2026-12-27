@@ -24,6 +24,14 @@ This file records user-visible changes in each Gravlax release.
 - `rewrite-archive` brings archives of Gravlax 0.3.0 to the current layout without
   their alignments. It compares the new file with the source before it keeps it.
 
+### Event search across protocols
+
+- `collection find-events --library-strands` takes the strand of each library, for
+  collections that mix 10x 3' and 5' libraries. With one `--solo-strand` for all,
+  such a search splits every junction over two strands and reports annotated
+  junctions as novel. The Python client has `library_strands`.
+- With `--solo-strand reverse`, entities are now ordered by the strand they report.
+
 ### Uncorrected barcodes
 
 - `ingest-archive --keep-uncorrected` also keeps the molecules whose cell barcode
