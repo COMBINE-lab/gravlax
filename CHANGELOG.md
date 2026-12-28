@@ -2,7 +2,14 @@
 
 This file records user-visible changes in each Gravlax release.
 
-## Unreleased
+## [0.4.0] - 2026-12-28
+
+Collection queries read about half as many bytes and open archives with a few
+reads. Archives can be brought to the current layout without their alignments,
+can keep molecules with uncorrected barcodes, and can be searched across 10x 3'
+and 5' libraries. Counts are the same as in 0.3.0. Archives and collections of
+all earlier versions remain usable without migration, but **0.3.0 cannot name the
+cells of archives written by 0.4.0**.
 
 ### Smaller reads for queries
 
